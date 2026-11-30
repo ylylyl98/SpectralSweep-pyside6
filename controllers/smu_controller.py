@@ -48,7 +48,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from iv_automation import IVSetup, KeithControl, PyvisaInstrument
+from iv_automation import IVSetup, KeithControl, PyvisaInstrument, create_keithley_smu
 from utils.config import cfg
 from utils.bias_control import apply_bias_pair, normalize_bias2, resolve_bias2
 
@@ -431,7 +431,7 @@ class _SMUWorker(QObject):
         )
         try:
             if role in ("Vbg", "Vtg", "Vbias", "Vbias2"):
-                inst = KeithControl(
+                inst = create_keithley_smu(
                     address=addr,
                     name=f"{role}_SMU",
                     variable_name=role,
@@ -493,7 +493,7 @@ class _SMUWorker(QObject):
         # nothing downstream can depend on retained trigger state.
         kc.ensure_trigger_immediate(verify=False)
         if curr_range is None:
-            curr_range = KeithControl.recommended_current_range(curr_c)
+            curr_range = type(kc).recommended_current_range(curr_c)
         settings = kc.apply_compliance_settings(
             curr_c,
             float(curr_range),

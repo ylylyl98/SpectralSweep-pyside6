@@ -1390,7 +1390,7 @@ class SMUResilienceTests(unittest.TestCase):
 
     def test_coordinated_zero_partial_tick_failure_sends_no_retry_or_later_writes(self):
         device, resources, events = _recording_ramp_device({"Vbg": 0.20, "Vtg": -0.08})
-        resources["Vtg"].fail_on_write.add(":SOUR:VOLT:LEV -0.040")
+        resources["Vtg"].fail_on_write.add(":SOUR:VOLT:LEV -0.04")
         with patch("app.devices.iv_adapter.time.sleep", side_effect=lambda delay: events.append(("wait", delay))):
             report = device.ramp_all_to_zero_report(
                 ramp_step=0.05, delay_s=0.04, coordinated_gates=True)
@@ -1411,7 +1411,7 @@ class SMUResilienceTests(unittest.TestCase):
 
     def test_coordinated_zero_final_tick_failure_reports_only_confirmed_command(self):
         device, resources, events = _recording_ramp_device({"Vbg": 0.10, "Vtg": -0.08})
-        resources["Vtg"].fail_on_write.add(":SOUR:VOLT:LEV 0.000")
+        resources["Vtg"].fail_on_write.add(":SOUR:VOLT:LEV 0")
         with patch("app.devices.iv_adapter.time.sleep") as wait:
             report = device.ramp_all_to_zero_report(
                 ramp_step=0.05, delay_s=0.04, coordinated_gates=True)

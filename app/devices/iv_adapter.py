@@ -287,8 +287,11 @@ class IVDevice:
                 continue
             seen.add(id(inst))
             try:
-                raw = inst.query("*ESR?")
-                self._baseline_esr[role] = int(float(str(raw).strip()))
+                if hasattr(inst, "read_esr"):
+                    self._baseline_esr[role] = int(inst.read_esr())
+                else:
+                    raw = inst.query("*ESR?")
+                    self._baseline_esr[role] = int(float(str(raw).strip()))
                 self._set_health(role, "ready", "Connection health baseline established.")
             except Exception as exc:
                 self._baseline_esr[role] = None
@@ -830,7 +833,13 @@ class IVDevice:
                 return value if math.isfinite(value) and value > 0 else None
 
             volt_range = limit("_volt_range_V")
-            tolerance = max(floor_v, range_fraction * volt_range if volt_range else 0.0)
+            tolerance = max(
+                floor_v,
+                range_fraction * volt_range if volt_range else 0.0,
+                # Coarse sources (Keithley 236 on its 110 V range: 10 mV)
+                # round the level by up to half a step.
+                limit("setpoint_resolution_V") or 0.0,
+            )
             if voltage is not None and abs(voltage - target) > tolerance:
                 raise SetpointVerificationError(
                     f"{role} is not at its setpoint: requested {target:.6g} V, "
