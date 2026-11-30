@@ -91,6 +91,14 @@ class WatchdogMonitor:
         if ok is not False: self.alerted = True; return title, msg
         return None
 
+    def done(self):
+        """True once the parent is gone and no crash alert is still owed."""
+        if self.liveness(self.pid): return False
+        data = _read(self.path)
+        crashed = (isinstance(data, dict) and data.get("token") == self.token
+                   and data.get("pid") == self.pid and data.get("state") == "running")
+        return self.alerted or not crashed
+
     @staticmethod
     def _send(title, message, url):
         if not url: return False
@@ -102,7 +110,10 @@ def _child(args):
     monitor = WatchdogMonitor(args.state, args.token, args.pid,
                               sender=lambda t, m: WatchdogMonitor._send(t, m, args.url))
     while True:
-        monitor.step(); time.sleep(5)
+        monitor.step()
+        # Exit with the parent; a lingering watchdog blocks source updates.
+        if monitor.done(): return
+        time.sleep(5)
 
 class WatchdogSession:
     def __init__(self, url):

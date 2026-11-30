@@ -9,6 +9,13 @@ class TestWatchdog(unittest.TestCase):
  def write(self,p,state="running",hb=100,token="t",pid=4): _atomic_write(p,{"token":token,"pid":pid,"state":state,"heartbeat":hb})
  def test_dead_crash_once(self):
   p=self.path(); self.write(p); out=[]; m=WatchdogMonitor(p,"t",4,lambda t,x: out.append(t),lambda _:False,lambda:100); self.assertEqual(m.step()[0],"Spectra Sweep CRASH"); self.assertIsNone(m.step()); self.assertEqual(out,["Spectra Sweep CRASH"])
+ def test_done_only_after_parent_gone_and_alert_settled(self):
+  p=self.path(); self.write(p); alive=[True]; sent=[False]
+  m=WatchdogMonitor(p,"t",4,lambda t,x: sent[0],lambda _:alive[0],lambda:100)
+  self.assertFalse(m.done()); alive[0]=False
+  m.step(); self.assertFalse(m.done())  # crash alert failed: keep retrying
+  sent[0]=True; m.step(); self.assertTrue(m.done())
+  self.write(p,state="normal_exit"); self.assertTrue(WatchdogMonitor(p,"t",4,liveness=lambda _:False).done())
  def test_stale_live(self):
   p=self.path(); self.write(p); out=[]; m=WatchdogMonitor(p,"t",4,lambda t,x: out.append(t),lambda _:True,lambda:131); self.assertEqual(m.step()[0],"Spectra Sweep UNRESPONSIVE")
  def test_windows_liveness_still_active_and_exited(self):
