@@ -79,5 +79,13 @@ class FilenamePowerTests(unittest.TestCase):
         )
 
 
+    def test_sample_id_with_a_slash_is_one_folder_not_a_subfolder(self):
+        from pathlib import Path
+        from utils.filename_builder import sample_folder_name
+
+        self.assertEqual(sample_folder_name(" YZ365/p5 "), "YZ365_p5")
+        self.assertEqual(len(Path("root", sample_folder_name("a\b:c?")).parts), 2)
+        self.assertEqual(sample_folder_name("", "SampleID"), "SampleID")
+
 if __name__ == "__main__":
     unittest.main()

@@ -77,6 +77,12 @@ def sanitize_token(text: Any) -> str:
     return out
 
 
+def sample_folder_name(sample_id: Any, default: str = "") -> str:
+    """One folder name for a Sample ID: "/" and other path characters become "_"."""
+    name = re.sub(r'[<>:"/\\|?*]+', "_", str(sample_id or "").strip()).strip(" .")
+    return name or default
+
+
 def clean_condition_label(text: Any) -> str:
     label = sanitize_token(text)
     if label.lower() in {"none", "nan", "null", "na"}:

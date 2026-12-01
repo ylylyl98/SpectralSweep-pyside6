@@ -67,7 +67,7 @@ from ui.station_pair_controls import PAIR_LABELS, StationPairControls
 from ui.center_follow import follow_actual_center
 from ui.workflow_sections import DisclosureSection, compact_form_rows, divide_grid_fields, inline_divider
 from utils.filename_builder import (
-    FilenameContext, build_base_filename, sanitize_token, format_compact_number,
+    FilenameContext, build_base_filename, sanitize_token, format_compact_number, sample_folder_name,
 )
 
 pg.setConfigOption("background", "w")
@@ -2757,7 +2757,7 @@ class PowerSweepPanel(QWidget):
                 gt = _build_gate_token(vbg, vtg, vbias)
                 if gt:
                     base = f"{base}_{gt}"
-            folder = Path(cfg.filename.base_out) / (devid or "SampleID") / sub
+            folder = Path(cfg.filename.base_out) / sample_folder_name(devid, "SampleID") / sub
             self._filename_lbl.setText(
                 f"{base}.csv\n→ {folder}"
             )
@@ -2996,7 +2996,7 @@ class PowerSweepPanel(QWidget):
             QMessageBox.warning(self, "Sample ID required", "Enter a Sample ID before starting the sweep.")
             return
         sub = self._subfolder_edit.text().strip() or "motion_sweep"
-        out_path = str(Path(cfg.filename.base_out) / devid / sub)
+        out_path = str(Path(cfg.filename.base_out) / sample_folder_name(devid) / sub)
         apply_gates = self._apply_gates_chk.isChecked()
         vbg_set, vtg_set, vbias_set = self._vbg_spin.value(), self._vtg_spin.value(), self._vbias_spin.value()
         conditions = []

@@ -42,7 +42,7 @@ from ui.sensor_readout_preflight import ensure_sensor_readout
 from app.experiment_metadata import ExperimentMetadataService, instrument_inventory
 from app.engine.mcd_metadata import finalize_mcd_metadata
 from utils.config import cfg
-from utils.filename_builder import sanitize_token, make_unique_stem
+from utils.filename_builder import sample_folder_name, sanitize_token, make_unique_stem
 from ui.mcd_panel import (
     _mcd_coordinates,
     _vtg_vbg_from_doping_efield,
@@ -1384,7 +1384,7 @@ class MCD2100Panel(QWidget):
         self._update_temperature_controls()
 
     def _update_derived_output(self, *_args) -> None:
-        device = sanitize_token(self._sample_id.text())
+        device = sample_folder_name(self._sample_id.text())
         if device:
             self.output.setText(str(Path(cfg.filename.base_out) / device / "mcd"))
 

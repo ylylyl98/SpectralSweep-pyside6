@@ -68,6 +68,7 @@ from utils.bfp_io import (
     save_full_image_csv,
 )
 from utils.config import cfg
+from utils.filename_builder import sample_folder_name
 from app.lightfield_metadata import bind_lightfield_metadata, set_lightfield_context
 from copy import deepcopy
 from ui.sensor_readout_preflight import ensure_sensor_readout
@@ -1604,7 +1605,7 @@ class BFPPanel(QWidget):
         return "_".join(part for part in parts if part) or "measurement"
 
     def _out_dir(self) -> Path:
-        sample_hint = _sanitize(self._dev_edit.text()) or "SampleID"
+        sample_hint = sample_folder_name(self._dev_edit.text(), "SampleID")
         return Path(cfg.base_out) / sample_hint / "bfp"
 
     def _refresh_preview(self):

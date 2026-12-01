@@ -91,6 +91,7 @@ from utils.when_condition import (
 from app.devices.stage_profiles import get_linear_stage_profile
 from app.devices.spectrum_alignment import align_wavelengths_to_image, align_wavelengths_to_intensities
 from utils.filename_builder import (
+    sample_folder_name,
     FilenameContext,
     PART_SPECS,
     build_base_filename,
@@ -7530,7 +7531,7 @@ class PresetsPanel(QWidget):
         return meta
 
     def _current_output_dir(self, run_meta: Dict[str, Any]) -> Path:
-        device_id = run_meta["device_id"].strip() or "SampleID"
+        device_id = sample_folder_name(run_meta["device_id"], "SampleID")
         subfolder = run_meta["subfolder"].strip() or "Initial Data"
         return cfg.base_out / device_id / subfolder
 

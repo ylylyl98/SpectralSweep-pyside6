@@ -71,7 +71,7 @@ from ui.station_pair_controls import PAIR_LABELS, StationPairControls
 from app.experiment_metadata import ExperimentMetadataService, instrument_inventory
 from app.paired_spectrum_files import PairedSpectrumFiles
 from app.paired_spectra import PAIRED_STATION_ID, validate_pair_recipes
-from utils.filename_builder import format_compact_number, format_decimal_token, format_power_uw_decimal, sanitize_token
+from utils.filename_builder import format_compact_number, format_decimal_token, format_power_uw_decimal, sample_folder_name, sanitize_token
 from utils.mcd_common import (
     mcd_coordinates as _mcd_coordinates,
     vtg_vbg_from_doping_efield as _vtg_vbg_from_doping_efield,
@@ -3851,7 +3851,7 @@ class MegaSweepPanel(QWidget):
             "vbias_available": self._vbias_available(),
         })
         sample = self._sample_edit.text().strip()
-        folder_preview = Path(cfg.filename.base_out) / sample / "megasweep"
+        folder_preview = Path(cfg.filename.base_out) / sample_folder_name(sample) / "megasweep"
         pair_backend = self._pair_controls.andor_backend
         filename = f"{filename_preview}{'_pairs.jsonl' if pair_backend else '.csv'}"
         full_preview = folder_preview / filename
@@ -3928,7 +3928,7 @@ class MegaSweepPanel(QWidget):
             "vbias_available": self._vbias_available(),
             "smu_connected": bool(self._smu is not None and self._smu.is_connected),
             "lf6_connected": bool(self._lf6 is not None and self._lf6.is_connected),
-            "out_path": Path(cfg.filename.base_out) / sample / "megasweep",
+            "out_path": Path(cfg.filename.base_out) / sample_folder_name(sample, "SampleID") / "megasweep",
         })
         data.update({
             "condition_index": 1,
