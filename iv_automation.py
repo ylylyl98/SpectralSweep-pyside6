@@ -325,6 +325,7 @@ class MonoControl(PyvisaInstrument):
 
 class KeithControl(PyvisaInstrument):
     CURRENT_RANGES_A = (1e-6, 10e-6, 100e-6, 1e-3, 10e-3, 100e-3, 1.0)
+    MAX_VOLTAGE_V = 200.0
 
     def __init__(
         self,
@@ -842,6 +843,7 @@ class Keith236Control(KeithControl):
 
     CURRENT_RANGES_A = (1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1)
     VOLTAGE_RANGES_V = (1.1, 11.0, 110.0)
+    MAX_VOLTAGE_V = 110.0
     # Integration time: 0 = 416 us, 1 = 4 ms, 2 = 16.67 ms (one 60 Hz line
     # cycle), 3 = 20 ms (one 50 Hz line cycle).
     INTEGRATION_CODE = 2

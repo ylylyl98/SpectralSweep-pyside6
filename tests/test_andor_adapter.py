@@ -215,6 +215,36 @@ class _FakeAndorModule:
 
 
 class AndorAdapterTests(unittest.TestCase):
+    def test_every_shamrock_connection_sets_the_connect_slit_width(self):
+        module = _FakeAndorModule()
+        setup = AndorSDK2Setup(AndorConnectionOptions(camera_role="si", camera_serial="SI-002",
+                                                      operation_timeout_s=2), andor_module=module)
+        try:
+            self.assertAlmostEqual(setup._spectrograph.get_slit_width("input_side"), 1000e-6)
+            setup.disconnect_spectrograph()
+            setup.reconnect_spectrograph()  # a fresh Shamrock starts at its own default
+            self.assertAlmostEqual(setup._spectrograph.get_slit_width("input_side"), 1000e-6)
+        finally:
+            setup.close()
+
+    def test_center_move_that_does_not_land_is_repeated(self):
+        module = _FakeAndorModule()
+        setup = AndorSDK2Setup(AndorConnectionOptions(camera_role="si", camera_serial="SI-002",
+                                                      operation_timeout_s=2), andor_module=module)
+        try:
+            spec, moves = setup._spectrograph, []
+
+            def flaky(value):  # the first command is accepted but the grating stays put
+                moves.append(value)
+                if len(moves) > 1:
+                    spec.wavelength = float(value)
+
+            spec.set_wavelength = flaky
+            self.assertAlmostEqual(setup.apply_center_wavelength(720), 720)
+            self.assertEqual(len(moves), 2)
+        finally:
+            setup.close()
+
     def test_center_only_checks_readback_on_owner_and_leaves_camera_and_output_unchanged(self):
         module = _FakeAndorModule()
         setup = AndorSDK2Setup(

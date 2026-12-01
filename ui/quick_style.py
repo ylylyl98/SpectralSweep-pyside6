@@ -3,6 +3,13 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QPalette
 
 
+# Status-text tones for native labels: Theme.qml token -> (dark, light). These
+# have no QPalette role, so quick_application.qss refers to them as "@tone-…".
+TONES = {"danger": ("#ffb3bd", "#b4233c"), "success": ("#73d9ba", "#08765c"),
+         "warning": ("#f3c969", "#965800"), "accentText": ("#acccff", "#1d4ed8"),
+         "textSecondary": ("#b7c5d6", "#52657b"), "textSubtle": ("#9aaec4", "#63778d")}
+
+
 def apply_quick_style(app, mode="system"):
     from ui.application_style import application_style, QUICK_STYLE_PATH
     if app is None:
@@ -44,4 +51,5 @@ def apply_quick_style(app, mode="system"):
     app.setProperty("quickThemeMode", mode)
     manager = application_style(app)
     manager.path = QUICK_STYLE_PATH
+    manager.tokens = {f"@tone-{name}": pair[0 if dark else 1] for name, pair in TONES.items()}
     manager.reload()

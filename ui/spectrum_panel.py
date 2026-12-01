@@ -100,6 +100,14 @@ if not _COLORMAPS:
     _COLORMAPS["gray"] = pg.ColorMap([0.0, 1.0], [(0, 0, 0, 255), (255, 255, 255, 255)])
 
 
+class _StatusLabel(QLabel):
+    """Status line whose tone is cleared by every rewrite, so none goes stale."""
+
+    def setText(self, text):
+        super().setText(text)
+        set_style_role(self, '')
+
+
 class _FramePlot(QWidget):
     """2D CCD frame false-colour image."""
 
@@ -217,6 +225,7 @@ class SpectrumPanel(QWidget):
         root.setContentsMargins(6, 4, 6, 6)
         root.setSpacing(3)
         self._device_status = QLabel("Acquisition device: disconnected")
+        set_style_role(self._device_status, 'text', tone='muted')
         self._device_status.setWordWrap(True)
         self._device_status.setTextFormat(Qt.TextFormat.PlainText)
         self._device_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -325,8 +334,12 @@ class SpectrumPanel(QWidget):
         self._acquisition_details.hide()
         self._details_toggle = disclosure_toggle("Acquisition details")
         self._error_panel = QWidget()
+        # Floats over the plot (see _place_error_panel) so showing an error
+        # never resizes the spectra.
+        self._error_panel.setAutoFillBackground(True)
+        self._error_panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         error_layout = QVBoxLayout(self._error_panel)
-        error_layout.setContentsMargins(0, 0, 0, 0)
+        error_layout.setContentsMargins(8, 6, 8, 8)
         error_actions = QHBoxLayout()
         error_actions.addWidget(QLabel("Error details"))
         error_actions.addStretch()
@@ -341,7 +354,6 @@ class SpectrumPanel(QWidget):
         self._error_details.setMaximumHeight(110)
         error_layout.addWidget(self._error_details)
         self._error_panel.hide()
-        root.addWidget(self._error_panel)
         self._source_label = QLabel("Displayed data: no acquisition yet")
         self._source_label.setTextFormat(Qt.TextFormat.PlainText)
         self._source_label.setWordWrap(True)
@@ -363,7 +375,7 @@ class SpectrumPanel(QWidget):
             "Acquire a spectrum and add it as a reference. During Run, freeze the latest completed frame."
         )
         self._load_spectra_btn = QPushButton("Load spectra…")
-        self._status_lbl     = QLabel("Disconnected")
+        self._status_lbl     = _StatusLabel("Disconnected")
         self._status_lbl.setWordWrap(True)
         self._status_lbl.setMaximumWidth(260)
         set_style_role(self._status_lbl, '')
@@ -557,6 +569,9 @@ class SpectrumPanel(QWidget):
         self._content_splitter.setStretchFactor(1, 1)
         self._content_splitter.setSizes([900, 280])
         root.addWidget(self._content_splitter, 1)
+        self._error_panel.setParent(self._tabs)
+        self._tabs.installEventFilter(self)
+        self._error_panel.installEventFilter(self)
         commands = QVBoxLayout(self._spectrum_command_pane)
         commands.setContentsMargins(0, 0, 0, 0)
         self._native_commands = QWidget(self._spectrum_command_pane)
@@ -828,7 +843,17 @@ class SpectrumPanel(QWidget):
                 "No references for this setup\n\nChoose Compare to see spectra from other setups."
                 if self._references else "No reference spectra\n\nUse Add spectrum or Load spectra to build a comparison.")
 
+    def _place_error_panel(self) -> None:
+        tabs, panel = self._tabs, self._error_panel
+        top = tabs.tabBar().height() + 6
+        height = min(panel.sizeHint().height(), max(0, tabs.height() - top - 6))
+        panel.setGeometry(6, top, max(0, tabs.width() - 12), height)
+        panel.raise_()
+
     def eventFilter(self, watched, event):
+        if ((watched is getattr(self, "_tabs", None) and event.type() == QEvent.Type.Resize)
+                or (watched is getattr(self, "_error_panel", None) and event.type() == QEvent.Type.Show)):
+            self._place_error_panel()
         # Interacting with an embedded row control also selects its reference.
         if event.type() in (QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress):
             reference_id = watched.property("spectrumReferenceId")
@@ -860,6 +885,9 @@ class SpectrumPanel(QWidget):
             shamrock_signal = getattr(self._ctrl, "shamrock_connection_changed", None)
             if shamrock_signal is not None:
                 self._controller_connections.connect(shamrock_signal, self._update_device_status)
+            center_signal = getattr(self._ctrl, "center_wavelength_actual", None)
+            if center_signal is not None:
+                self._controller_connections.connect(center_signal, self._on_actual_center)
             self._controller_connections.connect(self._ctrl.connected, self._on_lf6_connected)
             self._controller_connections.connect(self._ctrl.disconnected, self._on_lf6_disconnected)
             self._controller_connections.connect(self._ctrl.spectrum_ready, self._on_spectrum_ready)
@@ -873,6 +901,12 @@ class SpectrumPanel(QWidget):
                 signal = getattr(self._ctrl, signal_name, None)
                 if signal is not None and hasattr(signal, "connect"):
                     self._controller_connections.connect(signal, lambda value, source=source: self._cache_readback(source, value))
+
+    def _on_actual_center(self, actual) -> None:
+        # A panel slot rather than a follower object, so unbind drops the connection.
+        from ui.center_follow import apply_actual_center
+        apply_actual_center(self._center, actual, lambda previous, shown: self._status_lbl.setText(
+            f"Center box updated {previous:g} → {shown:g} nm to match the spectrograph readback."))
 
     def unbind_controller_signals(self) -> None:
         self._controller_connections.clear()
@@ -1139,6 +1173,7 @@ class SpectrumPanel(QWidget):
         if andor:
             summary += " · Shamrock " + ("connected" if connected else "disconnected")
         self._device_status.setText(summary)
+        set_style_role(self._device_status, 'text', tone='warning' if andor and not connected else 'success')
         self._device_status.setToolTip(text)
         self._single_detector_name.setText(short_name)
         self._single_detector_name.setToolTip(text)
@@ -1441,6 +1476,8 @@ class SpectrumPanel(QWidget):
             return
         point_id, records, paths = point
         capture = self._pair_thread
+        if capture.stop.is_set() and not paths and self._pair_result:
+            return  # the point Stop interrupted has no spectra; keep the last pair shown
         self._show_pair_point(capture, point_id, records, paths)
         if len(paths) == 2:
             elapsed = max(1e-9, time.perf_counter() - self._continuous_started_at)
@@ -1460,7 +1497,12 @@ class SpectrumPanel(QWidget):
         self._pending_acquisition = None
         self._abort_btn.setEnabled(False)
         self._stop_btn.setEnabled(False)
-        if not capture.continuous or self._pair_result_point != capture.point_id or not self._pair_result:
+        stopped = capture.stop.is_set()
+        # A point interrupted by Stop has no spectra: keep the last pair on
+        # screen instead of replacing it with an empty plot.
+        interrupted = stopped and capture.continuous and bool(self._pair_result) and not capture.paths
+        if not interrupted and (not capture.continuous or self._pair_result_point != capture.point_id
+                                or not self._pair_result):
             self._show_pair_point(capture, capture.point_id, capture.records, capture.paths)
         if capture.continuous:
             pause = getattr(self._ctrl, "set_temperature_monitor_paused", None)
@@ -1472,6 +1514,9 @@ class SpectrumPanel(QWidget):
         ]
         if capture.capture_error:
             errors.append(capture.capture_error)
+        if stopped:
+            # Stopping on request is the expected outcome, not a failure.
+            errors = [error for error in errors if "Paired spectrum acquisition stopped." not in error]
         if capture.save_error:
             errors.append(f"Save failed: {capture.save_error}")
         saved = len(capture.paths)
@@ -2145,6 +2190,7 @@ class SpectrumPanel(QWidget):
         if 'temperature interlock' in full:
             self._winspec_temperature_label.setText('InGaAs measurement BLOCKED — see error details')
         self._status_lbl.setText("Error - see details above")
+        set_style_role(self._status_lbl, 'text', tone='danger')
         self._status_lbl.setToolTip(full)
         self._error_details.setPlainText(full)
         self._error_panel.show()
@@ -2439,6 +2485,7 @@ class SpectrumPanel(QWidget):
         self._sensor_mode_hint.clear()
         self._refresh_temperature_visibility()
         self._device_status.setText("Acquisition device: disconnected")
+        set_style_role(self._device_status, 'text', tone='muted')
         self._device_status.setToolTip("")
         self._single_detector_name.setText("Current detector")
         self._single_detector_name.setToolTip("")

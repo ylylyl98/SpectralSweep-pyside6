@@ -64,6 +64,7 @@ from ui.motion_conditions_widget import MotionConditionsWidget
 from ui.motion_sequence_preview import create_motion_sequence_preview as MotionSequencePreviewDialog
 from ui.nd_calibration_widget import NDCalibrationWidget
 from ui.station_pair_controls import PAIR_LABELS, StationPairControls
+from ui.center_follow import follow_actual_center
 from ui.workflow_sections import DisclosureSection, compact_form_rows, divide_grid_fields, inline_divider
 from utils.filename_builder import (
     FilenameContext, build_base_filename, sanitize_token, format_compact_number,
@@ -1686,7 +1687,14 @@ class PowerSweepPanel(QWidget):
         for order in (("stage", "rot1", "rot2"), ("stage", "rot2", "rot1"),
                       ("rot1", "stage", "rot2"), ("rot1", "rot2", "stage"),
                       ("rot2", "stage", "rot1"), ("rot2", "rot1", "stage")):
-            self._axis_order_combo.addItem(" → ".join(order).replace("stage", "Stage").replace("rot1", "Rot1").replace("rot2", "Rot2") + " (slow → fast)", order)
+            self._axis_order_combo.addItem(" → ".join(order).replace("stage", "Stage").replace("rot1", "Rot1").replace("rot2", "Rot2"), order)
+        # The hint lives in the tooltip: with it in every item the text was
+        # cut off in the narrow settings column.
+        self._axis_order_combo.setToolTip(
+            "Nesting of the swept axes, slowest first.\n"
+            "The last swept axis runs through all its values for every\n"
+            "combination of the ones before it. Only axes set to Sweep count."
+        )
         pos_form.addRow("Scan order:", self._axis_order_combo)
         self._pos_input.setToolTip(
             "Range (start, stop, step) → points before stop\n"
@@ -1798,6 +1806,7 @@ class PowerSweepPanel(QWidget):
         self._center_spin.setDecimals(2)
         self._center_spin.setValue(cfg.lf6.center_nm)
         self._center_spin.setSuffix(" nm")
+        follow_actual_center(self._lf6, self._center_spin)
         opt_form.addWidget(QLabel("Center λ:"), 0, 0)
         opt_form.addWidget(self._center_spin, 0, 1)
         self._exp_spin = QDoubleSpinBox()
@@ -3291,6 +3300,7 @@ class PowerSweepPanel(QWidget):
                 # loses track of a still-running hardware worker.
                 self._log.append("ERROR: Sweep thread did not stop after completion.")
                 self._status_lbl.setText("Stopping…")
+                set_style_role(self._status_lbl, 'text', tone='warning', size='status')
                 return
             self._thread = None
         run = getattr(self, "_experiment_run", None)

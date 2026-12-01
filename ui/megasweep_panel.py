@@ -249,6 +249,20 @@ class _OpticalSequenceWidget(QWidget):
             )
         ])
 
+    @Slot(float)
+    def follow_actual_center(self, center_nm: float) -> None:
+        """A single recipe follows the spectrograph; a multi-row sequence is a plan."""
+        from ui.center_follow import apply_actual_center, clear_center_warning
+        if self._table.rowCount() != 1:
+            for row in range(self._table.rowCount()):
+                spin = self._table.cellWidget(row, 2)
+                if spin is not None:
+                    clear_center_warning(spin)
+            return
+        spin = self._table.cellWidget(0, 2)
+        if spin is not None:
+            apply_actual_center(spin, center_nm)
+
     def _make_center_spin(self, value: float) -> _NoWheelDoubleSpinBox:
         spin = _NoWheelDoubleSpinBox()
         spin.setRange(200, 2000)
@@ -2820,6 +2834,9 @@ class MegaSweepPanel(QWidget):
         )
 
         self._optical_widget = _OpticalSequenceWidget()
+        center_signal = getattr(self._lf6, "center_wavelength_actual", None)
+        if center_signal is not None:
+            center_signal.connect(self._optical_widget.follow_actual_center)
         self._sync_primary_optical_aliases()
         optical_controls = QWidget()
         optical_layout = QVBoxLayout(optical_controls)

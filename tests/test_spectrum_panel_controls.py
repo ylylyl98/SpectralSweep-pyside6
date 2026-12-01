@@ -21,6 +21,7 @@ class _FakeSpectrumController(QObject):
     settings_applied = Signal()
     error = Signal(str)
     shamrock_connection_changed = Signal(bool)
+    center_wavelength_actual = Signal(float)
 
     def __init__(self):
         super().__init__()

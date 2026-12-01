@@ -500,6 +500,7 @@ class MCD2100Panel(QWidget):
         connection_layout.setContentsMargins(8, 6, 8, 6)
         connection_layout.setSpacing(8)
         self.connection_status = QLabel("Disconnected")
+        set_style_role(self.connection_status, 'text', tone='muted')
         self.field_value = QLabel("N/A")
         self.temperature_value = QLabel("N/A")
         self.sample_temperature_value = QLabel("N/A")
@@ -724,6 +725,8 @@ class MCD2100Panel(QWidget):
         self.output.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._compact(self.stem, 250, 450)
         self.lf_center = self._spin(200, 1200, 1)
+        from ui.center_follow import follow_actual_center
+        follow_actual_center(self._lf6, self.lf_center)
         self.lf_exposure = self._spin(0.1, 60000, 1)
         self.lf_frames = QSpinBox(); self.lf_frames.setRange(1, 10000)
         self._compact(self.lf_center, 100, 140)
@@ -2519,12 +2522,15 @@ class MCD2100Panel(QWidget):
         self.connection_status.setText(
             "Reconnecting telemetry…" if self._detached_after_completion else "Connecting…"
         )
+        set_style_role(self.connection_status, 'text', tone='warning')
         self.connect_btn.setEnabled(False)
         try:
             self._connect_handle = self.controller.connect_async()
         except Exception as exc:
             self._connect_handle = None
             self._show_error(f"Connection failed: {exc}")
+            self.connection_status.setText("Disconnected")
+            set_style_role(self.connection_status, 'text', tone='muted')
             self._refresh_controls()
             return
         QTimer.singleShot(0, self._poll_connect)
@@ -2545,6 +2551,7 @@ class MCD2100Panel(QWidget):
         except Exception as exc:
             self._show_error(f"Connection failed: {exc}")
             self.connection_status.setText("Disconnected")
+            set_style_role(self.connection_status, 'text', tone='muted')
         else:
             self._on_connected(identity)
             self.refresh_telemetry()
@@ -2563,10 +2570,12 @@ class MCD2100Panel(QWidget):
         ):
             return
         self.connection_status.setText("Disconnecting…")
+        set_style_role(self.connection_status, 'text', tone='warning')
         try:
             self._disconnect_handle = self.controller.disconnect_async()
         except Exception as exc:
             self._show_error(f"Disconnect failed: {exc}")
+            set_style_role(self.connection_status, 'text', tone='danger')
             return
         QTimer.singleShot(0, self._poll_disconnect)
 
@@ -2585,6 +2594,7 @@ class MCD2100Panel(QWidget):
             handle.wait_drained(timeout=0)
         except Exception as exc:
             self._show_error(f"Disconnect failed: {exc}")
+            set_style_role(self.connection_status, 'text', tone='danger')
         else:
             self._on_disconnected()
         self._refresh_controls()
@@ -3027,6 +3037,7 @@ class MCD2100Panel(QWidget):
         self._last_temperature_success_at = None
         host = getattr(identity, "host", "") if identity is not None else ""
         self.connection_status.setText(f"Connected{f' — {host}' if host else ''}")
+        set_style_role(self.connection_status, 'text', tone='success')
         self.connect_btn.setText("Connect")
         self.telemetry_note.setText("Live telemetry — awaiting update")
         self._terminal_status = "Ready"
@@ -3072,6 +3083,7 @@ class MCD2100Panel(QWidget):
             self._show_completed_detach()
         else:
             self.connection_status.setText("Disconnected")
+            set_style_role(self.connection_status, 'text', tone='muted')
             self.connect_btn.setText("Connect")
             self.telemetry_note.setText("Telemetry unavailable")
             self._terminal_status = "Disconnected"
@@ -3111,6 +3123,7 @@ class MCD2100Panel(QWidget):
 
     def _show_completed_detach(self):
         self.connection_status.setText("Detached — magnet left at final field")
+        set_style_role(self.connection_status, 'text', tone='warning')
         self.connect_btn.setText("Reconnect telemetry")
         observed = (
             self._last_telemetry_time.strftime("%H:%M:%S")

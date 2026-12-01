@@ -38,6 +38,7 @@ from utils.config import cfg
 from ui.notification_settings import NotificationSettings
 from ui.workflow_sections import compact_form_rows, inline_divider
 from ui.signal_connections import SignalConnections
+from ui.center_follow import _CenterFollower
 
 
 class SettingsPanel(QWidget):
@@ -74,6 +75,10 @@ class SettingsPanel(QWidget):
             connections.connect(self._ctrl.disconnected, lambda: self._apply_btn.setEnabled(False))
             connections.connect(self._ctrl.settings_applied, lambda: self._lf6_status.setText("Applied ✓"))
             connections.connect(self._ctrl.error, lambda msg: self._lf6_status.setText(f"Error: {msg[:50]}"))
+            center_signal = getattr(self._ctrl, "center_wavelength_actual", None)
+            if center_signal is not None:
+                # Follower is parented to the box; connect via connections so unbind drops it.
+                connections.connect(center_signal, _CenterFollower(self._center).apply)
         except Exception:
             connections.clear()
             raise

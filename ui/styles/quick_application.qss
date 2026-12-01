@@ -47,6 +47,16 @@ QGroupBox[quickWorkspaceSurface="true"]::title { subcontrol-origin: margin; left
 /* Disclosure headers already own the caption of these retained groups. */
 QGroupBox[checkable="false"][quickDisclosureContent="true"] { margin-top: 0px; padding-top: 0px; }
 QLabel { background: transparent; }
+/* Status tones for labels that stay native (labels inside Quick forms get the
+   same Theme.qml colours from ParameterForm.qml). The at-sign placeholders
+   are filled in by quick_style.py for the active light/dark theme. */
+QLabel[spectralTone="danger"] { color: @tone-danger; }
+QLabel[spectralTone="warning"] { color: @tone-warning; }
+QLabel[spectralTone="success"] { color: @tone-success; }
+QLabel[spectralTone="info"], QLabel[spectralTone="primary"] { color: @tone-accentText; }
+QLabel[spectralTone="secondary"] { color: @tone-textSecondary; }
+QLabel[spectralTone="muted"] { color: @tone-textSubtle; }
+QLabel[spectralStrong="true"] { font-weight: 600; }
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QTextEdit, QPlainTextEdit {
     background: palette(base); color: palette(text); border: 1px solid palette(mid);
     border-radius: 4px; padding: 4px 7px; min-height: 18px; selection-background-color: palette(highlight);

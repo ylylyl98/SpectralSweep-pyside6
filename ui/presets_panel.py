@@ -8539,6 +8539,7 @@ class PresetsPanel(QWidget):
                 self._summary_lbl.setText("Sequence build discarded; review the draft and Apply again.")
                 self._summary_lbl.show()
                 self._status_lbl.setText("Idle")
+                set_style_role(self._status_lbl, 'text', tone='muted')
                 self._refresh_draft_state()
             self.plan_build_idle.emit()
 
@@ -8635,6 +8636,7 @@ class PresetsPanel(QWidget):
                 set_style_role(self._summary_lbl, 'text', tone='muted')
                 self._summary_lbl.show()
                 self._status_lbl.setText("Building sequence…")
+                set_style_role(self._status_lbl, 'text', tone='muted')
                 self._run_btn.setEnabled(False)
                 self._apply_btn.setEnabled(False)
                 self._refresh_readiness()
@@ -8992,6 +8994,7 @@ class PresetsPanel(QWidget):
         self._stop_event.set()
         self._stop_btn.setEnabled(False)
         self._status_lbl.setText("Stopping...")
+        set_style_role(self._status_lbl, 'text', tone='warning')
         self._refresh_run_time()
         self._log("Stop requested.")
         if getattr(self._run_worker, "preparing_run", False):
@@ -9042,10 +9045,12 @@ class PresetsPanel(QWidget):
             self._status_lbl.setText(
                 f"Saving metadata · {status.get('wait_elapsed_s', 0):.0f} s · "
                 f"saved {self._done_frames}/{self._total_points}")
+            set_style_role(self._status_lbl, 'text', tone='warning')
         elif self._stop_event.is_set() and status.get("active"):
             self._status_lbl.setText(
                 f"Stopping · waiting for LightField {status.get('phase', 'acquisition')} "
                 f"· {status.get('elapsed_s', 0):.0f} s")
+            set_style_role(self._status_lbl, 'text', tone='warning')
         elif status.get("active") and self._status_lbl.text().startswith("Saving metadata"):
             self._status_lbl.setText(
                 f"Acquiring · {status.get('phase', 'acquisition')} · "

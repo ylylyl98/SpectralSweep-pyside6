@@ -101,10 +101,27 @@ class _LF6Worker(QObject):
     backend_temperature_snapshot = Signal(object)
     sensor_preflight_finished = Signal(object)
     station_pair_finished = Signal(object)
+    center_wavelength_actual = Signal(float)  # verified spectrograph readback, nm
+
+    def _report_actual_center(self, data) -> None:
+        """Publish a center readback so every center input can follow the hardware."""
+        if isinstance(data, dict):
+            write = data.get("center_wavelength")
+            value = write.get("readback") if isinstance(write, dict) else None
+            if value is None:
+                value = data.get("wavelength_nm", data.get("center_nm"))
+        else:
+            value = data
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return
+        if np.isfinite(value) and value >= 0:
+            self.center_wavelength_actual.emit(value)
 
     def __init__(self) -> None:
         super().__init__()
-        self._setup  = None   # lf6_automation.LF6Setup or MockLF6Setup
+        self._setup  = None  # lf6_automation.LF6Setup or MockLF6Setup
         self._adapter = None  # app.devices.lf6_adapter.SpectrometerLF6
         self._state = LightFieldLifecycleState.DISCONNECTED
         self._backend = "lightfield"
@@ -305,7 +322,8 @@ class _LF6Worker(QObject):
             from app.lightfield_diagnostics import center_write_context
             with center_write_context(self._setup, source='scan recipe', backend=backend):
                 if backend == 'winspec_ingaas':
-                    adapter.configure_for_acquisition(center_nm=request['center'], exposure_ms=request['exposure'], frames=frames)
+                    self._report_actual_center(adapter.configure_for_acquisition(
+                        center_nm=request['center'], exposure_ms=request['exposure'], frames=frames))
                 else:
                     self.configure_for_acquisition(center_nm=request['center'], exposure_ms=request['exposure'], frames=frames)
             if request['reduction'] == 'average':
@@ -474,7 +492,9 @@ class _LF6Worker(QObject):
                     output_port=str(output_port),
                     shutter_mode=str(cfg.lf6.andor_shutter_mode),
                     grating=int(cfg.lf6.andor_grating),
-                    slit_width_um=float(cfg.lf6.andor_slit_width_um),
+                    # Every Shamrock connection starts from the fully open
+                    # slit; a narrower width is applied from Andor controls.
+                    slit_width_um=1000.0,
                     invert_wavelength_axis=bool(cfg.lf6.andor_invert_wavelength_axis),
                     discard_first=bool(cfg.lf6.andor_discard_first),
                     timeout_margin_s=float(cfg.lf6.andor_timeout_margin_s),
@@ -600,6 +620,12 @@ class _LF6Worker(QObject):
         except Exception as exc:
             request["error"] = exc
         finally:
+            # The pair moves each spectrograph on its own setup; publish the
+            # active one so the center inputs keep following the hardware.
+            result = request.get("result")
+            active = result.get(self._backend) if isinstance(result, dict) else None
+            if isinstance(active, dict):
+                self._report_actual_center(active.get("readback", active))
             self.station_pair_finished.emit(request)
             # A close handler can be waiting on the caller while the GUI is
             # unable to receive the queued lease-release notification.
@@ -645,6 +671,11 @@ class _LF6Worker(QObject):
             if self._adapter is not None:
                 self._adapter.invalidate_wavelengths()
             method(float(center_nm), **kwargs)
+            stats = getattr(self._setup, "center_wavelength_write_stats", None)
+            if isinstance(stats, dict) and stats.get("readback") is not None:
+                self._report_actual_center(stats["readback"])
+            else:
+                self._report_actual_center(getattr(self._setup, "_center_nm", None))
             return
         raise RuntimeError("LF6 guarded center-wavelength setter is unavailable")
 
@@ -720,6 +751,7 @@ class _LF6Worker(QObject):
         if not callable(method):
             raise RuntimeError("LightField acquisition preparation is unavailable")
         result = method(center_nm=center_nm, exposure_ms=exposure_ms, frames=frames)
+        self._report_actual_center(result)
         sensor = self.prepare_sensor_for_acquisition()
         if sensor is not None:
             result = dict(result or {}, lightfield_sensor_mode=sensor)
@@ -936,7 +968,9 @@ class _LF6Worker(QObject):
             self.error.emit("Andor controls are unavailable for this spectrum backend")
             return
         try:
-            self.andor_status_ready.emit(method(include_calibration=True))
+            snapshot = method(include_calibration=True)
+            self._report_actual_center(snapshot)
+            self.andor_status_ready.emit(snapshot)
         except Exception as exc:
             self.error.emit(f"Andor status refresh failed: {exc}")
 
@@ -952,6 +986,7 @@ class _LF6Worker(QObject):
             snapshot = read_optics(optics_setup) if requested is None else apply_optics(optics_setup, dict(requested))
             if requested is not None and self._adapter is not None:
                 self._adapter.invalidate_wavelengths()
+            self._report_actual_center(snapshot)
             self.spectrograph_status_ready.emit(snapshot)
         except Exception as exc:
             self.error.emit(f"LightField spectrograph control failed: {exc}")
@@ -997,6 +1032,7 @@ class _LF6Worker(QObject):
                     "connection_warnings": self._identity.get("connection_warnings", []),
                 }
             )
+            self._report_actual_center(snapshot)
             self.andor_controls_applied.emit(snapshot)
             self.andor_status_ready.emit(snapshot)
         except Exception as exc:
@@ -1060,6 +1096,7 @@ class LF6Controller(QObject):
     capture_stalled = Signal(object)
     sensor_preflight_finished = Signal(object)
     station_changed = Signal(str)
+    center_wavelength_actual = Signal(float)  # verified spectrograph readback, nm
 
     _connect_requested = Signal(bool, str)
     _disconnect_requested = Signal()
@@ -1134,6 +1171,7 @@ class LF6Controller(QObject):
         self._worker.backend_temperature_snapshot.connect(self.backend_temperature_snapshot)
         self._worker.sensor_preflight_finished.connect(self._on_sensor_preflight_finished)
         self._worker.station_pair_finished.connect(self._on_station_pair_finished)
+        self._worker.center_wavelength_actual.connect(self._on_center_wavelength_actual)
 
         self._connect_requested.connect(self._worker.connect_instrument)
         self._disconnect_requested.connect(self._worker.disconnect_instrument)
@@ -1346,6 +1384,12 @@ class LF6Controller(QObject):
             float(exposure_ms), float(center_nm), int(accumulations)
         )
 
+    @Slot(float)
+    def _on_center_wavelength_actual(self, center_nm: float) -> None:
+        # The saved default follows the hardware so every panel starts from it.
+        cfg.lf6.center_nm = float(center_nm)
+        self.center_wavelength_actual.emit(float(center_nm))
+
     def set_center_wavelength_when_ready(self, center_nm: float, **kwargs) -> None:
         """Set center wavelength through the shared LF6 setup after readiness."""
         self._worker.set_center_wavelength_when_ready.__func__(
@@ -1368,8 +1412,10 @@ class LF6Controller(QObject):
         """Shared LightField preflight used by every acquisition tab."""
         if self.backend == "winspec_ingaas":
             self.ensure_light_path()
-            return self.adapter.configure_for_acquisition(
+            result = self.adapter.configure_for_acquisition(
                 center_nm=center_nm, exposure_ms=exposure_ms, frames=frames)
+            self._worker._report_actual_center(result)
+            return result
         return self._worker.configure_for_acquisition.__func__(
             self._worker, center_nm=center_nm, exposure_ms=exposure_ms, frames=frames
         )

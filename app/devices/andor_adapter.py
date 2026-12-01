@@ -345,7 +345,7 @@ class AndorSDK2Setup:
                     if self.options.cooler_on_connect:
                         raise
                     connection_warnings.append(f"cooler-off was not confirmed: {exc}")
-            self._configure_optics_on_owner()
+            connection_warnings.extend(self._configure_optics_on_owner())
             info = camera.get_device_info()
             self._identity = {
                 "backend": "andor_sdk2",
@@ -379,15 +379,36 @@ class AndorSDK2Setup:
             self._spectrograph = None
             raise
 
-    def _configure_optics_on_owner(self) -> None:
+    def _configure_optics_on_owner(self) -> list[str]:
+        """Apply the configured grating and slit; return warnings for the UI."""
         spec = self._require_spectrograph()
+        warnings: list[str] = []
         if hasattr(spec, "set_grating"):
             spec.set_grating(int(self.options.grating))
-        if hasattr(spec, "set_slit_width"):
-            spec.set_slit_width(
-                "input_side", float(self.options.slit_width_um) * 1e-6
-            )
+        warnings.extend(self._apply_connect_slit_on_owner())
         self._stored_calibration_cache.clear()
+        return warnings
+
+    def _apply_connect_slit_on_owner(self) -> list[str]:
+        """Put the input slit at its connect width on every Shamrock connection."""
+        spec = self._require_spectrograph()
+        warnings: list[str] = []
+        present = getattr(spec, "is_slit_present", None)
+        if hasattr(spec, "set_slit_width") and (not callable(present) or present("input_side")):
+            target = float(self.options.slit_width_um)
+            actual = None
+            # The slit is commanded again if its readback is not the configured
+            # width, so a startup value never silently stays in place.
+            for _ in range(2):
+                result = spec.set_slit_width("input_side", target * 1e-6)
+                actual = float(result if result is not None else spec.get_slit_width("input_side")) * 1e6
+                if abs(actual - target) <= max(0.5, target * 0.01):
+                    break
+            else:
+                warnings.append(
+                    f"input slit reads {actual:.1f} µm, not the configured {target:.1f} µm")
+                log.warning("Shamrock input slit readback %.1f um != configured %.1f um", actual, target)
+        return warnings
 
     @staticmethod
     def _plain_value(value: Any) -> Any:
@@ -732,14 +753,33 @@ class AndorSDK2Setup:
         if not np.isfinite(center_nm) or center_nm < 0:
             raise ValueError("Andor center must be finite and non-negative")
         spec = self._require_spectrograph()
-        if center_nm == 0.0:
-            spec.goto_zero_order()
-            if not spec.is_at_zero_order():
-                raise RuntimeError("Zero-order position was not confirmed by the Shamrock")
-            result = None
-        else:
-            result = spec.set_wavelength(center_nm * 1e-9)
-        return float(result if result is not None else spec.get_wavelength()) * 1e9
+        # A move that does not land is repeated rather than only reported. The
+        # last attempt re-homes the grating drive first.
+        attempts = 3
+        failure = ""
+        for attempt in range(1, attempts + 1):
+            try:
+                if attempt == attempts:
+                    reset = getattr(spec, "reset_wavelength", None)
+                    if callable(reset):
+                        reset()
+                confirmed = True
+                if center_nm == 0.0:
+                    spec.goto_zero_order()
+                    confirmed = bool(spec.is_at_zero_order())
+                else:
+                    spec.set_wavelength(center_nm * 1e-9)
+                actual = float(spec.get_wavelength()) * 1e9
+                if confirmed and np.isfinite(actual) and abs(actual - center_nm) <= 0.1:
+                    if attempt > 1:
+                        log.warning("Shamrock reached %.3f nm on attempt %d (%s)", center_nm, attempt, failure)
+                    return actual
+                failure = ("Zero-order position was not confirmed by the Shamrock" if not confirmed else
+                           f"Wavelength readback {actual:.3f} nm does not match requested {center_nm:.3f} nm")
+            except Exception as exc:
+                failure = f"{type(exc).__name__}: {exc}"
+            log.warning("Shamrock center move to %.3f nm failed on attempt %d: %s", center_nm, attempt, failure)
+        raise RuntimeError(f"Shamrock did not reach {center_nm:g} nm after {attempts} attempts. {failure}")
 
     def apply_center_wavelength(self, center_nm, *, stop_event=None) -> float:
         """Apply the Shamrock wavelength without writing any camera or exit settings."""
@@ -1042,8 +1082,9 @@ class AndorSDK2Setup:
                 )
                 self._spectrograph = spec
                 self._stored_calibration_cache.clear()
-                if warning:
-                    self._identity.setdefault("connection_warnings", []).append(warning)
+                warnings = ([warning] if warning else []) + self._apply_connect_slit_on_owner()
+                if warnings:
+                    self._identity.setdefault("connection_warnings", []).extend(warnings)
         self._call(reconnect)
 
     def set_cooler(self, on: bool) -> None:

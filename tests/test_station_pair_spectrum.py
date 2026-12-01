@@ -653,3 +653,27 @@ def test_dual_detector_recipes_are_remembered_separately_across_sessions(monkeyp
         for widget in (panel, restored, fresh):
             widget.close()
             widget.deleteLater()
+
+
+def test_stopping_a_pair_run_keeps_the_last_pair_and_shows_no_error():
+    quick_application()
+    panel = SpectrumPanel(PreviewSpectrumController())
+    try:
+        stop = Event()
+        stop.set()
+        halted = {"error": "Paired spectrum acquisition stopped."}
+        panel._pair_result, panel._pair_result_point = ("andor_ingaas", {}, {}, None), 1
+        panel._pair_thread = SimpleNamespace(
+            continuous=True, stop=stop, point_id=2, paths={}, complete_points=1, backend="andor_ingaas",
+            records={"lightfield": halted, "andor_ingaas": dict(halted)}, manifest_path=None,
+            capture_error="", save_error="", deleteLater=lambda: None)
+        panel._pending_acquisition = "pair_run"
+        panel._on_pair_point((2, panel._pair_thread.records, {}))  # the thread reports the interrupted point
+        assert panel._pair_result_point == 1
+        panel._on_pair_finished()
+        assert panel._pair_result_point == 1
+        assert panel._error_panel.isHidden()
+        assert panel._status_lbl.text().startswith("Paired run stopped")
+    finally:
+        panel.close()
+        panel.deleteLater()

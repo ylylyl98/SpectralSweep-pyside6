@@ -61,6 +61,7 @@ from copy import deepcopy
 from ui.sensor_readout_preflight import ensure_sensor_readout
 from app.engine.mcd_paired_spectra import MCDPairedSpectra
 from ui.station_pair_controls import StationPairControls
+from ui.center_follow import follow_actual_center
 from app.experiment_metadata import ExperimentMetadataService, instrument_inventory
 from app.engine.mcd_point_pairing import field_points, FieldStability, validate_pair_fields
 from app.engine.mcd_metadata import condition_metadata_summary, finalize_mcd_metadata
@@ -1531,6 +1532,7 @@ class MCDPanel(QWidget):
             conn_buttons.setColumnStretch(column, 1)
         conn_buttons.addWidget(self._refresh_btn, 1, 0)
         self._identity = QLabel("Disconnected")
+        set_style_role(self._identity, 'text', tone='muted')
         self._identity.setToolTip("Device name reported by the APS100 (*IDN?).")
         self._field = QLabel("—")
         self._field.setToolTip(
@@ -1814,6 +1816,7 @@ class MCDPanel(QWidget):
         )
         self._center = self._double_spin(1.0, 3000.0, cfg.lf6.center_nm, 2, " nm")
         self._center.setToolTip("Spectrometer center wavelength in nm.")
+        follow_actual_center(self._lf6, self._center)
         self._frames = QSpinBox()
         self._frames.setToolTip(
             "LightField frames/accumulations averaged into each spectrum."
@@ -2181,6 +2184,7 @@ class MCDPanel(QWidget):
         self._stop_btn.setToolTip(
             "Request a clean stop and pause the APS100."
         )
+        set_style_role(self._stop_btn, 'stopAction')
         self._stop_btn.setEnabled(False)
         self._progress = QProgressBar()
         self._progress.setToolTip(
@@ -2409,6 +2413,7 @@ class MCDPanel(QWidget):
         except Exception:
             pass
         self._identity.setText("Connecting…")
+        set_style_role(self._identity, 'text', tone='warning')
         self._magnet.connect_instrument(
             cfg.magnet.visa_resource,
             use_mock=self._mock.isChecked(),
@@ -2417,16 +2422,19 @@ class MCDPanel(QWidget):
     @Slot(object)
     def _on_magnet_connected(self, identity) -> None:
         self._identity.setText(identity.display_name)
+        set_style_role(self._identity, 'text', tone='success')
         self._append_log(f"Connected: {identity.display_name}")
 
     @Slot()
     def _on_magnet_disconnected(self) -> None:
         self._identity.setText("Disconnected")
+        set_style_role(self._identity, 'text', tone='muted')
         self._field.setText("—")
         self._field_caption.setText("Magnet field")
         self._current_field.setText("N/A")
         self._output.setText("—")
         self._heater.setText("—")
+        set_style_role(self._heater, '')
         self._sweep.setText("—")
         self._fault.setText("—")
         self._mode_notice.setText(
@@ -2448,6 +2456,7 @@ class MCDPanel(QWidget):
         operating_mode = str(getattr(snapshot, "operating_mode", "Manual"))
         heater_text = "ON — driven" if snapshot.heater_on else "OFF — persistent"
         self._heater.setText(f"{heater_text} · {operating_mode}")
+        set_style_role(self._heater, 'text', tone='warning' if snapshot.heater_on else 'muted')
         self._sweep.setText(snapshot.sweep_state)
         if not math.isfinite(snapshot.field_t) or abs(snapshot.field_t) > _mcd_field_limit():
             self._mode_notice.setText(
@@ -2581,10 +2590,12 @@ class MCDPanel(QWidget):
                 self._sweep.setText(label)
         elif label == "heater warming":
             self._heater.setText("ON — driven · warming")
+            set_style_role(self._heater, 'text', tone='warning')
             self._field_caption.setText("Magnet field (live)")
             self._sweep.setText("heater warming")
         elif label == "heater cooling":
             self._heater.setText("OFF — persistent · cooling")
+            set_style_role(self._heater, 'text', tone='muted')
             self._field_caption.setText("Magnet field (stored)")
             self._sweep.setText("heater cooling")
         elif label == "field settling":
@@ -2635,6 +2646,8 @@ class MCDPanel(QWidget):
         self._show_log_chk.setChecked(True)
         self._append_log(f"ERROR: {message}")
         self._run_status.setText("Magnet error")
+        if self._identity.text() == "Connecting…":
+            set_style_role(self._identity, 'text', tone='danger')
         if self._safe_magnet_operation_active:
             self._safe_move_incomplete = message
             self._safe_state.setText(f"INCOMPLETE — {message}; final state not verified")

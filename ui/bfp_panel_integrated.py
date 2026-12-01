@@ -73,6 +73,7 @@ from copy import deepcopy
 from ui.sensor_readout_preflight import ensure_sensor_readout
 from ui.spectrum_pair import SpectrumPairCapture, SpectrumPairDisplay
 from ui.station_pair_controls import PAIR_LABELS, StationPairControls
+from ui.center_follow import follow_actual_center
 from app.experiment_metadata import ExperimentMetadataService, instrument_inventory
 
 
@@ -1539,6 +1540,7 @@ class BFPPanel(QWidget):
             widget.valueChanged.connect(self._update_est)
         self._auto_save_csv_chk.toggled.connect(self._persist_ui_config)
         if self._ctrl is not None:
+            follow_actual_center(self._ctrl, self._center_spin)
             self._ctrl.connected.connect(self._on_lf6_connected)
             self._ctrl.disconnected.connect(self._on_lf6_disconnected)
             lock = getattr(self._ctrl, "switching_lock_changed", None)
