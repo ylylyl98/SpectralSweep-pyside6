@@ -65,10 +65,13 @@ class ApplicationStyle(QObject):
         self._watcher.directoryChanged.connect(self._changed)
         self._last_source = None
         self._last_palette_key = app.palette().cacheKey()
+        # "@name" placeholders in the QSS, replaced on load. Theme-dependent
+        # colours that have no QPalette role (see quick_style.py).
+        self.tokens: dict[str, str] = {}
 
     def reload(self) -> bool:
         try:
-            source = read_style(self.path)
+            raw = read_style(self.path)
         except (OSError, UnicodeError, ValueError) as exc:
             self.last_error = str(exc)
             self.failed.emit(self.last_error)
@@ -79,11 +82,14 @@ class ApplicationStyle(QObject):
         # Reapplying identical QSS repolishes every retained source control and
         # Quick host. Keep explicit reload/error/watch semantics without that
         # whole-window layout work when the stylesheet has not changed.
+        source = raw
+        for name, value in self.tokens.items():
+            source = source.replace(name, value)
         if (self.app.styleSheet() != source
                 or self.app.palette().cacheKey() != self._last_palette_key):
             self.app.setStyleSheet(source)
         self._last_palette_key = self.app.palette().cacheKey()
-        self._last_source = source
+        self._last_source = raw
         self.last_error = ""
         self._sync_watches()
         self.reloaded.emit(str(self.path))

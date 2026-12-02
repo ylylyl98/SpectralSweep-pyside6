@@ -65,13 +65,9 @@ class FilenamePowerTests(unittest.TestCase):
         ctx = _context(nominal_power_uw="", power_coefficient=2)
         self.assertEqual(resolve_power_uw(ctx), (None, "missing"))
 
-    def test_dot_decimal_style_is_opt_in_and_legacy_p_style_remains_default(self):
-        legacy = _context(center_nm=750.25, exposure_ms=125.0)
-        dotted = _context(
-            center_nm=750.25,
-            exposure_ms=125.0,
-            decimal_style="dot",
-        )
+    def test_decimal_point_is_default_and_legacy_p_style_is_opt_in(self):
+        legacy = _context(center_nm=750.25, exposure_ms=125.0, decimal_style="p")
+        dotted = _context(center_nm=750.25, exposure_ms=125.0)
 
         self.assertIn(
             "750p25nmc_0p125sx1",
@@ -82,6 +78,14 @@ class FilenamePowerTests(unittest.TestCase):
             build_base_filename(dotted, ["center", "exposure"]),
         )
 
+
+    def test_sample_id_with_a_slash_is_one_folder_not_a_subfolder(self):
+        from pathlib import Path
+        from utils.filename_builder import sample_folder_name
+
+        self.assertEqual(sample_folder_name(" YZ365/p5 "), "YZ365_p5")
+        self.assertEqual(len(Path("root", sample_folder_name("a\b:c?")).parts), 2)
+        self.assertEqual(sample_folder_name("", "SampleID"), "SampleID")
 
 if __name__ == "__main__":
     unittest.main()

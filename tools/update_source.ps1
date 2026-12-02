@@ -24,8 +24,20 @@ function Assert-Safe {
     }
     # Only inspect likely launchers; never print command lines, which may contain secrets.
     try {
+        # The launcher that started this update (launch.bat -> start_source.ps1)
+        # is an ancestor of this process, not another running instance.
+        $ancestors = @{}
+        $current = Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction Stop
+        for ($depth = 0; $current -and $depth -lt 16; $depth++) {
+            $parent = Get-CimInstance Win32_Process -Filter "ProcessId = $($current.ParentProcessId)" -ErrorAction Stop
+            # A parent created after its child is a reused PID, not a real ancestor.
+            if (-not $parent -or $parent.CreationDate -gt $current.CreationDate) { break }
+            $ancestors[[int]$parent.ProcessId] = $true
+            $current = $parent
+        }
         $processes = Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe' OR Name = 'SpectralSweep.exe' OR Name = 'cmd.exe'" -ErrorAction Stop
         foreach ($process in $processes) {
+            if ($ancestors.ContainsKey([int]$process.ProcessId)) { continue }
             $line = [string]$process.CommandLine
             $exe = [string]$process.ExecutablePath
             if (($exe -and $exe.StartsWith($root + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) -or

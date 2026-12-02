@@ -41,6 +41,14 @@ class _FakeSMUController(QObject):
         self.limit_apply_calls = []
         self.limit_read_calls = []
         self.dirty_limit_addresses = []
+        self.info: dict[str, dict] = {}
+        self.current_limits: dict[str, float] = {}
+
+    def smu_info(self, role):
+        return self.info.get(role)
+
+    def applied_current_limit(self, role):
+        return self.current_limits.get(role)
 
     def connect_instrument(self, visa_addrs, role_map, termination, compliance):
         self.connect_calls.append((visa_addrs, role_map, termination, compliance))
@@ -182,7 +190,7 @@ class KeithleyControlTests(unittest.TestCase):
         )
         self.assertEqual(applied_address, address)
         self.assertAlmostEqual(compliance, 500e-9)
-        self.assertAlmostEqual(current_range, 1e-6)
+        self.assertIsNone(current_range)
         self.assertAlmostEqual(voltage_range, 20.0)
 
         with patch("ui.instrument_panel.cfg.save"):
@@ -194,7 +202,91 @@ class KeithleyControlTests(unittest.TestCase):
         status = section._limit_status_by_role["Vbg"]
         self.assertEqual(status.text(), "Applied")
         self.assertIn("500 nA", status.toolTip())
-        self.assertEqual(range_combo.currentText(), "1 µA")
+        self.assertEqual(range_combo.text(), "1 µA (auto)")
+
+    def test_236_limits_model_status_and_range_label(self):
+        ctrl = _FakeSMUController()
+        ctrl.is_connected = True
+        ctrl.info = {
+            "Vbg": {"model": "236", "max_voltage_V": 110.0,
+                    "current_ranges_A": (1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1)},
+            "Vtg": {"model": "2400", "max_voltage_V": 200.0,
+                    "current_ranges_A": (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0)},
+        }
+        section = _SMUSection(ctrl)
+        a236, a2400 = "GPIB0::16::INSTR", "GPIB0::1::INSTR"
+        self._select(section._role_vbg, a236)
+        self._select(section._role_vtg, a2400)
+        section._volt_comp_by_role["Vbg"].setValue(150.0)
+        with patch("ui.instrument_panel.cfg.save"):
+            section._on_connected([a236, a2400])
+        vbg_v, vbg_i = section._volt_comp_by_role["Vbg"], section._curr_comp_by_role["Vbg"]
+        self.assertEqual(vbg_v.maximum(), 110.0)
+        self.assertEqual(vbg_v.value(), 110.0)
+        self.assertEqual(section._limit_status_by_role["Vbg"].text(), "Modified - Apply")
+        self.assertEqual(section._volt_comp_by_role["Vtg"].maximum(), 200.0)
+        self.assertAlmostEqual(vbg_i.minimum(), 0.001)
+        self.assertAlmostEqual(vbg_i.maximum(), 0.105e9)
+        vbg_i.setValue(0.5)
+        self.assertIsNone(section._validate_role_limits("Vbg"))
+        self.assertEqual(section._format_current_A(5e-10), "500 pA")
+        self.assertEqual(
+            section._status.text(), f"Connected: {a236} (236), {a2400} (2400)"
+        )
+        self.assertIn("236", section._role_combos["Vbg"].toolTip())
+        with patch("ui.instrument_panel.cfg.save"):
+            ctrl.limits_result.emit(
+                "read", a236, {"curr": 5e-10, "curr_range_actual": 1e-9, "volt": 110.0}
+            )
+        self.assertEqual(section._curr_range_by_role["Vbg"].text(), "1 nA (auto)")
+        ctrl.disconnect_instrument()
+        self.assertEqual(section._volt_comp_by_role["Vbg"].maximum(), 200.0)
+        self.assertEqual(section._curr_comp_by_role["Vbg"].minimum(), 1.0)
+
+    def test_output_indicator_and_at_limit_current_from_readings(self):
+        ctrl = _FakeSMUController()
+        ctrl.current_limits = {"Vbg": 1e-6}
+        manual = _ManualControlSection(ctrl)
+        label, current = manual._output_lbl["Vbg"], manual._current_lbl["Vbg"]
+        self.assertEqual(label.text(), "Output —")
+        ctrl.readings_ready.emit({"Vbg_meas": 1.0, "Ibg": 0.96e-6, "Vbg_output": True})
+        self.assertEqual(label.text(), "Output ON")
+        self.assertEqual(label.property("spectralTone"), "info")
+        self.assertTrue(current.text().endswith("(at limit)"))
+        self.assertEqual(current.property("spectralTone"), "danger")
+        ctrl.readings_ready.emit({"Vbg_meas": 1.0, "Ibg": 0.5e-6, "Vbg_output": False})
+        self.assertEqual(label.text(), "Output OFF")
+        self.assertNotIn("limit", current.text())
+        self.assertEqual(current.property("spectralTone"), "")
+        ctrl.readings_ready.emit({"Vbg_meas": 1.0, "Ibg": 0.5e-6, "Vbg_output": None})
+        self.assertEqual(label.text(), "Output —")
+        self.assertLessEqual(manual.minimumSizeHint().width(), 340)
+
+    def test_worker_adds_output_state_and_survives_failing_query(self):
+        class _Inst:
+            def __init__(self, state):
+                self.state = state
+
+            def output_state(self):
+                if isinstance(self.state, Exception):
+                    raise self.state
+                return self.state
+
+        class _Dev(_ManualDevice):
+            def _instrument_for_role(self, role):
+                return {"Vbg": _Inst("1"), "Vtg": _Inst(RuntimeError("boom"))}[role]
+
+        worker = _SMUWorker()
+        worker._device = _Dev(roles=("Vbg", "Vtg"))
+        readings, errors = [], []
+        worker.readings_ready.connect(readings.append)
+        worker.error.connect(errors.append)
+        worker._emit_live_readings()
+        self.assertEqual(errors, [])
+        self.assertIs(readings[0]["Vbg_output"], True)
+        self.assertIsNone(readings[0]["Vtg_output"])
+        self.assertEqual(readings[0]["Vbg_meas"], 1.2)
+        self.assertNotIn("Vbias_output", readings[0])
 
     def test_connect_waits_for_default_limit_verification(self):
         ctrl = _FakeSMUController()
@@ -464,7 +556,7 @@ class KeithleyControlTests(unittest.TestCase):
         self.assertEqual(device.pre_read_calls, ["Vbg"])
         self.assertEqual(device.snapshot_calls, ["Vbg"])
         self.assertEqual(len(readings), 1)
-        self.assertEqual(set(readings[0]), {"Vbg_meas", "Ibg"})
+        self.assertEqual(set(readings[0]), {"Vbg_meas", "Ibg", "Vbg_output"})
 
     def test_read_all_refreshes_each_connected_keithley_once(self):
         worker = _SMUWorker()
@@ -576,8 +668,8 @@ class KeithleyControlTests(unittest.TestCase):
         self.assertAlmostEqual(
             restored_smu._volt_comp_by_role["Vbg"].value(), 25.0
         )
-        self.assertAlmostEqual(
-            restored_smu._curr_range_by_role["Vbg"].currentData(), 1e-6
+        self.assertEqual(
+            restored_smu._curr_range_by_role["Vbg"].text(), "1 µA (auto)"
         )
         self.assertAlmostEqual(restored_manual._step_spn.value(), 0.25)
         self.assertAlmostEqual(restored_manual._target_spn["Vbg"].value(), 1.5)

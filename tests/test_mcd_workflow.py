@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -216,6 +216,23 @@ def _workflow_params(base_output_dir: str) -> dict:
 
 
 class MCDWorkflowTests(unittest.TestCase):
+    def test_paired_history_checks_station_before_applying_any_setting(self):
+        panel = MCDPanel(_PanelMagnetController(), _EmptyController(), _EmptyController(), _EmptyController())
+        self.addCleanup(panel.close)
+        pair = {"lightfield": {"center_nm": 720, "exposure_ms": 200, "frames": 1},
+                "andor_si": {"center_nm": 500, "exposure_ms": 50, "frames": 2}}
+        controls = panel._pair_controls
+        controls.set_station("default")
+        center = panel._center.value()
+        with self.assertRaisesRegex(ValueError, "attoDRY2100"):
+            panel.apply_saved_experiment_settings({"center_nm": 515, "paired_recipes": pair})
+        self.assertEqual(panel._center.value(), center)
+        controls.set_station("attodry2100")
+        panel.apply_saved_experiment_settings({"paired_recipes": pair})
+        self.assertEqual(controls.recipes(), pair)
+        panel.apply_saved_experiment_settings({"center_nm": 515})
+        self.assertFalse(controls.andor_backend)
+
     def test_stop_between_conditions_retains_first_condition_bookkeeping(self):
         magnet = MockAPS100Adapter(time_scale=1.0)
         magnet.connect()
@@ -678,11 +695,12 @@ class MCDWorkflowTests(unittest.TestCase):
             with csv_path.open(newline="", encoding="utf-8") as handle:
                 rows = list(csv.reader(handle))
             self.assertEqual(rows[0][:16], MCD_SCALAR_FIELDS)
-            self.assertEqual(rows[0][16:], ["field_quality", "700.000000", "701.000000", "702.000000"])
+            self.assertEqual(rows[0][16:], ["field_quality", "700.0000", "701.0000", "702.0000"])
             self.assertGreaterEqual(len(rows), 5)
             angles = [float(row[4]) for row in rows[1:5]]
             self.assertEqual(angles, [45.0, 135.0, 135.0, 45.0])
             for row in rows[1:]:
+                self.assertEqual(len(row), len(rows[0]))
                 self.assertEqual(row[2], "forward")
                 self.assertEqual(row[3], "up")
                 self.assertAlmostEqual(float(row[7]), (float(row[5]) + float(row[6])) / 2.0)
@@ -695,9 +713,49 @@ class MCDWorkflowTests(unittest.TestCase):
             metadata_path = csv_path.with_suffix(".meta.json")
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             self.assertEqual(metadata["status"], "completed")
+            self.assertEqual(metadata["csv_scalar_columns"], rows[0][:17])
             self.assertIn("aps100_slow_rate_profile", metadata)
             self.assertFalse(any(csv_path.parent.glob("mcd_*.csv")))
             self.assertEqual(magnet.get_sweep_state(), "pause")
+
+    def test_dual_detector_mcd_rows_link_field_quality_to_both_spectra(self):
+        for mode in ("continuous", "point_pairing"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp_dir:
+                magnet = MockAPS100Adapter(time_scale=6.0)
+                magnet.connect()
+                rotation = _Rotation()
+                controller = _LF6Controller(_Spectrum(rotation))
+                controller.validate_station_pair = Mock()
+                controller.acquire_station_pair = Mock(return_value={
+                    "lightfield": {"wavelengths": [700, 701], "counts": [11, 12]},
+                    "andor_si": {"wavelengths": [800, 802], "counts": [21, 22]},
+                })
+                params = _workflow_params(temp_dir)
+                params.update(acquisition_mode=mode, paired_backend="andor_si", paired_recipes={},
+                              point_hold_s=0, point_tolerance_t=0.001)
+                worker = _ContinuousMCDWorker(params, _MagnetController(magnet), controller,
+                                              _RotationController(rotation), None)
+                path = Path(worker._run()["csv_path"])
+                with path.open(newline="", encoding="utf-8") as handle:
+                    header, *rows = csv.reader(handle)
+                expected = list(MCD_SCALAR_FIELDS)
+                if mode == "point_pairing":
+                    expected.extend(["target_field_T", "pair_id", "angle_label"])
+                self.assertEqual(header, expected + ["field_quality", "point_id"])
+                metadata = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(metadata["csv_scalar_columns"], header)
+                self.assertTrue(rows)
+                for row in rows:
+                    self.assertEqual(len(row), len(header))
+                ids = [row[-1] for row in rows]
+                self.assertTrue(all(ids))
+                self.assertEqual(len(set(ids)), len(rows))
+                for detector, wavelengths in (("PIXIS", ["700.0000", "701.0000"]),
+                                              ("Andor_Si", ["800.0000", "802.0000"])):
+                    with path.with_name(f"{path.stem}_{detector}.csv").open(newline="") as handle:
+                        reader = csv.DictReader(handle)
+                        self.assertEqual(reader.fieldnames[-2:], wavelengths)
+                        self.assertEqual([row["point_id"] for row in reader], ids)
 
     def test_stop_preserves_partial_csv_and_marks_metadata_stopped(self):
         magnet = MockAPS100Adapter(time_scale=60.0)
@@ -958,6 +1016,7 @@ class MCDWorkflowTests(unittest.TestCase):
         self.assertAlmostEqual(rows[1]["vbg_v"], -0.25)
 
         # Doping / E-field: Vtg/Vbg are back-computed from the gate ratio.
+        original_check = panel._condition_table.item(0, 0)
         panel._gate_entry_mode.setCurrentIndex(
             panel._gate_entry_mode.findData("doping_efield")
         )
@@ -966,6 +1025,7 @@ class MCDWorkflowTests(unittest.TestCase):
         panel._gate_entry_add.click()
         rows = panel._condition_rows()
         self.assertEqual(len(rows), 3)
+        self.assertIs(panel._condition_table.item(0, 0), original_check)
         self.assertAlmostEqual(rows[2]["vtg_v"], 0.5)
         self.assertAlmostEqual(rows[2]["vbg_v"], 0.25)
         self.assertAlmostEqual(rows[2]["doping_v"], 1.0)

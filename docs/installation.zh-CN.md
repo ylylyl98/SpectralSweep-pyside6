@@ -124,11 +124,11 @@ py -3.13 -m venv .venv-pyside6-313
 这个环境名称与 `launch.bat` 的识别规则一致；显式使用解释器路径，无需执行 PowerShell 激活脚本。
 `requirements-quick.txt` 包含应用依赖，并固定已验证的 PySide6 6.11.0。
 
-首次双击根目录 **`launch.bat`**，自动创建带应用图标的 **SpectralSweep (Source)** 桌面快捷方式，
-检查远端最新 `main`，安全更新后启动当前文件夹的应用。以后双击桌面图标即可完成同样的更新和启动。
-需要单击启动时，先启动一次，再右键运行中应用的任务栏图标，选择 **Pin to taskbar**。
-请固定源码版图标，原安装版图标仍启动安装版。应用运行中点击任务栏图标只会切回窗口；
-关闭应用后再次启动才检查更新。
+首次双击根目录 **`launch.bat`**，会在桌面和开始菜单中添加 **SpectralSweep (Source)**，
+再检查远端最新 `main` 并启动当前文件夹的应用。两个快捷方式都会执行同样的更新和启动流程。
+要固定源码版，在开始菜单找到 **SpectralSweep (Source)**，右键选择 **固定到任务栏**（在“所有应用”列表中位于“更多”下）。
+也可以右键运行中应用的任务栏图标并选择 **固定到任务栏**。应用运行中点击任务栏图标会切回窗口，
+关闭后再次启动才检查更新。
 
 自动更新需要 Git 克隆的项目、当前 `main` 跟踪远端 `main`、没有未提交文件，
 且该文件夹没有应用或 Git 操作正在运行。仅执行快进更新。
@@ -139,7 +139,7 @@ py -3.13 -m venv .venv-pyside6-313
 
 不检查 Git 更新而直接启动：运行 `.\.venv-pyside6-313\Scripts\python.exe main.py`。
 依赖安装、帮助、smoke-test 和隔离预览参数会跳过创建快捷方式与 Git 更新。
-它创建/选择项目环境，并在 `requirements.txt` 变化时检查依赖。
+它创建/选择项目环境，并在 `requirements-quick.txt`（及其包含的 `requirements.txt`）变化时检查依赖。
 `.\launch.bat --install` 仅检查/安装 Python 依赖；`.\launch.bat --update-deps` 会升级依赖。
 升级后需要回到固定 Qt 版本时，重新安装 `requirements-quick.txt`。
 
@@ -195,14 +195,13 @@ NI GPIB 控制器可能还需要 [NI-488.2](https://www.ni.com/en/support/downlo
 <a id="pm100d"></a>
 ### Thorlabs PM100D
 
-从 [Thorlabs 功率计软件页面](https://www.thorlabs.com/software-pages/PM100x)取得驱动/工具，
-并准备 [VISA 运行环境](#visa)。当前 GUI 通过 **PyVISA/SCPI** 通信；
-仓库中遗留的 `TLPMX.py` 和 `TLPMX_64.dll` 属于另一套接口。
+从 [Thorlabs 功率计软件页面](https://www.thorlabs.com/software-pages/PM100x)取得驱动和工具。
+SpectralSweep 优先尝试 [VISA](#visa)。如果 VISA 未找到 PM100D，或无法打开所选功率计，
+程序会尝试使用 Thorlabs TLPMX 驱动。
 
-OPM 可能将设备设为较新的 TLPMX 驱动。
-如果功率计在 OPM 中可用，却不能作为 VISA USB 仪器列出，按
+如果功率计在 OPM 中可用，关闭 OPM 后可在 SpectralSweep 中扫描。如需使用 NI-VISA，请按
 [官方 OPM 手册的 Driver Switcher 章节](https://media.thorlabs.com/contentassets/012d23129bc54ff2bfdbf4c6d4a306fa/tl_opm_v7.0.pdf?v=1117095710)
-选择本 GUI 使用的 **NI-VISA/PM100D** 驱动路径。
+选择 **NI-VISA/PM100D** 驱动。
 驱动选择也会影响其他使用该功率计的程序；切换时关闭这些应用，
 之后在 VISA 工具及 SpectralSweep 中确认 USB 资源与序列号。
 

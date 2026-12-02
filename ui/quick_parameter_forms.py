@@ -408,9 +408,16 @@ class WidgetsParameterAdapter(QObject):
         return True
 
     def refresh(self):
-        """Explicit fresh snapshot for command/session boundaries and fallback."""
+        """Reconcile the complete presentation when it is shown or polled."""
         self._refresh_fields(self._fields, choices=True)
         self._dirty_fields.clear()
+
+    def discard_edits(self):
+        affected = [field for field in self._fields if field in self._drafts or field.invalid or field.error]
+        self._drafts.clear()
+        for field in affected:
+            field.publish(invalid=False, error="")
+        self._refresh_fields(affected, choices=False)
 
     def refresh_dirty(self):
         if self._closed or not self._dirty_fields:
@@ -569,7 +576,7 @@ class WidgetsParameterAdapter(QObject):
         if not isinstance(widget, (QPushButton, QToolButton)) or widget.menu() is None:
             return False
         widget.menu().aboutToShow.emit()
-        self.refresh()
+        self._refresh_fields((field,), choices=False)
         return True
 
     def open_choice(self, field):
@@ -715,7 +722,7 @@ class WidgetsParameterAdapter(QObject):
         presentation = bool(widget.property("quickPresentationAction"))
         mutating = field.kind == "button" and not correction and not presentation and not any(
             word in command for word in ("stop", "abort", "cancel", "pause", "disconnect", "close"))
-        if mutating and (any(other.invalid and other.visible and other.enabled for other in self._fields)
+        if mutating and (any(other.invalid and self._writable(other) is not None for other in self._fields)
                          or self.validate_page is not None and not self.validate_page()):
             field.publish(error=_quick_edit_error(self.visibility_root, self._fields))
             return False
@@ -917,23 +924,33 @@ def _rows(layout, identifiers, prefix):
 
     if isinstance(layout, QFormLayout):
         for row in range(layout.rowCount()):
+            label = layout.itemAt(row, QFormLayout.ItemRole.LabelRole)
+            field = layout.itemAt(row, QFormLayout.ItemRole.FieldRole)
+            nested_grid = field.layout() if field else None
+            if isinstance(nested_grid, QGridLayout) and nested_grid.property("quickRowBoundary"):
+                # Keep each logical grid row together in its own Quick flow.
+                if label:
+                    rows.extend(ParameterSourceRow(entry, bounded=True) for entry in item_rows(label))
+                rows.extend(item_rows(field))
+                continue
             entries = []
             # A spanning item is also returned for FieldRole by Qt. Querying
             # both roles duplicates the editor and its signal connections.
-            for role in (QFormLayout.ItemRole.LabelRole, QFormLayout.ItemRole.FieldRole):
-                item = layout.itemAt(row, role)
+            for item in (label, field):
                 if item:
                     entries.extend(item_rows(item))
             if entries:
                 fields = [field for entry in entries for field in entry]
-                rows.append(ParameterSourceRow(fields, bounded=len(fields) > 2))
+                rows.append(ParameterSourceRow(fields, bounded=len(fields) > 2 or bool(layout.property("quickRowBoundary"))))
     elif isinstance(layout, QGridLayout):
         grouped = {}
         for i in range(layout.count()):
             row, col, _, _ = layout.getItemPosition(i)
             grouped.setdefault(row, []).append((col, item_rows(layout.itemAt(i))))
         for row in sorted(grouped):
-            rows.append([field for _, entries in sorted(grouped[row], key=lambda e: e[0]) for entry in entries for field in entry])
+            columns = sorted(grouped[row], key=lambda entry: entry[0])
+            fields = [field for _, entries in columns for entry in entries for field in entry]
+            rows.append(ParameterSourceRow(fields, bounded=bool(layout.property("quickRowBoundary"))))
     elif isinstance(layout, QBoxLayout) and layout.direction() in (QBoxLayout.Direction.LeftToRight, QBoxLayout.Direction.RightToLeft):
         rows.append(ParameterSourceRow(
             [field for i in range(layout.count()) for row in item_rows(layout.itemAt(i)) for field in row],
@@ -1272,7 +1289,12 @@ def parameters_valid(panel, *, refresh=True):
         coverage["forms"][:] = [form for form in coverage["forms"] if isValid(form)]
         if refresh:
             for form in coverage["forms"]:
-                form.adapter.refresh()
+                # Only pending edits can block or change what this action reads.
+                # Check their current source visibility/enabled state even if
+                # an interlock changed before Qt delivered the queued refresh.
+                adapter = form.adapter
+                pending = [field for field in adapter._fields if field.invalid or field in adapter._drafts]
+                adapter._refresh_fields(pending, choices=False)
     return not coverage or all(not field.invalid or not field.enabled or not field.visible for form in coverage["forms"]
                                for field in form.adapter._fields)
 

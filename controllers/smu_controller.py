@@ -48,12 +48,32 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from iv_automation import IVSetup, KeithControl, PyvisaInstrument
+from iv_automation import IVSetup, KeithControl, PyvisaInstrument, create_keithley_smu
 from utils.config import cfg
 from utils.bias_control import apply_bias_pair, normalize_bias2, resolve_bias2
 
 
 # ── Worker ────────────────────────────────────────────────────────────────────
+
+def _role_output_state(device, role: str):
+    """Best-effort output state for one role (True/False/None); never raises."""
+    try:
+        if getattr(device, "io_frozen", False):
+            return None
+        finder = getattr(device, "_instrument_for_role", None)
+        inst = finder(role) if callable(finder) else None
+        query = getattr(inst, "output_state", None)
+        if not callable(query):
+            return None
+        state = str(query()).strip().upper()
+        if state in ("1", "ON"):
+            return True
+        if state in ("0", "OFF"):
+            return False
+    except Exception:
+        pass
+    return None
+
 
 class _SMUWorker(QObject):
 
@@ -90,7 +110,7 @@ class _SMUWorker(QObject):
             Vtg_m, Itg = snapshots["Vtg"]
             Vbias_m, Ib = snapshots["Vbias"]
             Vbias2_m, Ib2 = snapshots["Vbias2"]
-            self.readings_ready.emit({
+            readings = {
                 "Ibg": Ibg,
                 "Itg": Itg,
                 "Ibias": Ib,
@@ -99,7 +119,11 @@ class _SMUWorker(QObject):
                 "Vtg_meas": Vtg_m,
                 "Vbias_meas": Vbias_m,
                 "Vbias2_meas": Vbias2_m,
-            })
+            }
+            for role in snapshots:
+                if self._device.has_role(role):
+                    readings[f"{role}_output"] = _role_output_state(self._device, role)
+            self.readings_ready.emit(readings)
         except Exception as exc:
             self.error.emit(f"SMU live read failed: {exc}")
             if strict:
@@ -125,6 +149,7 @@ class _SMUWorker(QObject):
         self.readings_ready.emit({
             voltage_keys[role]: voltage,
             current_keys[role]: current,
+            f"{role}_output": _role_output_state(self._device, role),
         })
 
     def _close_current_resources(self) -> None:
@@ -431,7 +456,7 @@ class _SMUWorker(QObject):
         )
         try:
             if role in ("Vbg", "Vtg", "Vbias", "Vbias2"):
-                inst = KeithControl(
+                inst = create_keithley_smu(
                     address=addr,
                     name=f"{role}_SMU",
                     variable_name=role,
@@ -493,7 +518,7 @@ class _SMUWorker(QObject):
         # nothing downstream can depend on retained trigger state.
         kc.ensure_trigger_immediate(verify=False)
         if curr_range is None:
-            curr_range = KeithControl.recommended_current_range(curr_c)
+            curr_range = type(kc).recommended_current_range(curr_c)
         settings = kc.apply_compliance_settings(
             curr_c,
             float(curr_range),
@@ -662,6 +687,25 @@ class _SMUWorker(QObject):
             if abs(float(value)) > effective:
                 raise ValueError(f"{role} target {value:g} V exceeds the ±{effective:g} V limit.")
 
+    def _validate_manual_target(self, role, target) -> None:
+        """Refuse a manual target beyond the role's verified voltage range.
+
+        The Keithley rejects an out-of-range level with an error the write
+        path never reads, so the UI would report a move that did not happen.
+        A role with no verified range yet is left to the existing checks.
+        """
+        address = getattr(self._device, "role_map", {}).get(role)
+        limit = self._applied_voltage_ranges.get(str(address)) if address else None
+        try:
+            limit = float(limit)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(limit) or limit <= 0:
+            return
+        effective = min(200.0, limit)
+        if abs(float(target)) > effective:
+            raise ValueError(f"{role} target {float(target):g} V exceeds the ±{effective:g} V limit.")
+
     @Slot(str, str, float, float, float, object)
     def manual_control(
         self,
@@ -741,6 +785,7 @@ class _SMUWorker(QObject):
                 target = float(value)
                 if not math.isfinite(target):
                     raise ValueError(f"Invalid {role} target: {target}")
+                self._validate_manual_target(role, target)
                 moved = self._device.set_role_voltage_fast(
                     role, target, max(float(delay_s), 0.0)
                 )
@@ -773,6 +818,8 @@ class _SMUWorker(QObject):
                                 delay_s=max(float(delay_s), 0.0))
                 self._emit_role_reading("Vbias2", strict=True)
             else:
+                if action != "zero":
+                    self._validate_manual_target(role, target)
                 moved = self._device.ramp_to(
                     role, target, max(abs(float(ramp_step_V)), 1e-4),
                     max(float(delay_s), 0.0), start_value=measured,
@@ -854,6 +901,7 @@ class SMUController(QObject):
         self._voltage_readback = {}
         self._applied_limit_addresses: set[str] = set()
         self._verified_voltage_ranges: dict[str, float] = {}
+        self._applied_current_limits: dict[str, float] = {}
 
         self._worker.connected.connect(self.connected)
         self._worker.disconnected.connect(self._on_worker_disconnected)
@@ -908,6 +956,7 @@ class SMUController(QObject):
         self._voltage_readback.clear()
         self._applied_limit_addresses.clear()
         self._verified_voltage_ranges.clear()
+        self._applied_current_limits.clear()
         self._connect_requested.emit(
             visa_addrs,
             role_map,
@@ -924,6 +973,7 @@ class SMUController(QObject):
         self._voltage_readback.clear()
         self._applied_limit_addresses.clear()
         self._verified_voltage_ranges.clear()
+        self._applied_current_limits.clear()
         self.limits_state_changed.emit()
         self.disconnected.emit()
 
@@ -955,8 +1005,13 @@ class SMUController(QObject):
             if math.isfinite(voltage_range) and voltage_range > 0:
                 self._verified_voltage_ranges[str(address)] = voltage_range
                 self._applied_limit_addresses.add(str(address))
+                try:
+                    self._applied_current_limits[str(address)] = float(settings["curr"])
+                except (TypeError, KeyError, ValueError):
+                    self._applied_current_limits.pop(str(address), None)
             else:
                 self._verified_voltage_ranges.pop(str(address), None)
+                self._applied_current_limits.pop(str(address), None)
                 self._applied_limit_addresses.discard(str(address))
             self.limits_state_changed.emit()
         self.limits_result.emit(str(action), str(address), settings)
@@ -973,6 +1028,7 @@ class SMUController(QObject):
     ) -> None:
         self._applied_limit_addresses.discard(str(address))
         self._verified_voltage_ranges.pop(str(address), None)
+        self._applied_current_limits.pop(str(address), None)
         self.limits_state_changed.emit()
         self._limits_apply_requested.emit(
             str(address),
@@ -984,6 +1040,7 @@ class SMUController(QObject):
     def mark_smu_limits_dirty(self, address: str) -> None:
         self._applied_limit_addresses.discard(str(address))
         self._verified_voltage_ranges.pop(str(address), None)
+        self._applied_current_limits.pop(str(address), None)
         self.limits_state_changed.emit()
 
     def validate_voltage_targets(self, targets: dict) -> None:
@@ -1097,6 +1154,30 @@ class SMUController(QObject):
     def has_vbias2(self) -> bool:
         """Whether a connected SMU exposes a usable Vbias2 channel."""
         return self.role_is_available("Vbias2")
+
+    def smu_info(self, role: str) -> Optional[dict]:
+        """Model and capability attributes of the role's SMU; no instrument I/O."""
+        try:
+            if not self.is_connected:
+                return None
+            finder = getattr(self._worker.device, "_instrument_for_role", None)
+            inst = finder(str(role)) if callable(finder) else None
+            if inst is None:
+                return None
+            model = str(getattr(inst, "model", "") or "").strip()
+            if model.upper().startswith("MODEL "):
+                model = model[6:].strip()
+            return {
+                "model": model,
+                "max_voltage_V": float(inst.MAX_VOLTAGE_V),
+                "current_ranges_A": tuple(float(v) for v in inst.CURRENT_RANGES_A),
+            }
+        except Exception:
+            return None
+
+    def applied_current_limit(self, role: str) -> Optional[float]:
+        address = self._role_map.get(str(role))
+        return self._applied_current_limits.get(str(address)) if address else None
 
     def role_is_available(self, role: str) -> bool:
         """Whether a connected instrument currently backs ``role``."""

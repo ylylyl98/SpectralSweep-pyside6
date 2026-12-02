@@ -46,6 +46,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from utils.config import cfg
 from ui.bias_controls import Bias2Control
+from ui.center_follow import follow_actual_center
 from app.devices.stage_profiles import get_linear_stage_profile
 from app.devices.motion_verification import move_and_verify
 
@@ -467,17 +468,12 @@ class _LF6Section(QWidget):
         super().__init__(parent)
         self._ctrl = lf6_ctrl
         self._real_andor = False
-        self._last_temperature_c: Optional[float] = None
-        self._warming_disconnect = False
         self._last_andor_snapshot: dict = {}
         self._temperature_read_error = ""
         self._background_temperatures = {}
         self._pending_configuration = None
         self._winspec_readback = None
         self._winspec_readback_time = None
-        self._warmup_timer = QTimer(self)
-        self._warmup_timer.setInterval(5000)
-        self._warmup_timer.timeout.connect(self._poll_warmup_temperature)
         self._build()
         self._wire()
         self._status_refresh_timer = QTimer(self)
@@ -493,14 +489,28 @@ class _LF6Section(QWidget):
         lay.setContentsMargins(4, 4, 4, 4)
         lay.setSpacing(4)
 
+        self._station = QComboBox()
+        self._station.addItem("Default / other station", "default")
+        self._station.addItem("attoDRY2100 (split optical path)", "attodry2100")
+        self._station.setCurrentIndex(max(0, self._station.findData(cfg.lf6.station_id)))
+        self._station.setToolTip("The physical station on this PC. On the 2100 you can choose a single detector or acquire with PIXIS and Andor together.")
+        self._station_label = QLabel("Physical station:")
+        self._station_label.setBuddy(self._station)
+        lay.addWidget(self._station_label)
+        lay.addWidget(self._station)
+        self._station.currentIndexChanged.connect(self._change_station)
+        station_changed = getattr(self._ctrl, "station_changed", None)
+        if station_changed is not None:
+            station_changed.connect(self._show_station)
+
         backend_row = QHBoxLayout()
         lay.addWidget(QLabel("Measurement setup:"))
         self._backend = QComboBox()
         self._backend.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._backend.setMinimumContentsLength(22)
         self._backend.addItem("LightField + PIXIS / CCD", "lightfield")
-        self._backend.addItem("Andor Shamrock + Si CCD", "andor_si")
         self._backend.addItem("Andor Shamrock + InGaAs CCD", "andor_ingaas")
+        self._backend.addItem("Andor Shamrock + Si CCD", "andor_si")
         self._backend.addItem("WinSpec InGaAs + LightField spectrograph", "winspec_ingaas")
         selected = self._backend.findData(getattr(cfg.lf6, "backend", "lightfield"))
         self._backend.setCurrentIndex(max(0, selected))
@@ -622,12 +632,8 @@ class _LF6Section(QWidget):
 
         self._andor_group = self._build_andor_controls()
         self._andor_group.setVisible(False)
-        # Detailed spectrograph and detector controls live beside the plots in
-        # the Spectrum tab.  Keep this section focused on connection and safe
-        # shutdown; the hidden group remains as a compatibility bridge for its
-        # existing status slots while the controls are migrated.
-        self._warm_disconnect_btn.setVisible(False)
-        lay.addWidget(self._warm_disconnect_btn)
+        # Detailed controls live in Spectrum. The hidden widgets receive
+        # existing status updates for this connection panel.
 
         self._exp_combo = QComboBox()
         self._exp_combo.setPlaceholderText("Saved experiments")
@@ -719,17 +725,11 @@ class _LF6Section(QWidget):
         self._andor_diagnostics = QPushButton("View diagnostics")
         form.addRow("", self._andor_diagnostics)
 
-        self._warm_disconnect_btn = QPushButton("Warm up + disconnect")
-        self._warm_disconnect_btn.setToolTip(
-            "Turn the cooler off, monitor detector temperature, and disconnect "
-            "only after the configured safe temperature is reached."
-        )
-        form.addRow("", self._warm_disconnect_btn)
         return group
 
     def _wire(self):
         self._connect_btn.clicked.connect(self._on_connect)
-        self._disconnect_btn.clicked.connect(self._on_disconnect_requested)
+        self._disconnect_btn.clicked.connect(lambda: self._ctrl.disconnect_instrument())
         self._ctrl.connected.connect(self._on_connected)
         self._ctrl.disconnected.connect(self._on_disconnected)
         self._ctrl.error.connect(self._on_error)
@@ -755,10 +755,10 @@ class _LF6Section(QWidget):
         andor_applied = getattr(self._ctrl, "andor_controls_applied", None)
         if andor_applied is not None:
             andor_applied.connect(self._on_andor_controls_applied)
+        follow_actual_center(self._ctrl, self._andor_wavelength)
         self._andor_refresh.clicked.connect(self._refresh_andor_status)
         self._andor_apply.clicked.connect(self._apply_andor_controls)
         self._andor_diagnostics.clicked.connect(self._show_andor_diagnostics)
-        self._warm_disconnect_btn.clicked.connect(self._start_warmup_disconnect)
         self._backend.currentIndexChanged.connect(self._update_connection_actions)
         self._backend.activated.connect(self._on_setup_selected)
         self._mock_chk.toggled.connect(self._update_connection_actions)
@@ -802,8 +802,19 @@ class _LF6Section(QWidget):
         route = (getattr(self._ctrl, 'identity', {}) or {}).get('output_route')
         self._status.setText(f'In use: {label}' + (f' · Exit: {route}' if route else ''))
 
+    def _show_station(self, station_id):
+        blocked = self._station.blockSignals(True)
+        self._station.setCurrentIndex(max(0, self._station.findData(station_id)))
+        self._station.blockSignals(blocked)
+
+    def _change_station(self, _index):
+        change = getattr(self._ctrl, "set_station", None)
+        if not callable(change) or not change(self._station.currentData()):
+            self._show_station(cfg.lf6.station_id)
+
     def _update_connection_actions(self, *_args):
-        locked = self._warming_disconnect or self._pending_configuration is not None or bool(getattr(self._ctrl, "switching_locked", False))
+        locked = self._pending_configuration is not None or bool(getattr(self._ctrl, "switching_locked", False))
+        self._station.setEnabled(not locked and callable(getattr(self._ctrl, "set_station", None)))
         connected = bool(getattr(self._ctrl, "is_connected", False))
         active = getattr(self._ctrl, "backend", "")
         if connected and bool(getattr(self._ctrl, 'spectrum_actions_blocked', False)):
@@ -814,7 +825,6 @@ class _LF6Section(QWidget):
                 self._backend.blockSignals(blocked)
                 # A previous detector's temperature must not follow the setup
                 # label to the next detector. Idle polling fills these again.
-                self._last_temperature_c = None
                 self._winspec_readback = None
                 self._winspec_readback_time = None
                 self._temperature.setText('Detector: N/A')
@@ -837,7 +847,7 @@ class _LF6Section(QWidget):
         self._mock_chk.setEnabled(not locked and selected not in online)
         self._disconnect_btn.setEnabled(not locked and connected)
         self._disconnect_btn.setText("Disconnect")
-        self._disconnect_btn.setToolTip("Disconnect the current device. For Andor, this closes both camera and spectrograph after the temperature check. Use Spectrum → Andor controls to disconnect only Shamrock.")
+        self._disconnect_btn.setToolTip("Disconnect the current device. For Andor, this closes both camera and spectrograph. Use Spectrum → Andor controls to disconnect only Shamrock.")
         labels = {self._backend.itemData(i): self._backend.itemText(i) for i in range(self._backend.count())}
         simulation = (str((getattr(self._ctrl, 'identity', {}) or {}).get('backend', '')).startswith('mock_')
                       if selected == active and connected else self._mock_chk.isChecked() and selected not in online)
@@ -977,7 +987,6 @@ class _LF6Section(QWidget):
             self._backend.blockSignals(True)
             self._backend.setCurrentIndex(index)
             self._backend.blockSignals(False)
-        self._last_temperature_c = None
         self._winspec_readback = None
         self._winspec_readback_time = None
         self._last_andor_snapshot = {}
@@ -1018,7 +1027,6 @@ class _LF6Section(QWidget):
         real_andor = str(identity.get("backend", "")) == "andor_sdk2"
         self._real_andor = real_andor
         self._andor_group.setVisible(False)
-        self._warm_disconnect_btn.setVisible(real_andor)
         self._temperature_refresh.setEnabled(real_andor)
         self._cooler.setEnabled(real_andor)
         role_key = role.lower() if role.lower() in {"si", "ingaas"} else "ingaas"
@@ -1072,13 +1080,9 @@ class _LF6Section(QWidget):
         self._temperature_detail.clear()
         self._temperature_monitor.clear()
         self._temperature_read_error = ""
-        self._last_temperature_c = None
         self._last_andor_snapshot = {}
         self._real_andor = False
-        self._warming_disconnect = False
-        self._warmup_timer.stop()
         self._andor_group.setVisible(False)
-        self._warm_disconnect_btn.setVisible(False)
         self._temperature_refresh.setEnabled(False)
         self._cooler.setEnabled(False)
 
@@ -1117,7 +1121,7 @@ class _LF6Section(QWidget):
             else:
                 self._update_winspec_temperature()
             return
-        if not self._real_andor or self._warming_disconnect:
+        if not self._real_andor:
             return
         if "error" in data:
             self._temperature_read_error = str(data["error"])
@@ -1137,7 +1141,7 @@ class _LF6Section(QWidget):
         if self._backend.currentData() == 'winspec_ingaas':
             self._update_winspec_temperature()
             return
-        if self._real_andor and not self._warming_disconnect:
+        if self._real_andor:
             suffix = " · Last temperature read failed" if self._temperature_read_error else ""
             self._temperature_monitor.setText(state + suffix)
 
@@ -1153,21 +1157,8 @@ class _LF6Section(QWidget):
     def _on_temperature_ready(self, value):
         try:
             temperature = float(value)
-            self._last_temperature_c = temperature
             self._temperature.setText(f"Detector: {temperature:.1f} °C")
             _record_spectrum_readback(self, "detector_temperature", {"temperature_c": temperature})
-            if self._warming_disconnect:
-                threshold = float(cfg.lf6.andor_safe_disconnect_temperature_c)
-                self._andor_temperature_status.setText(
-                    f"Warming: {temperature:.1f} °C / safe at {threshold:.1f} °C"
-                )
-                if temperature >= threshold:
-                    self._warming_disconnect = False
-                    self._warmup_timer.stop()
-                    pause = getattr(self._ctrl, "set_temperature_monitor_paused", None)
-                    if callable(pause):
-                        pause("warmup", False)
-                    self._ctrl.disconnect_instrument()
         except (TypeError, ValueError):
             self._temperature.setText(f"Detector: {value}")
 
@@ -1351,48 +1342,6 @@ class _LF6Section(QWidget):
         self._status.setText("Connected · Andor controls applied and verified")
 
     @Slot()
-    def _start_warmup_disconnect(self) -> None:
-        if not self._real_andor:
-            self._ctrl.disconnect_instrument()
-            return
-        self._warming_disconnect = True
-        pause = getattr(self._ctrl, "set_temperature_monitor_paused", None)
-        if callable(pause):
-            pause("warmup", True)
-        self._update_connection_actions()
-        self._cooler.setChecked(False)
-        self._andor_temperature_status.setText("Warming detector before disconnect…")
-        self._warmup_timer.start()
-        self._poll_warmup_temperature()
-
-    @Slot()
-    def _poll_warmup_temperature(self) -> None:
-        read_temperature = getattr(self._ctrl, "read_temperature", None)
-        if self._warming_disconnect and callable(read_temperature):
-            read_temperature()
-
-    @Slot()
-    def _on_disconnect_requested(self) -> None:
-        threshold = float(cfg.lf6.andor_safe_disconnect_temperature_c)
-        cold = (
-            self._real_andor
-            and (
-                self._cooler.isChecked()
-                or self._last_temperature_c is None
-                or self._last_temperature_c < threshold
-            )
-        )
-        if cold:
-            QMessageBox.warning(
-                self,
-                "Detector is cold",
-                "The Andor detector is cold or its temperature has not been verified. "
-                "Use 'Warm up + disconnect' and wait for the safe temperature.",
-            )
-            return
-        self._ctrl.disconnect_instrument()
-
-    @Slot()
     def _show_andor_diagnostics(self) -> None:
         data = self._last_andor_snapshot
         if not data:
@@ -1508,7 +1457,8 @@ class _SMUSection(QWidget):
         }
         self._curr_comp_by_role: dict[str, QDoubleSpinBox] = {}
         self._volt_comp_by_role: dict[str, QDoubleSpinBox] = {}
-        self._curr_range_by_role: dict[str, QComboBox] = {}
+        self._curr_range_by_role: dict[str, QLabel] = {}
+        self._curr_range_actual: dict[str, Optional[float]] = {}
         self._apply_limits_by_role: dict[str, QPushButton] = {}
         self._limit_status_by_role: dict[str, QLabel] = {}
         limit_widgets: list[QWidget] = []
@@ -1558,10 +1508,8 @@ class _SMUSection(QWidget):
             volt.setToolTip(
                 f"Voltage source range for the Keithley assigned to {role}."
             )
-            current_range = QComboBox()
-            for label, value in self._CURRENT_RANGES:
-                current_range.addItem(label, value)
-            current_range.setEnabled(False)
+            current_range = QLabel("")
+            set_style_role(current_range, 'text', tone='muted', size='caption')
             current_range.setToolTip(
                 "Selected automatically as the smallest Keithley range that supports "
                 "the requested current compliance."
@@ -1640,9 +1588,6 @@ class _SMUSection(QWidget):
             volt.valueChanged.connect(
                 lambda _value, r=role: self._on_limit_edited(r)
             )
-            current_range.currentIndexChanged.connect(
-                lambda _index, r=role: self._on_limit_edited(r)
-            )
 
             combo.currentTextChanged.connect(
                 lambda text, r=role: self._on_role_address_changed(r, text)
@@ -1698,34 +1643,66 @@ class _SMUSection(QWidget):
         self._compliance_by_addr[address] = {
             "curr": self._curr_comp_by_role[role].value() * 1e-9,
             "volt": self._volt_comp_by_role[role].value(),
-            "curr_range": self._curr_range_by_role[role].currentData(),
+            "curr_range": self._recommended_current_range(
+                self._curr_comp_by_role[role].value() * 1e-9, role
+            ),
         }
 
     def _remember_visible_compliance(self) -> None:
         for role in self._role_combos:
             self._remember_role_compliance(role)
 
-    @classmethod
-    def _recommended_current_range(cls, compliance_A: float) -> float:
+    def _smu_info(self, role: str) -> Optional[dict]:
+        getter = getattr(self._ctrl, "smu_info", None)
+        if not callable(getter) or not bool(getattr(self._ctrl, "is_connected", False)):
+            return None
+        try:
+            info = getter(role)
+        except Exception:
+            return None
+        return info if isinstance(info, dict) else None
+
+    def _range_list_A(self, role: str) -> tuple:
+        """Current ranges of the connected instrument for ``role`` (else the default)."""
+        info = self._smu_info(role)
+        if info and info.get("current_ranges_A"):
+            return tuple(info["current_ranges_A"])
+        return tuple(value for _label, value in self._CURRENT_RANGES)
+
+    def _recommended_current_range(self, compliance_A: float, role: str = "") -> float:
         compliance_A = float(compliance_A)
-        for _label, current_range_A in cls._CURRENT_RANGES:
+        ranges = self._range_list_A(role)
+        for current_range_A in ranges:
             if (
                 current_range_A * 0.001
                 <= compliance_A
                 <= current_range_A * 1.05
             ):
                 return current_range_A
-        return cls._CURRENT_RANGES[-1][1]
+        return ranges[-1]
+
+    def _show_current_range(self, role: str, actual: Optional[float] = None, *, known: bool = False) -> None:
+        """Show the auto range: the instrument's after a readback, else the recommended."""
+        if known:
+            self._curr_range_actual[role] = actual
+        elif role in self._curr_range_actual:
+            actual, known = self._curr_range_actual[role], True
+        if known:
+            text = "Auto" if actual is None else f"{self._format_current_A(actual)} (auto)"
+        else:
+            compliance_A = self._curr_comp_by_role[role].value() * 1e-9
+            text = f"{self._format_current_A(self._recommended_current_range(compliance_A, role))} (auto)"
+        label = self._curr_range_by_role[role]
+        label.setText(text)
+        # The Quick sidebar mirrors this label and only re-reads it on a
+        # property or layout change; a width-pinned label emits neither.
+        label.setProperty("rangeText", text)
 
     def _sync_current_range_for_role(self, role: str) -> float:
         compliance_A = self._curr_comp_by_role[role].value() * 1e-9
-        recommended = self._recommended_current_range(compliance_A)
-        combo = self._curr_range_by_role[role]
-        index = combo.findData(recommended)
-        combo.blockSignals(True)
-        combo.setCurrentIndex(max(index, 0))
-        combo.blockSignals(False)
-        return recommended
+        self._curr_range_actual.pop(role, None)
+        self._show_current_range(role)
+        return self._recommended_current_range(compliance_A, role)
 
     def _load_role_compliance(self, role: str, address: str) -> None:
         address = self._usable_address(address)
@@ -1740,30 +1717,32 @@ class _SMUSection(QWidget):
             volt_V = cfg.smu.volt_compliance_V
         curr = self._curr_comp_by_role[role]
         volt = self._volt_comp_by_role[role]
-        current_range = self._curr_range_by_role[role]
         curr.blockSignals(True)
         volt.blockSignals(True)
-        current_range.blockSignals(True)
         curr.setValue(curr_A * 1e9)
         volt.setValue(volt_V)
-        recommended_range = self._recommended_current_range(curr_A)
-        range_index = current_range.findData(recommended_range)
-        current_range.setCurrentIndex(range_index)
         curr.blockSignals(False)
         volt.blockSignals(False)
-        current_range.blockSignals(False)
+        self._curr_range_actual.pop(role, None)
+        self._show_current_range(role)
         curr.setEnabled(bool(address))
         volt.setEnabled(bool(address))
-        current_range.setEnabled(False)
         connected = bool(getattr(self._ctrl, "is_connected", False))
         self._apply_limits_by_role[role].setEnabled(bool(address) and connected)
+        applied = bool(address and connected)
         self._limit_status_by_role[role].setText(
-            "Not applied" if address and connected else "Not connected"
+            "Not applied" if applied else "Not connected"
         )
         self._limit_status_by_role[role].setToolTip("")
+        set_style_role(
+            self._limit_status_by_role[role], 'text',
+            tone='warning' if applied else 'muted', size='caption',
+        )
         selected_text = address or "No Keithley assigned"
+        model = (self._smu_info(role) or {}).get("model") if address else None
+        model_text = f"\nModel: {model}" if model else ""
         self._role_combos[role].setToolTip(
-            f"Keithley assigned to {role}.\nSelected: {selected_text}"
+            f"Keithley assigned to {role}.\nSelected: {selected_text}{model_text}"
         )
         self._role_last_addr[role] = address
 
@@ -1777,6 +1756,8 @@ class _SMUSection(QWidget):
     @staticmethod
     def _format_current_A(value: float) -> str:
         value = float(value)
+        if abs(value) < 1e-9:
+            return f"{value * 1e12:g} pA"
         if abs(value) < 1e-6:
             return f"{value * 1e9:g} nA"
         if abs(value) < 1e-3:
@@ -1803,15 +1784,13 @@ class _SMUSection(QWidget):
 
     def _validate_role_limits(self, role: str) -> Optional[str]:
         compliance_A = self._curr_comp_by_role[role].value() * 1e-9
-        current_range_A = self._curr_range_by_role[role].currentData()
-        if current_range_A is None:
-            return None
-        minimum = float(current_range_A) * 0.001
-        maximum = float(current_range_A) * 1.05
-        if compliance_A < minimum or compliance_A > maximum:
+        ranges = self._range_list_A(role)
+        minimum = min(ranges) * 0.001
+        maximum = max(ranges) * 1.05
+        if compliance_A < minimum * (1 - 1e-9) or compliance_A > maximum * (1 + 1e-9):
             return (
                 f"Current limit must be {self._format_current_A(minimum)} to "
-                f"{self._format_current_A(maximum)} for the selected range."
+                f"{self._format_current_A(maximum)} for this instrument."
             )
         return None
 
@@ -1849,7 +1828,7 @@ class _SMUSection(QWidget):
         apply_method(
             address,
             float(values["curr"]),
-            values.get("curr_range"),
+            None,
             float(values["volt"]),
         )
 
@@ -1871,7 +1850,7 @@ class _SMUSection(QWidget):
             if self._usable_address(combo.currentText()) == str(address)
         ]
         compliance = float(values.get("curr", 0.0))
-        current_range = values.get("curr_range")
+        current_range = values.get("curr_range_actual", values.get("curr_range"))
         voltage_range = float(values.get("volt", 0.0))
         range_text = (
             "Auto range"
@@ -1888,7 +1867,7 @@ class _SMUSection(QWidget):
         if action == "apply":
             self._compliance_by_addr[str(address)] = {
                 "curr": compliance,
-                "curr_range": current_range,
+                "curr_range": values.get("curr_range"),
                 "volt": voltage_range,
             }
             cfg.smu.compliance_by_addr = {
@@ -1898,12 +1877,18 @@ class _SMUSection(QWidget):
                 cfg.save()
             except Exception as exc:
                 self._scan_status.setText(f"Limits applied, but config save failed: {exc}")
+                set_style_role(self._scan_status, 'text', tone='warning', size='caption')
         for role in roles:
             label = self._limit_status_by_role[role]
             label.setText("Applied" if action == "apply" else "Read back")
             label.setToolTip(details)
             set_style_role(label, tone="success" if action == "apply" else "warning", size="caption")
             self._apply_limits_by_role[role].setEnabled(True)
+            self._show_current_range(
+                role,
+                None if current_range is None else float(current_range),
+                known=True,
+            )
 
     @Slot(str, str, str)
     def _on_limits_error(self, action: str, address: str, message: str) -> None:
@@ -1938,12 +1923,16 @@ class _SMUSection(QWidget):
             self._ctrl.limits_error.connect(self._on_limits_error)
         self._scan_thread: Optional[QThread] = None
 
+    def _set_scan_status(self, text: str) -> None:
+        self._scan_status.setText(text)
+        set_style_role(self._scan_status, 'text', tone='muted', size='caption')
+
     @Slot()
     def _on_refresh(self):
         if self._scan_thread and self._scan_thread.isRunning():
             return  # already scanning
         self._refresh_btn.setEnabled(False)
-        self._scan_status.setText("Scanning GPIB VISA resources...")
+        self._set_scan_status("Scanning GPIB VISA resources...")
 
         self._scan_worker = _VisaScanWorker(("GPIB",))
         self._scan_thread = QThread()
@@ -1959,7 +1948,7 @@ class _SMUSection(QWidget):
         self._populate_role_combos()
         self._refresh_btn.setEnabled(True)
         n = len(resources)
-        self._scan_status.setText(f"{n} resource{'s' if n != 1 else ''} found.")
+        self._set_scan_status(f"{n} resource{'s' if n != 1 else ''} found.")
 
     def _saved_smu_resources(self) -> list[str]:
         resources = []
@@ -2029,9 +2018,11 @@ class _SMUSection(QWidget):
             return
         if any(not addr.startswith("GPIB") for addr in visa_addrs):
             self._status.setText("Keithley resources must be GPIB addresses.")
+            set_style_role(self._status, 'text', tone='danger', strong=True)
             return
         if len(set(visa_addrs)) != len(visa_addrs):
             self._status.setText("Assign a different Keithley address to each role.")
+            set_style_role(self._status, 'text', tone='danger', strong=True)
             return
 
         term_text = self._termination.currentText()
@@ -2066,7 +2057,17 @@ class _SMUSection(QWidget):
 
     @Slot(list)
     def _on_connected(self, opened: list):
-        self._status.setText(f"Connected: {', '.join(opened)}")
+        models = {}
+        for role, combo in self._role_combos.items():
+            address = self._usable_address(combo.currentText())
+            info = self._smu_info(role) if address else None
+            if info and info.get("model"):
+                models.setdefault(address, str(info["model"]))
+        labels = [
+            f"{address} ({models[str(address)]})" if str(address) in models else str(address)
+            for address in opened
+        ]
+        self._status.setText(f"Connected: {', '.join(labels)}")
         set_style_role(self._status, 'text', tone='success', strong=True)
         self._connect_btn.setEnabled(False)
         self._disconnect_btn.setEnabled(True)
@@ -2082,6 +2083,7 @@ class _SMUSection(QWidget):
                     "Connected; applying and reading back the default limits."
                 )
                 set_style_role(self._limit_status_by_role[role], 'text', tone='warning', size='caption')
+        self._apply_model_limits()
         role_map = self._pending_role_map or {}
         cfg.smu.vbg_resource = role_map.get("Vbg") or ""
         cfg.smu.vtg_resource = role_map.get("Vtg") or ""
@@ -2105,11 +2107,53 @@ class _SMUSection(QWidget):
             cfg.save()
         except Exception as exc:
             self._scan_status.setText(f"Connected, but config save failed: {exc}")
+            set_style_role(self._scan_status, 'text', tone='warning', size='caption')
+
+    def _set_spin_ranges(self, role: str, volt_max: float, curr_min_nA: float, curr_max_nA: float) -> bool:
+        """Set the role's spinbox ranges silently; True if a displayed value was clamped."""
+        clamped = False
+        for spin, low, high in (
+            (self._volt_comp_by_role[role], 0.1, volt_max),
+            (self._curr_comp_by_role[role], curr_min_nA, curr_max_nA),
+        ):
+            before = spin.value()
+            spin.blockSignals(True)
+            spin.setRange(low, high)
+            spin.blockSignals(False)
+            clamped = clamped or abs(spin.value() - before) > 1e-12
+        return clamped
+
+    def _apply_model_limits(self) -> None:
+        """Limit the spinboxes to what each connected SMU model supports."""
+        for role, combo in self._role_combos.items():
+            address = self._usable_address(combo.currentText())
+            info = self._smu_info(role) if address else None
+            if not info:
+                continue
+            ranges = self._range_list_A(role)
+            clamped = self._set_spin_ranges(
+                role,
+                float(info.get("max_voltage_V", 200.0)),
+                min(ranges) * 0.001 * 1e9,
+                max(ranges) * 1.05 * 1e9,
+            )
+            model = info.get("model")
+            if model:
+                combo.setToolTip(
+                    f"Keithley assigned to {role}.\nSelected: {address}\nModel: {model}"
+                )
+            self._show_current_range(role)
+            if clamped:
+                self._on_limit_edited(role)
 
     @Slot()
     def _on_disconnected(self):
         self._status.setText("Disconnected")
         set_style_role(self._status, 'text', tone='muted', strong=True)
+        for role in self._role_combos:
+            self._set_spin_ranges(role, 200.0, 1.0, 1_050_000_000.0)
+            self._curr_range_actual.pop(role, None)
+            self._show_current_range(role)
         self._connect_btn.setEnabled(True)
         self._disconnect_btn.setEnabled(False)
         self._apply_all_limits_btn.setEnabled(False)
@@ -2183,6 +2227,7 @@ class _ManualControlSection(QWidget):
 
         self._voltage_lbl: dict[str, QLabel] = {}
         self._current_lbl: dict[str, QLabel] = {}
+        self._output_lbl: dict[str, QLabel] = {}
         self._down_btn: dict[str, QPushButton] = {}
         self._read_btn_by_role: dict[str, QPushButton] = {}
         self._up_btn: dict[str, QPushButton] = {}
@@ -2204,16 +2249,22 @@ class _ManualControlSection(QWidget):
             channel = QLabel(role)
             channel.setProperty("fluentRole", "sectionTitle")
             reading_row.addWidget(channel)
+            output = QLabel("Output —")
+            set_style_role(output, 'text', tone='muted', size='caption')
+            output.setToolTip(f"Whether the {role} source output is switched on.")
+            self._output_lbl[role] = output
             voltage = QLabel("Voltage: —")
             voltage.setToolTip(f"Last measured {role} output voltage.")
             current = QLabel("Current: —")
             current.setAlignment(Qt.AlignmentFlag.AlignRight)
+            # The "(at limit)" suffix must never widen the narrow sidebar.
+            current.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             current.setToolTip(f"Last measured {role} current.")
             self._voltage_lbl[role] = voltage
             self._current_lbl[role] = current
             reading_row.addWidget(voltage, stretch=1)
             reading_row.addWidget(inline_divider())
-            reading_row.addWidget(current, stretch=1)
+            reading_row.addWidget(current, stretch=2)
             box_lay.addLayout(reading_row)
 
             target_row = QHBoxLayout()
@@ -2275,7 +2326,9 @@ class _ManualControlSection(QWidget):
                 f"Increase {role} by the selected step. All readings refresh after clicking pauses."
             )
             zero.setToolTip(f"Read {role}, then ramp it safely to 0 V.")
-            zero.setProperty("fluentAppearance", "danger")
+            # Same role as the sweep Stop buttons; the Quick sidebar only
+            # carries spectralRole across, not fluentAppearance.
+            set_style_role(zero, 'stopAction')
             for button, action in ((down, "Decrease"), (read, "Read"), (up, "Increase"), (zero, "Zero")):
                 button.setAccessibleName(f"{action} {role}")
             self._down_btn[role] = down
@@ -2291,6 +2344,7 @@ class _ManualControlSection(QWidget):
             button_row.addWidget(up, stretch=1)
             button_row.addWidget(inline_divider())
             button_row.addWidget(zero)
+            button_row.addWidget(output)
             box_lay.addLayout(button_row)
             lay.addWidget(box)
 
@@ -2303,7 +2357,7 @@ class _ManualControlSection(QWidget):
         global_row = QHBoxLayout()
         self._read_all_btn = QPushButton("Read All")
         self._zero_all_btn = QPushButton("All → 0 V")
-        self._zero_all_btn.setProperty("fluentAppearance", "danger")
+        set_style_role(self._zero_all_btn, 'stopAction')
         self._read_all_btn.setToolTip("Refresh all connected Keithley readings.")
         self._zero_all_btn.setToolTip("Ramp every connected Keithley safely to 0 V.")
         self._read_all_btn.clicked.connect(self._on_read)
@@ -2582,6 +2636,8 @@ class _ManualControlSection(QWidget):
         ):
             if voltage_key not in readings and current_key not in readings:
                 continue
+            if f"{role}_output" in readings:
+                self._set_output_state(role, readings.get(f"{role}_output"))
             voltage = self._finite_float(readings.get(voltage_key))
             current = self._finite_float(readings.get(current_key))
             if voltage_key in readings:
@@ -2608,11 +2664,45 @@ class _ManualControlSection(QWidget):
                 ):
                     self._voltage_lbl[role].setText("Voltage: —")
             if current_key in readings:
-                self._current_lbl[role].setText(
-                    "Current: —"
-                    if current is None
-                    else f"Current: {current * 1e9:.4g} nA"
-                )
+                self._show_current(role, current)
+
+    def _set_output_state(self, role: str, state) -> None:
+        label = self._output_lbl[role]
+        if state is True:
+            label.setText("Output ON")
+            set_style_role(label, 'text', tone='info', size='caption', strong=True)
+        elif state is False:
+            label.setText("Output OFF")
+            set_style_role(label, 'text', tone='muted', size='caption')
+        else:
+            label.setText("Output —")
+            set_style_role(label, 'text', tone='muted', size='caption')
+
+    def _show_current(self, role: str, current: Optional[float]) -> None:
+        label = self._current_lbl[role]
+        if current is None:
+            label.setText("Current: —")
+        else:
+            label.setText(f"Current: {current * 1e9:.4g} nA")
+        limit = None
+        getter = getattr(self._ctrl, "applied_current_limit", None)
+        if current is not None and callable(getter):
+            try:
+                limit = getter(role)
+                limit = None if limit is None else float(limit)
+            except Exception:
+                limit = None
+        fraction = float(getattr(cfg.smu, "compliance_trip_fraction", 0.95))
+        if current is not None and limit and abs(current) >= fraction * limit:
+            label.setText(label.text() + " (at limit)")
+            label.setToolTip(
+                f"The {role} SMU is current-limited, so the sample is not at "
+                "the requested voltage."
+            )
+            set_style_role(label, 'text', tone='danger')
+        else:
+            label.setToolTip(f"Last measured {role} current.")
+            set_style_role(label, '')
 
     @Slot(list)
     def _on_smu_connected(self, _opened: list) -> None:
@@ -2641,7 +2731,8 @@ class _ManualControlSection(QWidget):
         self._background_read_active = None
         for role in self._CHANNELS:
             self._voltage_lbl[role].setText("Voltage: —")
-            self._current_lbl[role].setText("Current: —")
+            self._show_current(role, None)
+            self._set_output_state(role, None)
             self._set_target_value(role, 0.0)
         self._set_controls_enabled()
         set_style_role(self._status_lbl, 'text', tone='muted', size='caption')

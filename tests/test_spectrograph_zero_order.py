@@ -58,6 +58,31 @@ def test_zero_center_applies_without_energy_conversion_and_recovers_after_locks(
         panel.close()
 
 
+def test_andor_readback_from_another_panel_updates_acquire_center():
+    ctrl = _FakeSpectrumController()
+    panel = SpectrumPanel(ctrl)
+    try:
+        panel._center.setValue(860.)
+        ctrl.center_wavelength_actual.emit(0.)
+        assert panel._center.value() == 0.
+        assert '860' in panel._status_lbl.text()
+    finally:
+        panel.close()
+
+
+def test_center_box_flags_a_real_value_it_cannot_show():
+    from PySide6.QtWidgets import QDoubleSpinBox
+    from ui.center_follow import apply_actual_center
+    box = QDoubleSpinBox()
+    box.setRange(200., 2000.)
+    box.setSuffix(' nm')
+    box.setValue(860.)
+    apply_actual_center(box, 0.)
+    assert box.value() == 860. and '⚠' in box.suffix() and 'zero order' in box.toolTip()
+    apply_actual_center(box, 700.)
+    assert box.value() == 700. and box.suffix() == ' nm' and box.toolTip() == ''
+
+
 def test_zero_center_survives_startup_and_session_restore(monkeypatch):
     monkeypatch.setattr(cfg.lf6, 'center_nm', 0.)
     panel = SpectrumPanel(_FakeSpectrumController())

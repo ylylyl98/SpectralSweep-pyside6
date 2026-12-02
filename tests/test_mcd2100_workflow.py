@@ -529,7 +529,7 @@ class ContinuousContractTests(unittest.TestCase):
         result, _, _, tempdir = self._run_scripted(fields, optical=optical, fsync=lambda fd: calls.append(fd))
         with open(result["csv_path"], newline="", encoding="utf-8") as stream:
             rows = list(csv.reader(stream))
-        self.assertEqual(rows[0][-2:], ["700.0", "701.0"])
+        self.assertEqual(rows[0][-2:], ["700.0000", "701.0000"])
         self.assertEqual([float(value) for value in rows[1][-2:]], [1.0, 5.0])
         self.assertGreaterEqual(len(calls), 4)
         tempdir.cleanup()

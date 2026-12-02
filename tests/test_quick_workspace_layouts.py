@@ -9,12 +9,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QCheckBox
 
 from tests.quick_helpers import quick_application, drain_qt_deletions
 from tests.test_dual_gate_sequence_model import nested_plan
-from tests.test_quick_parameter_forms import find_item
+from tests.test_quick_parameter_forms import find_item, layout_font
 from ui.presets_panel import PresetsPanel
 from ui.megasweep_panel import MegaSweepPanel
 from ui.quick_table_editor import install_table_editors
@@ -32,6 +33,44 @@ def app(monkeypatch):
     yield application
     application.setProperty("spectralQuick", previous)
     drain_qt_deletions()
+
+
+def test_motion_axes_keep_their_mode_and_value_on_the_same_row(app, layout_font):
+    from ui.power_sweep_panel import PowerSweepPanel
+
+    panel = PowerSweepPanel()
+    configure_workspace_layout(panel, "power_sweep")
+    coverage = install_parameter_forms(panel, "power_sweep")
+    sources = {source: (surface, field) for surface in coverage["forms"]
+               for field, source in surface.adapter._fields.items()}
+    try:
+        for width in (1024, 1400):
+            panel.resize(width, 850)
+            panel.show()
+            QTest.qWait(90)
+            rows = []
+            for axis in ("stage", "rot1", "rot2"):
+                rects = []
+                for source in (panel._axis_mode_combos[axis], panel._axis_value_edits[axis]):
+                    surface, field = sources[source]
+                    editor = find_item(surface.rootObject(), "parameter_" + field.fieldId)
+                    rect = editor.mapRectToScene(editor.boundingRect())
+                    assert 0 <= rect.left() < rect.right() <= surface.width()
+                    rects.append(rect)
+                mode, value = rects
+                assert mode.top() <= value.center().y() <= mode.bottom()
+                assert mode.right() < value.left()
+                rows.append(rects)
+            assert len({mode.x() for mode, _ in rows}) == 1
+            assert len({value.x() for _, value in rows}) == 1
+            assert rows[0][0].bottom() < rows[1][0].top()
+            assert rows[1][0].bottom() < rows[2][0].top()
+    finally:
+        for surface in coverage["forms"]:
+            surface.shutdown()
+        panel.close()
+        panel.deleteLater()
+        drain_qt_deletions()
 
 
 def test_dual_gate_sequence_is_initially_visible_and_source_controls_survive(app):
@@ -59,7 +98,7 @@ def test_dual_gate_sequence_is_initially_visible_and_source_controls_survive(app
         assert panel._splitter.orientation() == Qt.Orientation.Horizontal
         assert panel._batch_group.parentWidget() is panel._workflow_content
         assert panel._batch_table.property("quickSingleLineRows")
-        assert not assembly["safety"].toggle.isChecked()
+        assert assembly["safety"].toggle.isChecked()
         assert not assembly["execution"].toggle.isChecked()
         assert panel._preview_splitter.widget(0) is assembly["execution"]
         top = panel._tree.mapTo(panel._results_scroll.viewport(), QPoint(0, 0))
@@ -94,13 +133,18 @@ def test_dual_gate_sequence_is_initially_visible_and_source_controls_survive(app
         for action in ("apply", "run", "stop"):
             button = buttons["command_" + action]
             assert button.isVisible() and button.height() > 0
-        assert command.y() >= scroll.y() + scroll.height()
+        tabs = panel._results_tabs
+        assert command.y() >= tabs.y() + tabs.height()
         assert command.y() + command.height() <= panel._results_pane.height()
         scroll.verticalScrollBar().setValue(0)
 
         safety_field = next(field for form in forms["forms"]
                             for field, source_widget in form.adapter._fields.items()
                             if source_widget is assembly["safety"].toggle)
+        tabs.setCurrentWidget(panel._output_scroll)
+        QTest.qWait(50)
+        assert safety_field.trigger()
+        assert not assembly["safety"].toggle.isChecked()
         assert safety_field.trigger()
         assert assembly["safety"].toggle.isChecked()
         source[0].setValue(.75)
@@ -108,13 +152,17 @@ def test_dual_gate_sequence_is_initially_visible_and_source_controls_survive(app
         source[2].setValue(.125)
         state = panel.capture_session_state()
         assert (state["safe_jump_v"], state["initial_voltage_settle_s"], state["voltage_settle_s"]) == (.75, .25, .125)
+        assert state["inspector_page"] == panel._output_scroll.objectName()
         assert panel._acquisition_schedule is original_plan
         assert source == (panel._safe_jump_spin, panel._initial_voltage_settle_spin,
                           panel._voltage_settle_spin, panel._execution_order_table)
+        tabs.setCurrentWidget(panel._results_scroll)
         panel.restore_session_state(state)
         QTest.qWait(100)
+        assert tabs.currentWidget() is panel._output_scroll
         restored = panel.capture_session_state()
         assert (restored["safe_jump_v"], restored["initial_voltage_settle_s"], restored["voltage_settle_s"]) == (.75, .25, .125)
+        tabs.setCurrentWidget(panel._results_scroll)
         assert panel._preview_splitter.count() == 2
         panel.resize(1010, 580)
         QTest.qWait(150)
@@ -155,8 +203,52 @@ def test_dual_gate_sequence_is_initially_visible_and_source_controls_survive(app
         panel.deleteLater()
 
 
-@pytest.mark.parametrize("width,height", [(1136, 850), (896, 580)])
-def test_dual_gate_filename_is_compact_and_precedes_collapsible_sequence(app, width, height):
+def test_dual_gate_execution_order_wraps_complete_zip_description(app):
+    panel = PresetsPanel()
+    try:
+        install_table_editors(panel)
+        assembly = configure_workspace_layout(panel, "dual_gate")
+        install_parameter_forms(panel, "dual_gate")
+        panel.setProperty("quickEditorsInstalled", True)
+        panel.show()
+        panel._mode_combo.setCurrentText("Zip")
+        for row in range(panel._loop_table.rowCount()):
+            panel._loop_table.cellWidget(row, 0).findChild(QCheckBox).setChecked(True)
+        assembly["execution"].set_expanded(True)
+        table = panel._execution_order_table
+        view = table._quick_editor
+        root = view.quick_widget.rootObject()
+        assert "Stage Position" in table.item(0, 1).text()
+        for width in (896, 1700, 896):
+            panel.resize(width, 850)
+            QTest.qWait(150)
+            assert root.property("sharedHeaders")
+            for row in range(table.rowCount()):
+                for column in (0, 1):
+                    label = find_item(root, f"tableCell_{row}_{column}")
+                    assert label.property("text") == table.item(row, column).text()
+                    assert not label.property("truncated")
+                    assert label.property("contentWidth") <= label.width() + 1
+                    assert label.property("contentHeight") <= label.height()
+                    bottom = label.mapToItem(root, QPointF(0, label.height())).y()
+                    assert 0 < bottom <= root.height() + 1
+            assert find_item(root, "tableCell_0_1").property("lineCount") > 1
+        assert not view.model.editCell(0, 1, "replacement")
+        assert view.model.editCell(0, 2, 1)
+        assert "Gate conditions" in table.item(0, 0).text()
+        assert not view.qml_warnings
+    finally:
+        for form in getattr(panel, "_quick_parameter_forms", {}).get("forms", []):
+            form.shutdown()
+        for editor in panel._quick_table_editors:
+            editor.shutdown()
+        panel.dispose_reloaded_page()
+        panel.close()
+        panel.deleteLater()
+
+
+@pytest.mark.parametrize("width,height", [(1700, 850), (896, 580)])
+def test_dual_gate_review_tabs_keep_controls_and_collapsible_sequence(app, width, height):
     original_style = app.styleSheet()
     app.setStyleSheet((Path(__file__).parents[1] / "ui/styles/quick_application.qss").read_text())
     panel = PresetsPanel()
@@ -167,32 +259,77 @@ def test_dual_gate_filename_is_compact_and_precedes_collapsible_sequence(app, wi
         coverage = install_parameter_forms(panel, "dual_gate")
         panel.setProperty("quickEditorsInstalled", True)
         panel.resize(width, height)
-        assembly["filename"].set_expanded(True)
         panel.show()
         QTest.qWait(150)
         fields = {source: (form, field) for form in coverage["forms"]
                   for field, source in form.adapter._fields.items()}
+        tabs = panel._results_tabs
+        tab_bar = tabs.tabBar()
+        assert [tabs.tabText(i).replace("&&", "&") for i in range(tabs.count())] == [
+            "Sequence", "Output & safety", "Run log"]
+        assert tabs.widget(0) is panel._results_scroll
+        assert tabs.widget(1) is panel._output_scroll
+        assert tabs.currentWidget() is panel._results_scroll
+        assert panel._tree.isVisibleTo(panel)
+
+        def click_field(form, field):
+            button = find_item(form.rootObject(), "parameter_" + field.fieldId)
+            assert button is not None
+            position = button.mapToScene(button.boundingRect().center()).toPoint()
+            QTest.mouseClick(form, Qt.MouseButton.LeftButton, pos=position)
+            QTest.qWait(100)
+
+        tab_bar.setFocus()
+        QTest.keyClick(tab_bar, Qt.Key.Key_Right)
+        QTest.qWait(100)
+        assert tabs.currentWidget() is panel._output_scroll
+        assert not panel._tree.isVisibleTo(panel)
         filename = assembly["filename"]
         form, _ = fields[panel._filename_preview_lbl]
-        assert form.mapTo(filename.content, QPoint()).y() <= 4
-        assert filename.y() + filename.height() <= panel._preview_splitter.y()
-        assert fields[panel._filename_details_toggle][1].kind == "disclosure"
+        assert panel._output_scroll.isAncestorOf(filename)
+        assert filename.isAncestorOf(form) and form.isVisibleTo(panel)
+        assert panel._output_scroll.isAncestorOf(assembly["safety"])
+        assert assembly["safety"].toggle.isChecked()
+        details_form, details_field = fields[panel._filename_details_toggle]
+        assert details_field.kind == "disclosure"
+        assert not panel._filename_details_toggle.isChecked()
+        panel._output_scroll.ensureWidgetVisible(details_form)
+        click_field(details_form, details_field)
+        assert panel._filename_details_toggle.isChecked()
+        assert panel._filename_details.isVisibleTo(panel)
+
+        QTest.mouseClick(tab_bar, Qt.MouseButton.LeftButton, pos=tab_bar.tabRect(2).center())
+        QTest.qWait(100)
+        log_page = tabs.widget(2)
+        assert tabs.currentWidget() is log_page
+        assert not filename.isVisibleTo(panel)
+        log = panel._log_text
+        assert log_page.isAncestorOf(log) and log.isVisibleTo(panel)
+        assert log.isReadOnly()
+        log.setPlainText("\n".join(f"Simulated run log entry {i}" for i in range(80)))
+        assert log.verticalScrollBar().maximum() > 0
+        clear_form, clear = next((form, field) for source, (form, field) in fields.items()
+                                 if log_page.isAncestorOf(form) and field.kind == "button"
+                                 and source.text() == "Clear")
+        click_field(clear_form, clear)
+        assert not log.toPlainText()
+
+        QTest.mouseClick(tab_bar, Qt.MouseButton.LeftButton, pos=tab_bar.tabRect(0).center())
+        QTest.qWait(100)
+        assert tabs.currentWidget() is panel._results_scroll
+        assert not log.isVisibleTo(panel)
         sequence_form, sequence_field = fields[panel._sequence_toggle]
         assert sequence_field.kind == "disclosure"
         panel._results_scroll.ensureWidgetVisible(sequence_form)
         QTest.qWait(100)
-        button = find_item(sequence_form.rootObject(), "parameter_" + sequence_field.fieldId)
         expanded_height = panel._preview_splitter.height()
-        position = button.mapToScene(button.boundingRect().center()).toPoint()
-        QTest.mouseClick(sequence_form, Qt.MouseButton.LeftButton, pos=position)
-        QTest.qWait(100)
+        click_field(sequence_form, sequence_field)
         assert not panel._sequence_toggle.isChecked()
         assert panel._tree.isHidden()
         assert panel._preview_splitter.height() < expanded_height
         collapsed = panel._preview_splitter.widget(1)
         assert collapsed.height() <= sequence_form.height() + 8
-        QTest.mouseClick(sequence_form, Qt.MouseButton.LeftButton, pos=position)
-        QTest.qWait(100)
+        click_field(sequence_form, sequence_field)
         assert panel._sequence_toggle.isChecked()
         assert not panel._tree.isHidden()
         assert panel._preview_splitter.height() >= expanded_height
@@ -200,6 +337,7 @@ def test_dual_gate_filename_is_compact_and_precedes_collapsible_sequence(app, wi
         assert panel._tree.mapTo(sequence_panel, QPoint()).y() + panel._tree.height() <= sequence_panel.height()
         assert panel._acquisition_schedule is original_plan
         assert panel._results_scroll.horizontalScrollBar().maximum() == 0
+        assert panel._output_scroll.horizontalScrollBar().maximum() == 0
     finally:
         for form in getattr(panel, "_quick_parameter_forms", {}).get("forms", []):
             form.shutdown()
@@ -233,6 +371,11 @@ def test_dual_gate_live_progress_stays_above_right_pane_actions(app, width, heig
         panel.resize(width, height)
         panel.show()
         QTest.qWait(150)
+        # Reapply the requested desktop size after lazy Quick forms replace
+        # their startup hints, so the compact case is measured at laptop height.
+        panel.resize(width, height)
+        QTest.qWait(60)
+        assert panel.size().toTuple() == (width, height)
 
         status = assembly["run_status"]
         assert status.parentWidget() is panel._results_pane
@@ -245,7 +388,7 @@ def test_dual_gate_live_progress_stays_above_right_pane_actions(app, width, heig
         assert progress_form.isVisibleTo(panel)
         assert progress_field.visible
         assert progress_field.kind == "progress"
-        for name in ("_status_lbl", "_run_time_lbl"):
+        for name in ("_readiness_lbl", "_status_lbl", "_run_time_lbl"):
             source = getattr(panel, name, None)
             if source is not None:
                 form, field = fields[source]
@@ -276,8 +419,9 @@ def test_dual_gate_live_progress_stays_above_right_pane_actions(app, width, heig
         assert position.x() + rendered.width() <= progress_form.width() + 1
 
         pane = panel._results_pane
+        tabs = panel._results_tabs
         scroll = panel._results_scroll
-        assert status.y() >= scroll.y() + scroll.height()
+        assert status.y() >= tabs.y() + tabs.height()
         assert command.y() >= status.y() + status.height()
         assert command.y() + command.height() <= pane.height()
         assert 0 <= status.x() <= pane.width() - status.width()
@@ -294,27 +438,41 @@ def test_dual_gate_live_progress_stays_above_right_pane_actions(app, width, heig
         assert (status.mapTo(panel, QPoint()), command.mapTo(panel, QPoint())) == before
         assert progress_form.isVisibleTo(panel)
         assert not assembly["run_details"].toggle.isChecked()
+        output = panel._output_scroll
+        output.widget().setMinimumHeight(1600)
+        for tab in (1, 2, 0):
+            tab_bar = tabs.tabBar()
+            QTest.mouseClick(tab_bar, Qt.MouseButton.LeftButton, pos=tab_bar.tabRect(tab).center())
+            QTest.qWait(50)
+            assert tabs.currentIndex() == tab
+            if tab == 1:
+                assert output.verticalScrollBar().maximum() > 0
+                output.verticalScrollBar().setValue(output.verticalScrollBar().maximum())
+                QTest.qWait(30)
+            assert (status.mapTo(panel, QPoint()), command.mapTo(panel, QPoint())) == before
+            assert progress_form.isVisibleTo(panel)
+            assert fields[panel._readiness_lbl][0].isVisibleTo(panel)
+            assert command.isVisibleTo(panel)
+        assert scroll.verticalScrollBar().value() == scroll.verticalScrollBar().maximum()
 
         details = assembly["run_details"]
         details_scroll = panel._quick_run_details_scroll
         header_form, header_field = fields[details.toggle]
         assert details.parentWidget() is pane
         assert header_field.kind == "disclosure"
-        assert details.y() >= scroll.y() + scroll.height()
+        assert details.y() >= tabs.y() + tabs.height()
         assert status.y() >= details.y() + details.height()
-        header_before = header_form.mapTo(panel, QPoint())
         header_button = find_item(header_form.rootObject(), "parameter_" + header_field.fieldId)
         header_position = header_button.mapToScene(header_button.boundingRect().center()).toPoint()
         QTest.mouseClick(header_form, Qt.MouseButton.LeftButton, pos=header_position)
         QTest.qWait(100)
         assert details.toggle.isChecked()
         assert details_scroll.isVisibleTo(panel)
-        assert header_form.mapTo(panel, QPoint()) == header_before
         assert (status.mapTo(panel, QPoint()), command.mapTo(panel, QPoint())) == before
-        assert details_scroll.mapTo(details, QPoint()).y() < header_form.mapTo(details, QPoint()).y()
+        assert details_scroll.y() >= header_form.y() + header_form.height()
         for source in (panel._discard_btn, panel._spectrum_btn):
             form, field = fields[source]
-            assert field.visible and form.isVisibleTo(panel)
+            assert field.kind == "button" and field.visible and form.isVisibleTo(panel)
 
         # Long detail text scrolls internally without moving the disclosure,
         # telemetry or command buttons down out of the fixed footer.
@@ -324,14 +482,16 @@ def test_dual_gate_live_progress_stays_above_right_pane_actions(app, width, heig
         QTest.qWait(100)
         assert details_scroll.height() <= pane.height() // 3
         assert details_scroll.verticalScrollBar().maximum() > 0
+        assert panel.height() == height
+        assert tabs.height() >= tabs.minimumSizeHint().height()
+        header_expanded = header_form.mapTo(panel, QPoint())
         details_scroll.verticalScrollBar().setValue(details_scroll.verticalScrollBar().maximum())
         QTest.qWait(30)
-        assert header_form.mapTo(panel, QPoint()) == header_before
+        assert header_form.mapTo(panel, QPoint()) == header_expanded
         assert (status.mapTo(panel, QPoint()), command.mapTo(panel, QPoint())) == before
         assert command.y() + command.height() <= pane.height()
 
-        bottom_offsets = (pane.height() - header_form.mapTo(pane, QPoint()).y(),
-                          pane.height() - status.y(), pane.height() - command.y())
+        bottom_offsets = (pane.height() - status.y(), pane.height() - command.y())
         panel.resize(max(896, width - 240), height + 120)
         QTest.qWait(100)
         # Resize and the coalesced height calculation run on the Qt event loop.
@@ -343,10 +503,10 @@ def test_dual_gate_live_progress_stays_above_right_pane_actions(app, width, heig
         assert details_scroll.horizontalScrollBar().maximum() == 0
         panel.resize(width, height)
         QTest.qWait(100)
-        assert (pane.height() - header_form.mapTo(pane, QPoint()).y(),
-                pane.height() - status.y(), pane.height() - command.y()) == bottom_offsets
-        header_before = header_form.mapTo(panel, QPoint())
-        before = (status.mapTo(panel, QPoint()), command.mapTo(panel, QPoint()))
+        assert panel.size().toTuple() == (width, height)
+        assert (pane.height() - status.y(), pane.height() - command.y()) == bottom_offsets
+        assert details_scroll.height() > 0
+        assert details_scroll.y() >= header_form.y() + header_form.height()
 
         from ui.quick_reload_state import capture_quick_view_state, restore_quick_view_state
         details_scroll.verticalScrollBar().setValue(details_scroll.verticalScrollBar().maximum())
@@ -371,7 +531,8 @@ def test_dual_gate_live_progress_stays_above_right_pane_actions(app, width, heig
         QTest.mouseClick(header_form, Qt.MouseButton.LeftButton, pos=header_position)
         QTest.qWait(100)
         assert not details.toggle.isChecked() and details_scroll.isHidden()
-        assert header_form.mapTo(panel, QPoint()) == header_before
+        assert panel.size().toTuple() == (width, height)
+        assert header_form.mapTo(pane, QPoint()).y() + header_form.height() <= status.y()
         assert (status.mapTo(panel, QPoint()), command.mapTo(panel, QPoint())) == before
     finally:
         command.shutdown()
@@ -706,6 +867,45 @@ def test_mega_optical_recipe_stays_with_parameters_and_keeps_dynamic_rows(app):
         panel.deleteLater()
 
 
+def test_mega_dual_detector_recipes_reflow_without_clipping(app):
+    panel = MegaSweepPanel()
+    try:
+        configure_workspace_layout(panel, "mega_sweep")
+        install_parameter_forms(panel, "mega_sweep")
+        pair = panel._pair_controls
+        pair.set_station("attodry2100")
+        pair.mode.setCurrentIndex(1)
+        recipes = pair.recipes()
+        panel.resize(2000, 920)
+        panel.show()
+        QTest.qWait(150)
+        panel._optical_group.set_expanded(True)
+        for width, side_by_side in ((1040, True), (440, False), (1040, True)):
+            panel._splitter.setSizes([width, panel.width() - width])
+            QTest.qWait(200)
+            pixis, andor = pair._pixis.geometry(), pair._andor.geometry()
+            mode_column = pair._selectors.itemAt(0).widget()
+            andor_column = pair._detector_selector
+            assert andor_column.isVisibleTo(panel)
+            assert (mode_column.y() == andor_column.y()) == side_by_side
+            assert pixis.width() == andor.width()
+            if side_by_side:
+                assert pixis.top() == andor.top() and pixis.right() < andor.left()
+            else:
+                assert pixis.left() == andor.left() and pixis.bottom() < andor.top()
+            assert panel._optical_scroll.verticalScrollBar().maximum() == 0
+            assert panel._optical_scroll.horizontalScrollBar().maximum() == 0
+            assert pair.recipes() == recipes
+        pair.mode.setCurrentIndex(0)
+        assert not andor_column.isVisibleTo(panel)
+        assert mode_column.isVisibleTo(panel)
+    finally:
+        for form in getattr(panel, "_quick_parameter_forms", {}).get("forms", []):
+            form.shutdown()
+        panel.close()
+        panel.deleteLater()
+
+
 def test_mega_short_viewport_summarizes_optics_and_explicit_edit_survives_resize(app):
     panel = MegaSweepPanel()
     try:
@@ -714,12 +914,16 @@ def test_mega_short_viewport_summarizes_optics_and_explicit_edit_survives_resize
         coverage = install_parameter_forms(panel, "mega_sweep")
         panel.resize(1024, 768)
         panel.show()
-        QTest.qWait(250)
         section = panel._optical_group
         header = next((form, field) for form in coverage["forms"]
                       for field, source in form.adapter._fields.items()
                       if source is section._header)
         form, field = header
+        for _ in range(50):
+            if (not section.is_expanded() and "1/1 active" in field.text
+                    and 0 < panel._optical_scroll.height() < 90):
+                break
+            QTest.qWait(20)
         assert not section.is_expanded()
         assert field.kind == "disclosure"
         assert "1/1 active" in field.text and "nm" in field.text and "ms" in field.text

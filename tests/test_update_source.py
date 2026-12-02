@@ -75,6 +75,17 @@ def test_refuses_unsafe_states(repos, kind):
     assert git(local, 'status', '--porcelain') == status
 
 
+def test_own_launcher_is_not_a_running_instance(repos):
+    local, _ = repos
+    (local / 'launch.bat').write_text(
+        f'@powershell -NoProfile -ExecutionPolicy Bypass -File "{SCRIPT}" -ProjectRoot "{local}"\r\n')
+    git(local, 'add', 'launch.bat')
+    git(local, 'commit', '-m', 'launcher')
+    git(local, 'push')
+    result = subprocess.run(['cmd', '/c', str(local / 'launch.bat')], capture_output=True, text=True, timeout=45)
+    assert result.returncode == 0, result.stdout
+
+
 def test_non_repository_rejected(tmp_path):
     assert update(tmp_path).returncode != 0
 

@@ -21,11 +21,11 @@ import numpy as np
 import pyqtgraph as pg
 from ui.plot_factory import create_plot, create_image_view
 from PySide6.QtCore import QEvent, QObject, QThread, Qt, Signal, Slot
-from ui.workflow_sections import CompactRow, bind_log_toggle, disclosure_toggle, compact_form_rows, inline_divider
+from ui.workflow_sections import CompactRow, bind_log_toggle, disclosure_toggle, inline_divider
 from ui.mcd_workspace import (add_mcd_gate_settings, configure_mcd_workspace, mcd_settings_pane,
                               mcd_control_actions, mcd_control_fields, mcd_readouts, add_mcd_field_settings,
                               populate_mcd_gate_entry)
-from ui.table_layout import fit_table_columns
+from ui.table_layout import batch_table_updates, fit_table_columns
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QBoxLayout,
@@ -59,6 +59,9 @@ from app.devices.aps100_field_policy import APS100FieldLimits
 from app.lightfield_metadata import bind_lightfield_metadata, set_lightfield_context
 from copy import deepcopy
 from ui.sensor_readout_preflight import ensure_sensor_readout
+from app.engine.mcd_paired_spectra import MCDPairedSpectra
+from ui.station_pair_controls import StationPairControls
+from ui.center_follow import follow_actual_center
 from app.experiment_metadata import ExperimentMetadataService, instrument_inventory
 from app.engine.mcd_point_pairing import field_points, FieldStability, validate_pair_fields
 from app.engine.mcd_metadata import condition_metadata_summary, finalize_mcd_metadata
@@ -80,6 +83,10 @@ from utils.mcd_common import (
     vtg_vbg_from_doping_efield,
     resolve_condition_line as _resolve_mcd_condition_line,
 )
+
+
+# After Stop, how long a paired (dual-detector) capture may take to drain.
+_PAIR_STOP_TIMEOUT_S = 30.0
 
 
 class _MCDStopRequested(RuntimeError):
@@ -308,6 +315,8 @@ class _ContinuousMCDWorker(QObject):
         self._stop = threading.Event()
         self._csv_path: Optional[Path] = None
         self._output_csv_paths: list[str] = []
+        self._station_pair = None
+        self._point_id = None
         self._metadata_path: Optional[Path] = None
         self._metadata: dict = {}
         self._spectra_written = 0
@@ -335,6 +344,9 @@ class _ContinuousMCDWorker(QObject):
             raise _MCDStopRequested("MCD stop requested")
 
     def _ensure_lightfield_ready(self) -> None:
+        if self._p.get("paired_backend"):
+            self._lf6_ctrl.validate_station_pair(self._p["paired_backend"], self._p["paired_recipes"])
+            return
         if not getattr(self._lf6_ctrl, "is_connected", False):
             raise RuntimeError("LightField is not connected")
         ensure_ready = getattr(self._lf6_ctrl, "ensure_ready", None)
@@ -719,6 +731,13 @@ class _ContinuousMCDWorker(QObject):
         doping, efield = _mcd_coordinates(
             p["vtg_v"], p["vbg_v"], p["gate_ratio"]
         )
+        point_pairing = p.get("acquisition_mode") == "point_pairing"
+        scalar_columns = list(MCD_SCALAR_FIELDS)
+        if point_pairing:
+            scalar_columns.extend(["target_field_T", "pair_id", "angle_label"])
+        scalar_columns.append("field_quality")
+        if p.get("paired_backend"):
+            scalar_columns.append("point_id")
         self._metadata = {
             "created_utc": _utc_now(),
             "status": "running",
@@ -737,7 +756,7 @@ class _ContinuousMCDWorker(QObject):
                 "efield_v": efield,
             },
             "data_file": self._csv_path.name,
-            "csv_scalar_columns": MCD_SCALAR_FIELDS,
+            "csv_scalar_columns": scalar_columns,
             "csv_schema": "mcd1000_field_quality_v1",
             "field_quality_definition": (
                 "reverse_readback indicates a field reading moved opposite to the "
@@ -751,12 +770,11 @@ class _ContinuousMCDWorker(QObject):
             "aps100_identity": asdict(identity) if identity is not None else {},
             "initial_snapshot": self._snapshot_dict(magnet.read_snapshot()),
         }
-        if p.get("acquisition_mode") == "point_pairing":
+        if point_pairing:
             self._metadata["mode"] = "point_pairing"
             self._metadata["measurement_mode"] = "point_pairing"
             self._metadata["pair_journal"] = self._csv_path.with_suffix(".pairs.jsonl").name
             self._metadata["field_stability_note"] = "Sampled before and after exposures; field is not continuously monitored during rotation or exposure."
-            self._metadata["csv_scalar_columns"] = MCD_SCALAR_FIELDS + ["target_field_T", "pair_id", "angle_label"]
         self._write_metadata()
 
         self._configure_lightfield(p)
@@ -794,7 +812,7 @@ class _ContinuousMCDWorker(QObject):
         )
         self._leg_active = False
         start_tolerance = (p.get("point_tolerance_t", 0.010)
-                           if p.get("acquisition_mode") == "point_pairing"
+                           if point_pairing
                            else p["field_tolerance_t"])
         self._move_to_mcd_field(magnet, p["start_t"], start_tolerance,
                                 p["move_timeout_s"])
@@ -803,27 +821,27 @@ class _ContinuousMCDWorker(QObject):
             self._sleep_stop_aware(p["start_settle_s"])
 
         spec = self._lf6_ctrl.adapter
-        wavelengths = np.asarray(
-            spec.calibration_wavelengths(force=True), dtype=float
-        ).ravel()
-        if wavelengths.size < 2:
-            raise RuntimeError("Could not obtain LightField wavelength calibration")
-
-        wl_headers = [f"{value:.6f}" for value in wavelengths]
+        if p.get("paired_backend"):
+            self._station_pair = MCDPairedSpectra(self._lf6_ctrl, p["paired_backend"], p["paired_recipes"],
+                                                  self._csv_path.parent, self._csv_path.stem,
+                                                  metadata_run=self._metadata_run)
+            wavelengths = np.array([])
+            wl_headers = []
+        else:
+            wavelengths = np.asarray(spec.calibration_wavelengths(force=True), dtype=float).ravel()
+            if wavelengths.size < 2:
+                raise RuntimeError("Could not obtain LightField wavelength calibration")
+            wl_headers = [f"{value:.4f}" for value in wavelengths]  # four decimals on every page
         cycle = 0
         self._spectra_written = 0
         timing = {"acquire_s": 0.0, "read_s": 0.0, "acquisitions": 0, "reads": 0}
         assert self._csv_path is not None
         with self._csv_path.open("w", newline="", encoding="utf-8") as handle:
             writer = csv.writer(handle)
-            paired = p.get("acquisition_mode") == "point_pairing"
-            scalar_columns = MCD_SCALAR_FIELDS + (["target_field_T", "pair_id", "angle_label"] if paired else []) + ["field_quality"]
-            self._metadata["csv_scalar_columns"] = scalar_columns
-            self._write_metadata()
             writer.writerow(scalar_columns + wl_headers)
             handle.flush()
             try:
-                if paired:
+                if point_pairing:
                     cycle = self._run_point_pairs(p, legs, index, magnet, rotator, spec, wavelengths, writer, handle, doping, efield)
                 else:
                     leg_log: list = []
@@ -948,7 +966,7 @@ class _ContinuousMCDWorker(QObject):
                                 timing["reads"] += 1
                                 timestamp_start = _utc_now()
                                 acquire_started = time.monotonic()
-                                wl, counts = _spectrum_1d(*self._acquire_spectrum(spec))
+                                wl, counts = self._capture_at_field(spec, p, field_before, measured_angle, label)
                                 timing["acquire_s"] += time.monotonic() - acquire_started
                                 timing["acquisitions"] += 1
                                 timestamp_end = _utc_now()
@@ -962,6 +980,8 @@ class _ContinuousMCDWorker(QObject):
                                     last_progress = time.monotonic()
                                 timing["read_s"] += time.monotonic() - read_started
                                 timing["reads"] += 1
+                                if self._station_pair:
+                                    wavelengths = wl
                                 if wl.size != wavelengths.size or not np.allclose(
                                     wl, wavelengths, rtol=0.0, atol=1e-6
                                 ):
@@ -988,7 +1008,7 @@ class _ContinuousMCDWorker(QObject):
                                         None,
                                         "reverse_readback" if pending_reverse[0] else "",
                                     ]
-                                    + counts.tolist()
+                                    + ([self._point_id] if self._station_pair else counts.tolist())
                                 )
                                 handle.flush()
                                 os.fsync(handle.fileno())
@@ -1123,7 +1143,8 @@ class _ContinuousMCDWorker(QObject):
                     stability.reset()
                     before = wait_stable()
                     timestamp_start = _utc_now()
-                    wl, counts = _spectrum_1d(*self._acquire_spectrum(spec))
+                    wl, counts = self._capture_at_field(spec, p, before, measured_angle, label,
+                                                       pair_id=pair_id, field_target_T=target)
                     timestamp_end = _utc_now()
                     after_error = None
                     after = float("nan")
@@ -1137,6 +1158,8 @@ class _ContinuousMCDWorker(QObject):
                         observe_point_field(after, "after_exposure")
                     except Exception as exc:
                         after_error = exc
+                    if self._station_pair:
+                        wavelengths = wl
                     if wl.size != wavelengths.size or not np.allclose(wl, wavelengths, rtol=0.0, atol=1e-6):
                         counts = np.interp(wavelengths, wl, counts)
                         wl = wavelengths
@@ -1147,7 +1170,8 @@ class _ContinuousMCDWorker(QObject):
                                      measured_angle, before, after, mean, p["vtg_v"], p["vbg_v"],
                                      p["vbias_v"], doping, efield, None, None, None,
                                      target, pair_id, label,
-                                     "reverse_readback" if pending_fluctuation[0] else ""] + counts.tolist())
+                                     "reverse_readback" if pending_fluctuation[0] else ""]
+                                    + ([self._point_id] if self._station_pair else counts.tolist()))
                     handle.flush()
                     os.fsync(handle.fileno())
                     self._spectra_written += 1
@@ -1168,6 +1192,9 @@ class _ContinuousMCDWorker(QObject):
         return pair_id
 
     def _configure_lightfield(self, p: dict) -> None:
+        if p.get("paired_backend"):
+            self._lf6_ctrl.validate_station_pair(p["paired_backend"], p["paired_recipes"])
+            return
         setup = self._lf6_ctrl.setup
         if setup is None:
             return
@@ -1276,6 +1303,9 @@ class _ContinuousMCDWorker(QObject):
             f"{'first' if first_ramp else 'later'} gate ramp: {settle_s:g} s"
         )
         self._sleep_stop_aware(settle_s)
+        from utils.bias_control import verify_setpoints
+        verify_setpoints(device, {"Vbg": p["vbg_v"], "Vtg": p["vtg_v"], "Vbias": master,
+                                  "Vbias2": info["bias2_target_v"]})
         info["gate_settle_s"] = settle_s
         info["gate_settle_phase"] = "first" if first_ramp else "later"
         readback: dict = dict(info["readback"])
@@ -1305,8 +1335,17 @@ class _ContinuousMCDWorker(QObject):
             self._check_stop()
             time.sleep(min(0.05, deadline - time.monotonic()))
 
-    def _acquire_spectrum(self, spec):
+    def _capture_at_field(self, spec, params, field, angle, label, **scalars):
+        if self._station_pair:
+            scalars.update(field_before_T=field, angle_deg=angle, polarization=label,
+                           Vtg=params["vtg_v"], Vbg=params["vbg_v"], Vbias=params["vbias_v"])
+            return _spectrum_1d(*self._acquire_spectrum(spec, pair_scalars=scalars))
+        return _spectrum_1d(*self._acquire_spectrum(spec))
+
+    def _acquire_spectrum(self, spec, *, pair_scalars=None):
         """Acquire one spectrum while publishing live APS100 field reads.
+
+        After Stop, a paired capture gets _PAIR_STOP_TIMEOUT_S to drain.
 
         LightField acquisitions can take tens of seconds.  The worker runs the
         acquisition on a helper thread and periodically emits the current field
@@ -1319,6 +1358,13 @@ class _ContinuousMCDWorker(QObject):
             try:
                 acquisition_id = str(uuid.uuid4())
                 result["acquisition_id"] = acquisition_id
+                if self._station_pair:
+                    try:
+                        result["value"] = self._station_pair.capture(acquisition_id, self._stop, pair_scalars)
+                    except InterruptedError as exc:
+                        raise _MCDStopRequested(str(exc)) from exc
+                    self._point_id = acquisition_id
+                    return
                 set_lightfield_context(
                     self._lf6_ctrl, output_file=self._csv_path,
                     spectrum_index=self._spectra_written + 1,
@@ -1335,8 +1381,21 @@ class _ContinuousMCDWorker(QObject):
         ).start()
         telemetry_s = max(0.0, float(self._p.get("field_telemetry_s", 2.0)))
         last_emit = float("-inf")
+        pair_stop_deadline = None
         while not completed.wait(0.5):
             if self._stop.is_set():
+                if self._station_pair:
+                    # The paired controller drains both owners on cancellation,
+                    # but a hung detector call must not hold the run (and the
+                    # application close) open forever.
+                    if pair_stop_deadline is None:
+                        pair_stop_deadline = time.monotonic() + _PAIR_STOP_TIMEOUT_S
+                    if time.monotonic() < pair_stop_deadline:
+                        continue
+                    raise _MCDStopRequested(
+                        "MCD stop requested; the paired capture did not return within "
+                        f"{_PAIR_STOP_TIMEOUT_S:g} s. Reconnect the detectors before the next run."
+                    )
                 abort = getattr(spec, "abort_acquisition", None)
                 if callable(abort):
                     try:
@@ -1570,6 +1629,7 @@ class MCDPanel(QWidget):
             conn_buttons.setColumnStretch(column, 1)
         conn_buttons.addWidget(self._refresh_btn, 1, 0)
         self._identity = QLabel("Disconnected")
+        set_style_role(self._identity, 'text', tone='muted')
         self._identity.setToolTip("Device name reported by the APS100 (*IDN?).")
         self._field = QLabel("—")
         self._field.setToolTip(
@@ -1834,10 +1894,10 @@ class MCDPanel(QWidget):
         self._rotation_settle.setToolTip(
             "Wait after the rotator reaches an angle before acquiring."
         )
-        rotation_form.addRow(mcd_control_fields("McdRotationMotor", (("Rotator", self._rotator),)))
+        rotation_form.addRow(mcd_control_fields("McdRotationMotor", (
+            ("Rotator", self._rotator), ("Rotation settle", self._rotation_settle))))
         rotation_form.addRow(mcd_control_fields("McdRotationAngles", (
             ("Angle A", self._angle_a), ("Angle B", self._angle_b))))
-        rotation_form.addRow(mcd_control_fields("McdRotationSettle", (("Rotation settle", self._rotation_settle),)))
 
         lightfield_group = QGroupBox("LightField")
         lightfield_group.setToolTip(
@@ -1853,6 +1913,7 @@ class MCDPanel(QWidget):
         )
         self._center = self._double_spin(1.0, 3000.0, cfg.lf6.center_nm, 2, " nm")
         self._center.setToolTip("Spectrometer center wavelength in nm.")
+        follow_actual_center(self._lf6, self._center)
         self._frames = QSpinBox()
         self._frames.setToolTip(
             "LightField frames/accumulations averaged into each spectrum."
@@ -1862,10 +1923,14 @@ class MCDPanel(QWidget):
         self._compact(self._center, 100, 140)
         self._compact(self._exposure, 100, 140)
         self._compact(self._frames, 80, 100)
-        lightfield_form.addRow("Center", self._center)
-        lightfield_form.addRow("Exposure", self._exposure)
-        lightfield_form.addRow("Frames / accums", self._frames)
-        compact_form_rows(lightfield_form, (self._center, self._exposure, self._frames), labels_above=True)
+        self._single_detector_recipe = mcd_control_fields("McdSingleDetectorRecipe", (
+            ("Center", self._center), ("Exposure", self._exposure), ("Frames / accums", self._frames)))
+        self._pair_controls = StationPairControls(responsive_recipes=True)
+        lightfield_form.addRow(self._pair_controls)
+        lightfield_form.addRow(self._single_detector_recipe)
+        self._pair_controls.bind_controller(self._lf6)
+        self._pair_controls.backend_changed.connect(self._on_detector_mode_changed)
+        self.run_state_changed.connect(lambda running: self._pair_controls.set_editing_enabled(not running))
 
         voltages = QGroupBox("Gate / SMU")
         voltages.setToolTip(
@@ -2116,8 +2181,8 @@ class MCDPanel(QWidget):
             "Legacy filename coefficient; no longer applied."
         )
         sample_form.addRow(mcd_control_fields("McdSampleIdentity", (
-            ("Sample ID", self._sample_id), ("Point / Location", self._point))))
-        sample_form.addRow(mcd_control_fields("McdTemperatureMetadata", (("Temperature · metadata", self._temperature),)))
+            ("Sample ID", self._sample_id), ("Point / Location", self._point),
+            ("Temperature · metadata", self._temperature))))
 
         self._metadata_toggle = QToolButton()
         self._metadata_toggle.setCheckable(True)
@@ -2216,6 +2281,7 @@ class MCDPanel(QWidget):
         self._stop_btn.setToolTip(
             "Request a clean stop and pause the APS100."
         )
+        set_style_role(self._stop_btn, 'stopAction')
         self._stop_btn.setEnabled(False)
         self._progress = QProgressBar()
         self._progress.setToolTip(
@@ -2444,6 +2510,7 @@ class MCDPanel(QWidget):
         except Exception:
             pass
         self._identity.setText("Connecting…")
+        set_style_role(self._identity, 'text', tone='warning')
         self._magnet.connect_instrument(
             cfg.magnet.visa_resource,
             use_mock=self._mock.isChecked(),
@@ -2452,16 +2519,19 @@ class MCDPanel(QWidget):
     @Slot(object)
     def _on_magnet_connected(self, identity) -> None:
         self._identity.setText(identity.display_name)
+        set_style_role(self._identity, 'text', tone='success')
         self._append_log(f"Connected: {identity.display_name}")
 
     @Slot()
     def _on_magnet_disconnected(self) -> None:
         self._identity.setText("Disconnected")
+        set_style_role(self._identity, 'text', tone='muted')
         self._field.setText("—")
         self._field_caption.setText("Magnet field")
         self._current_field.setText("N/A")
         self._output.setText("—")
         self._heater.setText("—")
+        set_style_role(self._heater, '')
         self._sweep.setText("—")
         self._fault.setText("—")
         self._mode_notice.setText(
@@ -2483,6 +2553,7 @@ class MCDPanel(QWidget):
         operating_mode = str(getattr(snapshot, "operating_mode", "Manual"))
         heater_text = "ON — driven" if snapshot.heater_on else "OFF — persistent"
         self._heater.setText(f"{heater_text} · {operating_mode}")
+        set_style_role(self._heater, 'text', tone='warning' if snapshot.heater_on else 'muted')
         self._sweep.setText(snapshot.sweep_state)
         if (not math.isfinite(snapshot.field_t)
                 or abs(snapshot.field_t) > _mcd_readback_limit(getattr(self._magnet, "adapter", None))):
@@ -2617,10 +2688,12 @@ class MCDPanel(QWidget):
                 self._sweep.setText(label)
         elif label == "heater warming":
             self._heater.setText("ON — driven · warming")
+            set_style_role(self._heater, 'text', tone='warning')
             self._field_caption.setText("Magnet field (live)")
             self._sweep.setText("heater warming")
         elif label == "heater cooling":
             self._heater.setText("OFF — persistent · cooling")
+            set_style_role(self._heater, 'text', tone='muted')
             self._field_caption.setText("Magnet field (stored)")
             self._sweep.setText("heater cooling")
         elif label == "field settling":
@@ -2671,6 +2744,8 @@ class MCDPanel(QWidget):
         self._show_log_chk.setChecked(True)
         self._append_log(f"ERROR: {message}")
         self._run_status.setText("Magnet error")
+        if self._identity.text() == "Connecting…":
+            set_style_role(self._identity, 'text', tone='danger')
         if self._safe_magnet_operation_active:
             self._safe_move_incomplete = message
             self._safe_state.setText(f"INCOMPLETE — {message}; final state not verified")
@@ -2869,9 +2944,9 @@ class MCDPanel(QWidget):
             existing = []
         combined = existing + table_rows
         validate_gate_conditions(combined, self._voltage_limit)
-        self._seed_condition_table(combined)
+        self._write_condition_rows(len(existing), table_rows)
         self._condition_table.selectRow(len(combined) - 1)
-        self._update_condition_editable()
+        self._update_condition_editable(first_row=len(existing))
         self._update_coordinates_and_filename()
 
     def _row_value(self, row: int, column: int) -> float:
@@ -2898,57 +2973,64 @@ class MCDPanel(QWidget):
         item.setText(str(value))
 
     def _seed_condition_table(self, conditions: list) -> None:
+        self._write_condition_rows(0, conditions)
+
+    def _write_condition_rows(self, first_row: int, conditions: list) -> None:
         self._updating_table = True
         try:
-            self._condition_table.setRowCount(max(1, len(conditions)))
-            for row, condition in enumerate(conditions):
+            with batch_table_updates(self._condition_table):
+                self._condition_table.setRowCount(max(1, first_row + len(conditions)))
+                self._fill_condition_rows(first_row, conditions)
+        finally:
+            self._updating_table = False
+        self._update_condition_table_height()
+
+    def _fill_condition_rows(self, first_row: int, conditions: list) -> None:
+        for row, condition in enumerate(conditions, start=first_row):
+            check = QTableWidgetItem()
+            check.setFlags(
+                Qt.ItemFlag.ItemIsEnabled
+                | Qt.ItemFlag.ItemIsUserCheckable
+            )
+            check.setCheckState(
+                Qt.CheckState.Checked
+                if bool(condition.get("enabled", True))
+                else Qt.CheckState.Unchecked
+            )
+            self._condition_table.setItem(row, 0, check)
+            bias2 = {key: condition.get(key, default) for key, default in (("bias2_mode", "off"), ("vbias2_v", 0.0), ("bias2_offset_v", 0.0))}
+            check.setData(Qt.ItemDataRole.UserRole, bias2)
+            summary = bias2["bias2_mode"]
+            if summary != "off":
+                summary += " " + str(bias2["bias2_offset_v"] if summary == "follow" else bias2["vbias2_v"])
+                self._condition_table.setColumnHidden(6, False)
+            summary_item = QTableWidgetItem(summary)
+            summary_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            self._condition_table.setItem(row, 6, summary_item)
+            for column, key in (
+                (1, "vtg_v"),
+                (2, "vbg_v"),
+                (3, "vbias_v"),
+                (4, "doping_v"),
+                (5, "efield_v"),
+            ):
+                raw_value = condition.get(key, 0.0)
+                try:
+                    self._set_row_value(row, column, float(raw_value))
+                except (TypeError, ValueError):
+                    self._set_row_value_text(row, column, str(raw_value))
+        for row in range(first_row, self._condition_table.rowCount()):
+            if self._condition_table.item(row, 0) is None:
                 check = QTableWidgetItem()
                 check.setFlags(
                     Qt.ItemFlag.ItemIsEnabled
                     | Qt.ItemFlag.ItemIsUserCheckable
                 )
-                check.setCheckState(
-                    Qt.CheckState.Checked
-                    if bool(condition.get("enabled", True))
-                    else Qt.CheckState.Unchecked
-                )
+                check.setCheckState(Qt.CheckState.Checked)
                 self._condition_table.setItem(row, 0, check)
-                bias2 = {key: condition.get(key, default) for key, default in (("bias2_mode", "off"), ("vbias2_v", 0.0), ("bias2_offset_v", 0.0))}
-                check.setData(Qt.ItemDataRole.UserRole, bias2)
-                summary = bias2["bias2_mode"]
-                if summary != "off":
-                    summary += " " + str(bias2["bias2_offset_v"] if summary == "follow" else bias2["vbias2_v"])
-                    self._condition_table.setColumnHidden(6, False)
-                summary_item = QTableWidgetItem(summary)
-                summary_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                self._condition_table.setItem(row, 6, summary_item)
-                for column, key in (
-                    (1, "vtg_v"),
-                    (2, "vbg_v"),
-                    (3, "vbias_v"),
-                    (4, "doping_v"),
-                    (5, "efield_v"),
-                ):
-                    raw_value = condition.get(key, 0.0)
-                    try:
-                        self._set_row_value(row, column, float(raw_value))
-                    except (TypeError, ValueError):
-                        self._set_row_value_text(row, column, str(raw_value))
-            for row in range(self._condition_table.rowCount()):
-                if self._condition_table.item(row, 0) is None:
-                    check = QTableWidgetItem()
-                    check.setFlags(
-                        Qt.ItemFlag.ItemIsEnabled
-                        | Qt.ItemFlag.ItemIsUserCheckable
-                    )
-                    check.setCheckState(Qt.CheckState.Checked)
-                    self._condition_table.setItem(row, 0, check)
-                for column in range(1, 6):
-                    if self._condition_table.item(row, column) is None:
-                        self._set_row_value(row, column, 0.0)
-        finally:
-            self._updating_table = False
-        self._update_condition_table_height()
+            for column in range(1, 6):
+                if self._condition_table.item(row, column) is None:
+                    self._set_row_value(row, column, 0.0)
 
     def _update_condition_table_height(self) -> None:
         """Size the condition table to its rows so it never leaves blank space."""
@@ -2961,11 +3043,11 @@ class MCDPanel(QWidget):
         )
         self._condition_table.setFixedHeight(height)
 
-    def _update_condition_editable(self) -> None:
+    def _update_condition_editable(self, *, first_row: int = 0) -> None:
         editable = abs(self._gate_ratio.value()) > 1e-9
         self._updating_table = True
         try:
-            for row in range(self._condition_table.rowCount()):
+            for row in range(first_row, self._condition_table.rowCount()):
                 doping, efield = _mcd_coordinates(
                     self._row_value(row, 1),
                     self._row_value(row, 2),
@@ -3021,31 +3103,10 @@ class MCDPanel(QWidget):
         self._update_coordinates_and_filename()
 
     def _add_condition_row(self) -> None:
-        self._updating_table = True
-        try:
-            row = self._condition_table.rowCount()
-            self._condition_table.insertRow(row)
-            source = self._condition_rows()[-1] if row > 0 else {}
-            check = QTableWidgetItem()
-            check.setFlags(
-                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
-            )
-            check.setCheckState(Qt.CheckState.Checked)
-            self._condition_table.setItem(row, 0, check)
-            self._set_row_value(row, 1, float(source.get("vtg_v", 0.0)))
-            self._set_row_value(row, 2, float(source.get("vbg_v", 0.0)))
-            self._set_row_value(row, 3, float(source.get("vbias_v", 0.0)))
-            doping, efield = _mcd_coordinates(
-                float(source.get("vtg_v", 0.0)),
-                float(source.get("vbg_v", 0.0)),
-                self._gate_ratio.value(),
-            )
-            self._set_row_value(row, 4, doping)
-            self._set_row_value(row, 5, efield)
-            self._condition_table.selectRow(row)
-        finally:
-            self._updating_table = False
-        self._update_condition_table_height()
+        row = self._condition_table.rowCount()
+        self._write_condition_rows(row, [{}])
+        self._update_condition_editable(first_row=row)
+        self._condition_table.selectRow(row)
         self._update_coordinates_and_filename()
 
     def _remove_condition_row(self) -> None:
@@ -3245,6 +3306,11 @@ class MCDPanel(QWidget):
             self._filename_preview.setText(f"Invalid filename settings: {exc}")
             self._path_preview.setText("—")
 
+    def _on_detector_mode_changed(self, backend):
+        self._single_detector_recipe.setVisible(not backend)
+        for widget in (self._center, self._exposure, self._frames):
+            widget.setEnabled(not backend)
+
     def _collect_params(self, *, require_sample: bool = True) -> dict:
         start = self._start_t.value()
         stop = self._stop_t.value()
@@ -3273,6 +3339,8 @@ class MCDPanel(QWidget):
         validate_gate_conditions(enabled, limit)
         first = enabled[0]
         params = {
+            "paired_backend": self._pair_controls.andor_backend,
+            "paired_recipes": self._pair_controls.recipes(),
             "start_t": start,
             "stop_t": stop,
             "field_tolerance_t": cfg.magnet.field_tolerance_t,
@@ -3429,7 +3497,15 @@ class MCDPanel(QWidget):
         if QMessageBox.question(self, "Arm MCD", summary) != QMessageBox.StandardButton.Yes:
             self._magnet.release_exclusive("mcd")
             return
-        if not ensure_sensor_readout(self, self._lf6, mode="1d"):
+        if params.get("paired_backend"):
+            try:
+                self._lf6.validate_station_pair(params["paired_backend"], params["paired_recipes"])
+            except (ValueError, RuntimeError) as exc:
+                self._magnet.release_exclusive("mcd")
+                QMessageBox.warning(self, "Dual detector setup", str(exc))
+                return
+        sensor_options = {"backends": ["lightfield"]} if params.get("paired_backend") else {}
+        if not ensure_sensor_readout(self, self._lf6, mode="1d", **sensor_options):
             self._magnet.release_exclusive("mcd")
             return
         params["sensor_readout_intents"] = deepcopy(getattr(self._lf6, "sensor_readout_intents", {}))
@@ -3675,9 +3751,12 @@ class MCDPanel(QWidget):
             "voltage_settle_s": lambda v: self._voltage_settle.setValue(float(v)),
         }
         if keys_only:
-            return {"supported_keys": list(allowed)}
+            return {"supported_keys": ["paired_recipes", *allowed]}
+        self._pair_controls.restore_measurement_mode(settings.get("paired_recipes"))
         skipped = []
         for key, value in dict(settings or {}).items():
+            if key == "paired_recipes":
+                continue
             setter = allowed.get(key)
             if setter is None:
                 skipped.append(key)

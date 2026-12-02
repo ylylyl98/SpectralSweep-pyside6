@@ -38,6 +38,7 @@ from utils.config import cfg
 from ui.notification_settings import NotificationSettings
 from ui.workflow_sections import compact_form_rows, inline_divider
 from ui.signal_connections import SignalConnections
+from ui.center_follow import _CenterFollower
 
 
 class SettingsPanel(QWidget):
@@ -74,6 +75,10 @@ class SettingsPanel(QWidget):
             connections.connect(self._ctrl.disconnected, lambda: self._apply_btn.setEnabled(False))
             connections.connect(self._ctrl.settings_applied, lambda: self._lf6_status.setText("Applied ✓"))
             connections.connect(self._ctrl.error, lambda msg: self._lf6_status.setText(f"Error: {msg[:50]}"))
+            center_signal = getattr(self._ctrl, "center_wavelength_actual", None)
+            if center_signal is not None:
+                # Follower is parented to the box; connect via connections so unbind drops it.
+                connections.connect(center_signal, _CenterFollower(self._center).apply)
         except Exception:
             connections.clear()
             raise
@@ -273,18 +278,6 @@ class SettingsPanel(QWidget):
         ingaas_operating.addWidget(self._andor_ingaas_output_port)
         form.addRow("InGaAs operating profile:", ingaas_operating)
 
-        self._andor_safe_disconnect_temperature = QDoubleSpinBox()
-        self._andor_safe_disconnect_temperature.setRange(-20.0, 30.0)
-        self._andor_safe_disconnect_temperature.setDecimals(1)
-        self._andor_safe_disconnect_temperature.setSuffix(" °C")
-        self._andor_safe_disconnect_temperature.setToolTip(
-            "Warm-up disconnect waits until the detector reaches at least this temperature."
-        )
-        form.addRow(
-            "Safe disconnect temperature:",
-            self._andor_safe_disconnect_temperature,
-        )
-
         self._andor_shutter = QComboBox()
         self._andor_shutter.addItems(["auto", "open", "closed"])
         form.addRow("Camera shutter mode:", self._andor_shutter)
@@ -463,11 +456,6 @@ class SettingsPanel(QWidget):
                     cfg.lf6, f"andor_{role}_output_port", value
                 )
             )
-        self._andor_safe_disconnect_temperature.valueChanged.connect(
-            lambda value: setattr(
-                cfg.lf6, "andor_safe_disconnect_temperature_c", float(value)
-            )
-        )
         self._andor_shutter.currentTextChanged.connect(
             lambda value: setattr(cfg.lf6, "andor_shutter_mode", value)
         )
@@ -539,9 +527,6 @@ class SettingsPanel(QWidget):
             getattr(self, f"_andor_{role}_output_port").setCurrentText(
                 str(getattr(cfg.lf6, f"andor_{role}_output_port"))
             )
-        self._andor_safe_disconnect_temperature.setValue(
-            float(cfg.lf6.andor_safe_disconnect_temperature_c)
-        )
         self._andor_shutter.setCurrentText(str(cfg.lf6.andor_shutter_mode))
         self._andor_shamrock_shutter.setCurrentText(
             str(cfg.lf6.andor_shamrock_shutter_mode)
@@ -593,7 +578,6 @@ class SettingsPanel(QWidget):
                 "ingaas_cooler": bool(self._andor_ingaas_cooler.isChecked()),
                 "ingaas_fan": self._andor_ingaas_fan.currentText(),
                 "ingaas_output_port": self._andor_ingaas_output_port.currentText(),
-                "safe_disconnect_temperature": float(self._andor_safe_disconnect_temperature.value()),
                 "shutter": self._andor_shutter.currentText(),
                 "shamrock_shutter": self._andor_shamrock_shutter.currentText(),
                 "grating": int(self._andor_grating.value()),
@@ -657,7 +641,6 @@ class SettingsPanel(QWidget):
             for key, widget in (
                 ("si_temperature", self._andor_si_temperature),
                 ("ingaas_temperature", self._andor_ingaas_temperature),
-                ("safe_disconnect_temperature", self._andor_safe_disconnect_temperature),
                 ("slit_width", self._andor_slit),
             ):
                 try:

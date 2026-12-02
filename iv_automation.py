@@ -1,4 +1,5 @@
 import numpy as np, nidaqmx, time, pyvisa
+import re
 import warnings
 from collections import deque
 from datetime import datetime, timezone
@@ -324,6 +325,7 @@ class MonoControl(PyvisaInstrument):
 
 class KeithControl(PyvisaInstrument):
     CURRENT_RANGES_A = (1e-6, 10e-6, 100e-6, 1e-3, 10e-3, 100e-3, 1.0)
+    MAX_VOLTAGE_V = 200.0
 
     def __init__(
         self,
@@ -779,8 +781,12 @@ class KeithControl(PyvisaInstrument):
 
     def volt_step(self, volt: float):
         if self.mode != 'volt_step':
-            self.set_volt_step()
-        self.write(':SOUR:VOLT:LEV %.3f' % volt)
+            # Program the requested level before the output is enabled;
+            # otherwise :OUTP ON briefly applies whatever level the
+            # instrument retained from an earlier session.
+            self.set_volt_step(initial_voltage=volt)
+        # Full precision: the instrument rounds to its own range resolution.
+        self.write(':SOUR:VOLT:LEV %.9g' % volt)
         # self.query('READ?')
 
     def read_curr(self):
@@ -825,6 +831,284 @@ class KeithControl(PyvisaInstrument):
     def read_y(self):
         volt, curr = self.read_float()
         self.y_values = np.array([volt, curr])
+
+
+class Keith236Control(KeithControl):
+    """
+    Keithley 236/237/238 (DDC command set, not SCPI).  Commands run when an
+    'X' arrives.  Never VISA-clears (a device clear drops the output to
+    standby) and never sends unterminated text (it would corrupt the next
+    command), so every write ends with X.
+    """
+
+    CURRENT_RANGES_A = (1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1)
+    VOLTAGE_RANGES_V = (1.1, 11.0, 110.0)
+    MAX_VOLTAGE_V = 110.0
+    # Integration time: 0 = 416 us, 1 = 4 ms, 2 = 16.67 ms (one 60 Hz line
+    # cycle), 3 = 20 ms (one 50 Hz line cycle).
+    INTEGRATION_CODE = 2
+    _delay_ms = 100
+    _FLOAT_RE = re.compile(r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?')
+
+    def _q(self, command: str) -> str:
+        return str(self.query(command)).strip()
+
+    def get_identity(self):
+        raw = self._q('U0X')
+        match = re.match(r'^(23[678])(\S*)', raw)
+        if not match:
+            raise RuntimeError(
+                f"Not a Keithley 236/237/238: U0X returned {raw!r}"
+            )
+        self.identity_raw = raw
+        self.identity = {
+            "manufacturer": "KEITHLEY INSTRUMENTS INC.",
+            "model": "MODEL " + match.group(1),
+            "serial": "",
+            "firmware": match.group(2),
+        }
+        self.model = self.identity["model"]
+        self.firmware = self.identity["firmware"]
+        self.log_stage(
+            "IDENTIFY",
+            "ok",
+            {"identity": raw, "model": self.model, "firmware": self.firmware},
+        )
+        print(raw)
+        return raw
+
+    def recover_session(self) -> None:
+        self.log_stage("CLEAR", "running")
+        # A bare X flushes stray unterminated text; U1X clears the error word.
+        self.write('X')
+        self.query('U1X')
+        self.log_stage("CLEAR", "ok")
+
+    def drain_system_errors(self, max_errors: int = 8) -> List[str]:
+        raw = self._q('U1X')
+        digits = raw[3:] if raw.upper().startswith('ERS') else raw
+        if digits and set(digits) <= {'0'}:
+            collected = ['0,"No error"']
+        else:
+            collected = [raw]
+        self._last_system_errors = list(collected)
+        return collected
+
+    def _ensure_rsyn_capability(self) -> bool:
+        self._rsyn_supported = False
+        self.capabilities["rsyn_supported"] = False
+        return False
+
+    def ensure_trigger_immediate(self, *, verify: bool = True) -> str:
+        self.write('R1X')
+        self.log_stage("TRIGGER", "running", {"source": "IMM"})
+        status = "ok"
+        if verify:
+            machine = self._q('U3X')
+            if 'R1' not in machine:
+                status = "mismatch"
+                print(
+                    f"[{self.address}] WARNING U3X returned {machine!r}, "
+                    "expected R1 (triggers enabled)",
+                    flush=True,
+                )
+        self.log_stage("TRIGGER", status, {"source": "IMM"})
+        return "IMM"
+
+    def read_esr(self) -> int:
+        return 0
+
+    def output_state(self) -> str:
+        return "1" if 'N1' in self._q('U3X') else "0"
+
+    def ensure_source_auto_clear_off(self) -> str:
+        return "OFF"
+
+    def set_volt_sweep(self, *args, **kwargs):
+        raise NotImplementedError("not supported on the Keithley 236")
+
+    def volt_sweep(self, *args, **kwargs):
+        raise NotImplementedError("not supported on the Keithley 236")
+
+    def _voltage_range(self):
+        """(code, range V) of the smallest instrument range >= the app limit."""
+        for index, range_V in enumerate(self.VOLTAGE_RANGES_V):
+            if self._volt_range_V <= range_V:
+                return index + 1, range_V
+        return len(self.VOLTAGE_RANGES_V), self.VOLTAGE_RANGES_V[-1]
+
+    @property
+    def setpoint_resolution_V(self) -> float:
+        """Source step of the selected range (100 uV / 1 mV / 10 mV)."""
+        return self._voltage_range()[1] / 11000.0
+
+    def _compliance_command(self, curr_compliance_A: float) -> str:
+        code = self.CURRENT_RANGES_A.index(
+            self.recommended_current_range(curr_compliance_A)
+        ) + 1
+        return 'L%.5E,%dX' % (curr_compliance_A, code)
+
+    def _bias_command(self, volt: float) -> str:
+        return 'B%.5E,%d,%dX' % (volt, self._voltage_range()[0], self._delay_ms)
+
+    def set_volt_step(
+        self,
+        curr_compliance: Optional[float] = None,
+        delay=0.1,
+        volt_compliance: Optional[float] = None,
+        initial_voltage: Optional[float] = None,
+        *,
+        output_on: bool = True,
+    ):
+        curr_compliance = (
+            self._curr_compliance_A
+            if curr_compliance is None
+            else float(curr_compliance)
+        )
+        volt_compliance = (
+            self._volt_range_V
+            if volt_compliance is None
+            else float(volt_compliance)
+        )
+        self._curr_compliance_A = float(curr_compliance)
+        self._volt_range_V = float(volt_compliance)
+        self._delay_ms = max(0, min(65000, int(delay * 1000)))
+
+        # F may drop operate, so only send it when not already V/I DC.
+        if 'F0,0' not in self._q('U4X'):
+            self.write('F0,0X', print_command=True)
+        self.write('G5,2,0X', print_command=True)
+        self.write('S%dX' % self.INTEGRATION_CODE, print_command=True)
+        self.write('R1X', print_command=True)
+        self.write(self._compliance_command(curr_compliance), print_command=True)
+        if initial_voltage is not None:
+            self.write(self._bias_command(float(initial_voltage)), print_command=True)
+        if output_on:
+            self.mode = 'volt_step'
+            self.write('N1X', print_command=True)
+            self.write('H0X', print_command=True)
+        else:
+            self.mode = 'unconfigured'
+
+    def apply_compliance_settings(
+        self,
+        curr_compliance_A: float,
+        current_range_A: Optional[float],
+        voltage_range_V: float,
+    ) -> dict:
+        """Apply protection and range settings without enabling the output."""
+        curr_compliance_A = float(curr_compliance_A)
+        voltage_range_V = float(voltage_range_V)
+        if not np.isfinite(curr_compliance_A) or curr_compliance_A <= 0:
+            raise ValueError("Current compliance must be greater than zero.")
+        if not np.isfinite(voltage_range_V) or voltage_range_V <= 0:
+            raise ValueError("Voltage source range must be greater than zero.")
+        if voltage_range_V > self.VOLTAGE_RANGES_V[-1]:
+            raise ValueError(
+                f"Voltage range must not exceed {self.VOLTAGE_RANGES_V[-1]:g} V."
+            )
+        resolved_range = self.recommended_current_range(curr_compliance_A)
+        minimum = resolved_range * 0.001
+        maximum = resolved_range * 1.05
+        if curr_compliance_A < minimum or curr_compliance_A > maximum:
+            raise ValueError(
+                "Current compliance must be between 0.1% and 105% of "
+                f"the selected current range ({minimum:g} A to {maximum:g} A)."
+            )
+        self.write(self._compliance_command(curr_compliance_A), print_command=True)
+        if self.mode == 'volt_step':
+            # DC settings only take effect at the next trigger.
+            self.write('H0X', print_command=True)
+        system_errors = self.drain_system_errors(max_errors=8)
+        self.log_stage("COMPLIANCE", "ok", {"system_errors": system_errors})
+        self._curr_compliance_A = curr_compliance_A
+        self._curr_range_A = resolved_range
+        self._volt_range_V = voltage_range_V
+        return self.read_compliance_settings()
+
+    def read_compliance_settings(self) -> dict:
+        """Return live protection and range settings (volt = app limit)."""
+        curr_compliance_A = float(self._q('U5X')[3:])
+        match = re.search(r'L,(\d+)', self._q('U4X'))
+        if not match:
+            raise ValueError("Unexpected U4X response (no compliance range)")
+        code = int(match.group(1))
+        auto_range = code == 0
+        current_range_A = (
+            None if auto_range else self.CURRENT_RANGES_A[code - 1]
+        )
+        self._curr_compliance_A = curr_compliance_A
+        self._curr_range_A = current_range_A
+        return {
+            'curr': curr_compliance_A,
+            'curr_range': current_range_A,
+            'curr_range_actual': current_range_A,
+            'curr_autorange': auto_range,
+            'volt': self._volt_range_V,
+            'volt_range_actual': self._voltage_range()[1],
+        }
+
+    def volt_step(self, volt: float):
+        # Validate before any I/O so a bad level never reaches the output.
+        limit = self._voltage_range()[1]
+        if abs(volt) > limit:
+            raise ValueError(
+                f"{volt:g} V exceeds the selected {limit:g} V source range."
+            )
+        if self.mode != 'volt_step':
+            self.set_volt_step(initial_voltage=volt)
+        # Bias and trigger in one write so the level is applied immediately.
+        self.write(self._bias_command(float(volt)) + 'H0X')
+
+    def read_float(self):
+        raw = self._q('H0X')
+        values = self._FLOAT_RE.findall(raw)
+        if len(values) < 2:
+            raise ValueError(f"Unexpected 236 reading: {raw!r}")
+        return float(values[0]), float(values[1])
+
+
+def detect_keithley_ddc_model(rm, address: str, timeout_ms: int = 1500) -> str:
+    """
+    Return "236"/"237"/"238" if the instrument speaks the DDC command set,
+    else "".  Never sends a VISA clear (it would put a 236 in standby).
+    """
+    inst = None
+    try:
+        inst = rm.open_resource(address, timeout=timeout_ms)
+        inst.read_termination = '\n'
+        inst.write_termination = '\n'
+        try:
+            reply = str(inst.query('*IDN?')).strip()
+            parts = [p.strip() for p in reply.split(',')]
+            if 'MODEL' in reply.upper() or (
+                len(parts) >= 3 and re.match(r'^[A-Za-z][A-Za-z .&-]+$', parts[0])
+            ):
+                return ""
+        except Exception:
+            pass
+        # Flush the stray unterminated *IDN? text, then ask for the model.
+        inst.write('X')
+        match = re.match(r'^(23[678])', str(inst.query('U0X')).strip())
+        if not match:
+            return ""
+        inst.query('U1X')  # clears the IDDC error the probe caused
+        return match.group(1)
+    except Exception:
+        return ""
+    finally:
+        if inst is not None:
+            try:
+                inst.close()
+            except Exception:
+                pass
+
+
+def create_keithley_smu(*, address: str, rm, **kwargs):
+    """Open a Keith236Control for a 236/237/238, otherwise KeithControl."""
+    if detect_keithley_ddc_model(rm, address):
+        return Keith236Control(address=address, rm=rm, **kwargs)
+    return KeithControl(address=address, rm=rm, **kwargs)
 
 
 class DaqControl:
