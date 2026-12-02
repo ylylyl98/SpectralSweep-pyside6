@@ -135,12 +135,76 @@ class _FakePMController(QObject):
 
 class PM100DAdapterTests(unittest.TestCase):
     def setUp(self):
+        vendor_patch = patch.object(pm100d_adapter, "_tlpmx_class", side_effect=OSError("vendor driver unavailable in test"))
+        vendor_patch.start()
+        self.addCleanup(vendor_patch.stop)
         if hasattr(pm100d_adapter, "_PM100D_RESOURCE_MANAGER"):
             pm100d_adapter._PM100D_RESOURCE_MANAGER = None
 
     def tearDown(self):
         if hasattr(pm100d_adapter, "_PM100D_RESOURCE_MANAGER"):
             pm100d_adapter._PM100D_RESOURCE_MANAGER = None
+
+    def test_vendor_driver_scan_fallback_and_scpi_transport(self):
+        resource = "USB0::0x1313::0x8078::P0043601::INSTR"
+        sessions = []
+        class FakeTLPMX:
+            def __init__(self, *args):
+                self.args = args
+                self.commands = []
+                self.closed = False
+                sessions.append(self)
+            def findRsrc(self, count):
+                count._obj.value = 1
+            def getRsrcName(self, index, name):
+                name.value = resource.encode("ascii")
+            def setTimeoutValue(self, value):
+                self.timeout = value.value
+            def writeRaw(self, value):
+                self.commands.append(value)
+            def readRaw(self, buffer, size, count):
+                buffer.value = b"1.25e-3\n"
+                count._obj.value = len(buffer.value)
+            def close(self):
+                self.closed = True
+        manager = _FakeResourceManager(())
+        with patch.object(pm100d_adapter, "pyvisa", create=True) as visa, \
+                patch.object(pm100d_adapter, "_tlpmx_class", return_value=FakeTLPMX):
+            visa.ResourceManager.return_value = manager
+            self.assertEqual(pm100d_adapter.scan_pm100d_resources(), [resource])
+            self.assertTrue(sessions[0].closed)
+            self.assertEqual(sessions[0].args, ())
+            meter = pm100d_adapter.ThorlabsPM100D_Wrapper(resource)
+            self.assertEqual(meter._transport, "tlpmx")
+            session = sessions[-1]
+            self.assertEqual(session.args, (resource.encode("ascii"), True, False))
+            self.assertEqual(session.timeout, 5000)
+            self.assertAlmostEqual(meter.get_power(), .00125)
+            self.assertIn(b"MEAS:POW?", session.commands)
+            meter.close()
+            self.assertTrue(session.closed)
+
+    def test_vendor_fallback_keeps_requested_serial(self):
+        requested = "USB0::0x1313::0x8078::REQUESTED::INSTR"
+        other = "USB0::0x1313::0x8078::OTHER::INSTR"
+        manager = _FakeResourceManager(())
+        with patch.object(pm100d_adapter, "pyvisa", create=True) as visa, \
+                patch.object(pm100d_adapter, "_scan_tlpmx_entries", return_value=[{"resource": other}]), \
+                patch.object(pm100d_adapter, "_TLPMXResource", side_effect=RuntimeError("not found")) as vendor:
+            visa.ResourceManager.return_value = manager
+            with self.assertRaisesRegex(RuntimeError, "not found"):
+                pm100d_adapter.ThorlabsPM100D_Wrapper(requested)
+            vendor.assert_called_once_with(requested)
+
+    def test_vendor_scan_works_without_visa_and_both_failures_are_reported(self):
+        resource = "USB0::0x1313::0x8078::P0043601::INSTR"
+        with patch.object(pm100d_adapter, "pyvisa", None), \
+                patch.object(pm100d_adapter, "_scan_tlpmx_entries", return_value=[{"resource": resource}]):
+            self.assertEqual(pm100d_adapter.scan_pm100d_resources(), [resource])
+        with patch.object(pm100d_adapter, "pyvisa", None), \
+                patch.object(pm100d_adapter, "_scan_tlpmx_entries", side_effect=OSError("vendor missing")):
+            with self.assertRaisesRegex(RuntimeError, "pyvisa.*vendor missing"):
+                pm100d_adapter.scan_pm100d_resources()
 
     def test_scan_selects_pm100d_usb_resources_and_preserves_identity_metadata(self):
         resource_name = "USB0::0x1313::0x8078::P0011342::INSTR"

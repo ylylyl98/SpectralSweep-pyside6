@@ -278,6 +278,63 @@ class APS100FieldLimitTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "exceeds"):
                     worker._check_field_faults(field, snapshot.status, heater_on=True)
 
+    def test_mcd_readback_tolerance_does_not_relax_targets_or_hard_limits(self):
+        cfg.magnet.mcd_max_field_t = 2.0
+        adapter = MockAPS100Adapter()
+        adapter.connect()
+        with tempfile.TemporaryDirectory() as directory:
+            params = _workflow_params(directory)
+            params["stop_t"] = 2.001
+            worker = _ContinuousMCDWorker(
+                params, _MagnetController(adapter), _EmptyController(),
+                _EmptyController(), _EmptyController(),
+            )
+            with self.assertRaisesRegex(ValueError, "MCD fields"):
+                worker._run()
+            for field in (-2.002, -2.001, 2.001, 2.002):
+                adapter._field_t = adapter._output_t = field
+                snapshot = adapter.read_snapshot()
+                self.assertEqual(worker._validate_magnet_snapshot(snapshot), field)
+                self.assertEqual(worker._check_field_faults(field, snapshot.status, heater_on=True), field)
+                panel, _, _ = self.panel(field)
+                self.assertIn("MCD ready", panel._mode_notice.text())
+            panel, controller, _ = self.panel(-2.001)
+            panel._lf6.is_connected = True
+            panel._sample_id.setText("Device01")
+            params = panel._collect_params()
+            with patch.object(panel, "_collect_params", return_value=params), \
+                    patch("ui.mcd_panel.QMessageBox.warning") as warning, \
+                    patch("ui.mcd_panel.QMessageBox.question", return_value=QMessageBox.StandardButton.No) as question:
+                panel._start_run()
+            warning.assert_not_called()
+            question.assert_called_once()
+            self.assertEqual(controller.exclusive_owner, "")
+            for field in (-2.003, 2.003):
+                adapter._field_t = adapter._output_t = field
+                snapshot = adapter.read_snapshot()
+                with self.assertRaisesRegex(RuntimeError, "exceeds"):
+                    worker._validate_magnet_snapshot(snapshot)
+                with self.assertRaisesRegex(RuntimeError, "exceeds"):
+                    worker._check_field_faults(field, snapshot.status, heater_on=True)
+                panel, _, _ = self.panel(field)
+                self.assertIn("MCD unavailable", panel._mode_notice.text())
+
+            cfg.magnet.safe_control_max_field_t = 2.0
+            adapter._field_t = adapter._output_t = -2.001
+            with self.assertRaisesRegex(RuntimeError, "exceeds"):
+                worker._validate_magnet_snapshot(adapter.read_snapshot())
+            panel, _, _ = self.panel(-2.001)
+            self.assertIn("MCD unavailable", panel._mode_notice.text())
+            cfg.magnet.safe_control_max_field_t = 8.0
+            adapter.maximum_field_t = 2.0
+            with self.assertRaisesRegex(RuntimeError, "exceeds"):
+                worker._validate_magnet_snapshot(adapter.read_snapshot())
+            cfg.magnet.field_tolerance_t = 1.0
+            adapter.maximum_field_t = 9.0
+            adapter._field_t = adapter._output_t = 2.003
+            with self.assertRaisesRegex(RuntimeError, "exceeds"):
+                worker._check_field_faults(2.003, adapter.read_snapshot().status, heater_on=True)
+
 
 if __name__ == "__main__":
     unittest.main()

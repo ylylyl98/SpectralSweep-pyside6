@@ -678,7 +678,7 @@ class MCDWorkflowTests(unittest.TestCase):
             with csv_path.open(newline="", encoding="utf-8") as handle:
                 rows = list(csv.reader(handle))
             self.assertEqual(rows[0][:16], MCD_SCALAR_FIELDS)
-            self.assertEqual(rows[0][16:], ["700.000000", "701.000000", "702.000000"])
+            self.assertEqual(rows[0][16:], ["field_quality", "700.000000", "701.000000", "702.000000"])
             self.assertGreaterEqual(len(rows), 5)
             angles = [float(row[4]) for row in rows[1:5]]
             self.assertEqual(angles, [45.0, 135.0, 135.0, 45.0])
@@ -1221,6 +1221,88 @@ class MCDWorkflowTests(unittest.TestCase):
             worker.run()
             self.assertIn("no measurable progress", results[0]["error"])
             self.assertEqual(magnet.get_sweep_state(), "pause")
+
+    def test_small_reverse_readbacks_flag_csv_and_metadata_in_both_directions(self):
+        for sign in (1, -1):
+            with self.subTest(sign=sign), tempfile.TemporaryDirectory() as temp_dir:
+                magnet = MockAPS100Adapter(time_scale=0.001)
+                magnet.connect()
+                magnet._field_t = magnet._output_t = -.01 * sign
+                rotation = _Rotation()
+                params = _workflow_params(temp_dir)
+                params.update(start_t=-.01 * sign, stop_t=.01 * sign,
+                              field_tolerance_t=.002, endpoint_stable_reads=1)
+                worker = _ContinuousMCDWorker(params, _MagnetController(magnet),
+                    _LF6Controller(_Spectrum(rotation)), _RotationController(rotation), None)
+                fields = iter([-.0099 * sign, -.009 * sign, -.0095 * sign, .01 * sign])
+                current = [0.]
+                status = decode_status_byte(1)
+                def poll():
+                    current[0] = next(fields)
+                    return current[0], "sweep up" if sign == 1 else "sweep down", status, True
+                with patch.object(worker, "_read_light_progress", side_effect=poll), \
+                        patch.object(worker, "_read_field_status", side_effect=lambda: (current[0], status)):
+                    result = worker._run()
+                path = Path(result["csv_path"])
+                with path.open(newline="", encoding="utf-8") as handle:
+                    rows = list(csv.reader(handle))
+                metadata = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+                events = metadata["reverse_field_observations"]
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]["action"], "continued")
+                self.assertEqual(rows[events[0]["csv_row"] - 1][16], "reverse_readback")
+                self.assertEqual(events[0]["source"], "sweep_poll")
+
+    def test_cumulative_reverse_readback_stops_and_records_event(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            magnet = MockAPS100Adapter(time_scale=0.001)
+            magnet.connect()
+            magnet._field_t = magnet._output_t = -.01
+            rotation = _Rotation()
+            params = _workflow_params(temp_dir)
+            params["field_tolerance_t"] = .002
+            worker = _ContinuousMCDWorker(params, _MagnetController(magnet),
+                _LF6Controller(_Spectrum(rotation)), _RotationController(rotation), None)
+            fields = iter([-.0099, -.009, -.010, -.0111])
+            current = [0.]
+            status = decode_status_byte(1)
+            def poll():
+                current[0] = next(fields)
+                return current[0], "sweep up", status, True
+            results = []
+            worker.finished.connect(results.append)
+            with patch.object(worker, "_read_light_progress", side_effect=poll), \
+                    patch.object(worker, "_read_field_status", side_effect=lambda: (current[0], status)):
+                worker.run()
+            self.assertIn("wrong way", results[0]["error"])
+            path = next((Path(temp_dir) / "Device01" / "mcd").glob("*.meta.json"))
+            events = json.loads(path.read_text(encoding="utf-8"))["reverse_field_observations"]
+            self.assertEqual([event["action"] for event in events], ["continued", "stopped"])
+
+    def test_reverse_during_exposure_marks_that_spectrum(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            magnet = MockAPS100Adapter(time_scale=0.001)
+            magnet.connect()
+            magnet._field_t = magnet._output_t = -.01
+            rotation = _Rotation()
+            params = _workflow_params(temp_dir)
+            params.update(field_tolerance_t=.002, endpoint_stable_reads=1)
+            worker = _ContinuousMCDWorker(params, _MagnetController(magnet),
+                _LF6Controller(_Spectrum(rotation)), _RotationController(rotation), None)
+            status = decode_status_byte(1)
+            polls = iter([(-.009, "sweep up", status, True), (.01, "sweep up", status, True)])
+            reads = iter([(-.009, status), (-.0095, status), (-.0095, status), (-.0095, status)])
+            with patch.object(worker, "_read_light_progress", side_effect=lambda: next(polls)), \
+                    patch.object(worker, "_read_field_status", side_effect=lambda: next(reads)):
+                result = worker._run()
+            path = Path(result["csv_path"])
+            with path.open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.reader(handle))
+            events = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))["reverse_field_observations"]
+            self.assertEqual(rows[1][16], "reverse_readback")
+            self.assertEqual(rows[2][16], "")
+            self.assertEqual(events[0]["source"], "after_exposure")
+            self.assertEqual(events[0]["csv_row"], 2)
 
     def test_firmware_167_standby_state_is_accepted_at_start(self):
         class StandbyAPS100(MockAPS100Adapter):

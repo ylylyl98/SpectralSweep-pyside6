@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from ctypes import byref, c_uint32, create_string_buffer
 
 try:
     import pyvisa
@@ -138,12 +139,75 @@ def _identity_metadata(instrument, resource_name: str) -> tuple[str, str, str, b
     return model, serial, manufacturer, available
 
 
+def _tlpmx_class():
+    from TLPMX import TLPMX
+    return TLPMX
+
+
+def _scan_tlpmx_entries() -> list[dict[str, object]]:
+    """Enumerate through the vendor driver without opening or configuring a meter."""
+    driver = _tlpmx_class()()
+    count = c_uint32()
+    try:
+        driver.findRsrc(byref(count))
+        entries = []
+        for index in range(count.value):
+            name = create_string_buffer(1024)
+            driver.getRsrcName(c_uint32(index), name)
+            resource = _normalize_resource_name(name.value)
+            if _is_pm100d_resource(resource):
+                model, serial, manufacturer, available = _identity_metadata_from_name(resource)
+                entries.append(dict(resource=resource, raw_resource=resource,
+                                    model=model, serial=serial, manufacturer=manufacturer,
+                                    available=available))
+        return entries
+    finally:
+        try:
+            driver.close()
+        except Exception:
+            pass
+
+
+class _TLPMXResource:
+    """Small SCPI transport exposing the subset used by the existing wrapper."""
+
+    def __init__(self, resource):
+        self.driver = _tlpmx_class()(resource.encode("ascii"), True, False)
+
+    @property
+    def timeout(self):
+        return self._timeout
+
+    @timeout.setter
+    def timeout(self, value):
+        self.driver.setTimeoutValue(c_uint32(int(value)))
+        self._timeout = int(value)
+
+    def write(self, command):
+        self.driver.writeRaw(str(command).encode("ascii"))
+
+    def query(self, command):
+        self.write(command)
+        buffer = create_string_buffer(4096)
+        count = c_uint32()
+        self.driver.readRaw(buffer, c_uint32(len(buffer)), byref(count))
+        return buffer.raw[:count.value].decode("ascii").strip()
+
+    def close(self):
+        self.driver.close()
+
+
 def scan_pm100d_resource_entries() -> list[dict[str, object]]:
     """Discover PM100D USB resources through VISA, retaining identity metadata."""
-    _require_pyvisa()
-    manager = _get_resource_manager()
     found: list[dict[str, object]] = []
-    for raw_resource in manager.list_resources():
+    visa_error = None
+    try:
+        manager = _get_resource_manager()
+        resources = manager.list_resources()
+    except Exception as exc:
+        visa_error = exc
+        resources = ()
+    for raw_resource in resources:
         resource = _normalize_resource_name(raw_resource)
         if not _is_pm100d_resource(resource):
             continue
@@ -173,6 +237,14 @@ def scan_pm100d_resource_entries() -> list[dict[str, object]]:
                 "available": available,
             }
         )
+    if not found:
+        try:
+            found = _scan_tlpmx_entries()
+        except Exception as vendor_error:
+            if visa_error is not None:
+                raise RuntimeError(
+                    f"PM100D discovery failed: VISA: {visa_error}; TLPMX: {vendor_error}"
+                ) from vendor_error
     return found
 
 
@@ -184,7 +256,6 @@ class ThorlabsPM100D_Wrapper:
     """Compatibility wrapper exposing the methods used by the UI/controller."""
 
     def __init__(self, resource_name_str):
-        _require_pyvisa()
         requested = _normalize_resource_name(resource_name_str)
         if not requested:
             raise ValueError("No PM100D resource name was provided.")
@@ -193,13 +264,19 @@ class ThorlabsPM100D_Wrapper:
         self.resource_name = ""
         self._wavelength_nm = PM100D_DEFAULT_WAVELENGTH_NM
         candidates = self._build_resource_candidates(requested)
-        self.rm = _get_resource_manager()
+        try:
+            self.rm = _get_resource_manager()
+        except Exception:
+            self.rm = None
+        self._transport = "visa"
         print(f"DEBUG: PM100D connect requested '{requested}'")
         print(f"DEBUG: PM100D connect candidates: {candidates}")
 
         attempts: list[str] = []
         for candidate in candidates:
             try:
+                if self.rm is None:
+                    raise RuntimeError("VISA resource manager unavailable")
                 self.inst = self.rm.open_resource(candidate)
                 self.resource_name = candidate
                 print(f"DEBUG: PM100D connected via '{candidate}'")
@@ -207,6 +284,17 @@ class ThorlabsPM100D_Wrapper:
             except Exception as exc:
                 attempts.append(f"{candidate}: {self._format_driver_error(exc)}")
 
+        if self.inst is None:
+            for candidate in candidates:
+                if not _is_pm100d_resource(candidate):
+                    continue
+                try:
+                    self.inst = _TLPMXResource(candidate)
+                    self.resource_name = candidate
+                    self._transport = "tlpmx"
+                    break
+                except Exception as exc:
+                    attempts.append(f"TLPMX {candidate}: {self._format_driver_error(exc)}")
         if self.inst is None:
             detail = "; ".join(attempts) if attempts else "no connection attempts were made"
             raise RuntimeError(f"Connection failed: {detail}")
@@ -290,8 +378,9 @@ class ThorlabsPM100D_Wrapper:
         previous_instrument = self.inst
         instrument = None
         try:
-            manager = _get_resource_manager()
-            instrument = manager.open_resource(self.resource_name)
+            manager = _get_resource_manager() if self._transport == "visa" else None
+            instrument = (manager.open_resource(self.resource_name) if manager is not None
+                          else _TLPMXResource(self.resource_name))
             self.inst = instrument
             self._configure_instrument()
             self.rm = manager

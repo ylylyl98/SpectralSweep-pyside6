@@ -56,7 +56,7 @@ def test_points_paused_and_paired(tmp_path):
     worker, magnet, rotator, params = setup_worker()
     result, rows = run(worker, magnet, rotator, params, tmp_path)
     assert result == 3
-    assert magnet.moves == [0., .05, .1]
+    assert magnet.moves == [.05, .1]
     assert (tmp_path / "raw.pairs.jsonl").read_text().count("accepted") == 3
     assert [row[18] for row in rows] == ["A", "B"] * 3
     assert [float(rows[i][16]) for i in (0, 2, 4)] == [0., .05, .1]
@@ -65,14 +65,14 @@ def test_points_paused_and_paired(tmp_path):
 
 def test_drift_keeps_acquired_raw_row_and_stops(tmp_path):
     worker, magnet, rotator, params = setup_worker()
-    magnet.offsets = [0, .011]
+    magnet.offsets = [0, 0, .011]
     with pytest.raises(RuntimeError, match="raw spectra retained"):
         run(worker, magnet, rotator, params, tmp_path)
     rows = list(csv.reader((tmp_path / "raw.csv").open()))
     assert '"status": "rejected"' in (tmp_path / "raw.pairs.jsonl").read_text()
     assert len(rows) == 1
     assert float(rows[0][6]) == pytest.approx(.011)
-    assert magnet.moves == [0.]
+    assert magnet.moves == []
 
 
 def test_round_trip_repeats_turning_point_as_distinct_pairs(tmp_path):
@@ -84,7 +84,7 @@ def test_round_trip_repeats_turning_point_as_distinct_pairs(tmp_path):
                                          np.array([1., 2.]), csv.writer(handle), handle, 0., 0.)
     rows = list(csv.reader(path.open()))
     assert result == 6
-    assert magnet.moves == [0., .05, .1, .1, .05, 0.]
+    assert magnet.moves == [.05, .1, .05, 0.]
     assert rows[4][16:19] == ["0.1", "3", "A"]
     assert rows[6][16:19] == ["0.1", "4", "A"]
     assert rows[4][3] == "increasing" and rows[6][3] == "decreasing"
@@ -136,3 +136,55 @@ def test_nonfinite_angle_prevents_exposure(tmp_path):
     with pytest.raises(RuntimeError, match="Rotation readback"):
         run(worker, magnet, rotator, params, tmp_path)
     worker._acquire_spectrum.assert_not_called()
+
+
+@pytest.mark.parametrize("field", [-.001, .001])
+def test_stable_offset_is_recorded_without_correction(field, tmp_path):
+    worker, magnet, rotator, params = setup_worker()
+    magnet.field = field
+    _, rows = run(worker, magnet, rotator, params, tmp_path)
+    assert magnet.moves == [.05, .1]
+    assert [float(rows[0][i]) for i in (5, 6, 7)] == pytest.approx([field] * 3)
+    assert float(rows[0][16]) == 0.
+
+
+@pytest.mark.parametrize("field", [-.011, .011])
+def test_offset_outside_tolerance_moves_to_target(field, tmp_path):
+    worker, magnet, rotator, params = setup_worker()
+    magnet.field = field
+    run(worker, magnet, rotator, params, tmp_path)
+    assert magnet.moves == [0., .05, .1]
+
+
+@pytest.mark.parametrize("target, field", [(-2., -2.001), (2., 2.001)])
+def test_initial_position_inside_tolerance_does_not_move(target, field):
+    worker, magnet, _, _ = setup_worker()
+    magnet.field = field
+    assert worker._move_to_mcd_field(magnet, target, .002, 10) == field
+    assert magnet.moves == []
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_paired_reverse_readbacks_are_recorded_and_pair_is_accepted(direction, tmp_path):
+    worker, magnet, rotator, params = setup_worker()
+    magnet.offsets = [0, 0, -.001 * direction, -.0015 * direction, -.0018 * direction]
+    path = tmp_path / "raw.csv"
+    worker._csv_path = path
+    with path.open("w", newline="") as handle:
+        result = worker._run_point_pairs(params, [.1 * direction], 1, magnet, rotator, None,
+                                         np.array([1., 2.]), csv.writer(handle), handle, 0., 0.)
+    rows = list(csv.reader(path.open()))
+    assert result == 3
+    assert rows[0][19] == rows[1][19] == "reverse_readback"
+    assert float(rows[0][6]) == pytest.approx(-.001 * direction)
+    journal = (tmp_path / "raw.pairs.jsonl").read_text()
+    assert journal.count('"status": "accepted"') == 3
+    assert '"status": "readback_fluctuation"' in journal
+
+
+def test_stability_hold_survives_small_reverse_readback():
+    from app.engine.mcd_point_pairing import FieldStability
+    stability = FieldStability(.01, 1.)
+    assert not stability.observe(.001, 0., 0.)
+    assert not stability.observe(.0005, 0., .5)
+    assert stability.observe(.0007, 0., 1.)

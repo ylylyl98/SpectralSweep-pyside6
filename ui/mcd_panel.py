@@ -254,6 +254,42 @@ def _mcd_field_limit(adapter=None) -> float:
     return min(limit, hardware_limit)
 
 
+def _mcd_readback_limit(adapter=None) -> float:
+    """Allow small readback deviations without relaxing Driven/hardware limits."""
+    limits = APS100FieldLimits.from_config(cfg.magnet)
+    hard_limit = min(limits.manual_limit("driven"),
+                     float(getattr(adapter, "maximum_field_t", limits.maximum_field_t)))
+    tolerance = float(cfg.magnet.field_tolerance_t)
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("APS100 field tolerance must be finite and non-negative")
+    return min(_mcd_field_limit(adapter) + min(tolerance, 0.002), hard_limit)
+
+
+class _SweepProgress:
+    """Measure direction and cumulative retreat against the leg's high-water mark."""
+
+    def __init__(self, initial, direction, epsilon, tolerance):
+        self.direction = direction
+        self.previous = self.best = self.progress_mark = float(initial)
+        self.epsilon = float(epsilon)
+        self.tolerance = float(tolerance)
+        if not math.isfinite(self.tolerance) or self.tolerance < 0:
+            raise ValueError("Sweep field tolerance must be finite and non-negative")
+
+    def observe(self, current):
+        previous = self.previous
+        self.previous = current
+        if self.direction * (current - self.best) > 0:
+            self.best = current
+        retreat = max(0.0, self.direction * (self.best - current))
+        advanced = self.direction * (self.best - self.progress_mark) > 0 and (
+            self.direction * (self.best - self.progress_mark) >= self.epsilon
+        )
+        if advanced:
+            self.progress_mark = self.best
+        return previous, retreat, advanced
+
+
 class _ContinuousMCDWorker(QObject):
     log = Signal(str)
     progress = Signal(float, float, int, int)  # field, percentage, condition_index, count
@@ -352,8 +388,8 @@ class _ContinuousMCDWorker(QObject):
             if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
                 raise RuntimeError(f"APS100 returned non-finite {name} telemetry")
         field_t = float(snapshot.field_t)
-        maximum = _mcd_field_limit(self._magnet_ctrl.adapter)
-        if abs(field_t) > maximum + 1e-9:
+        maximum = _mcd_readback_limit(self._magnet_ctrl.adapter)
+        if abs(field_t) > maximum:
             raise RuntimeError(
                 f"APS100 field telemetry {field_t:g} T exceeds configured ±{maximum:g} T"
             )
@@ -381,8 +417,8 @@ class _ContinuousMCDWorker(QObject):
         field_t = float(field_t)
         if not math.isfinite(field_t):
             raise RuntimeError("APS100 returned non-finite field telemetry")
-        maximum = _mcd_field_limit(self._magnet_ctrl.adapter)
-        if abs(field_t) > maximum + 1e-9:
+        maximum = _mcd_readback_limit(self._magnet_ctrl.adapter)
+        if abs(field_t) > maximum:
             raise RuntimeError(
                 f"APS100 field telemetry {field_t:g} T exceeds configured ±{maximum:g} T"
             )
@@ -622,6 +658,22 @@ class _ContinuousMCDWorker(QObject):
             ]
         return conditions
 
+    def _move_to_mcd_field(self, magnet, target, tolerance, timeout):
+        """Leave an already paused, in-tolerance field alone; otherwise move."""
+        self._check_stop()
+        snapshot = magnet.read_snapshot()
+        field = self._validate_magnet_snapshot(snapshot)
+        state = str(snapshot.sweep_state).lower()
+        if snapshot.status.sweep_active or not ("pause" in state or "standby" in state):
+            raise RuntimeError("APS100 did not confirm paused holding state")
+        if abs(field - float(target)) < float(tolerance):
+            self._emit_progress(field)
+            return field
+        return magnet.move_to_field(
+            target, tolerance_t=tolerance, timeout_s=timeout,
+            stop_event=self._stop, progress=lambda value: self._emit_progress(value),
+        )
+
     def _run_condition(
         self, condition: dict, index: int, total: int, legs: list
     ) -> dict:
@@ -686,7 +738,11 @@ class _ContinuousMCDWorker(QObject):
             },
             "data_file": self._csv_path.name,
             "csv_scalar_columns": MCD_SCALAR_FIELDS,
-            "csv_schema_compatible_with": "mcd2100_continuous_v1",
+            "csv_schema": "mcd1000_field_quality_v1",
+            "field_quality_definition": (
+                "reverse_readback indicates a field reading moved opposite to the "
+                "leg direction since the previous reading; it does not establish physical reversal"
+            ),
             "sweep_mode": str(p.get("sweep_mode", "one_way")).strip().lower(),
             "legs": [],
             "field_definition": "mean of APS100 field readings before and after acquisition",
@@ -737,13 +793,11 @@ class _ContinuousMCDWorker(QObject):
             "normal range-dependent rate profile (RATE 0–4)."
         )
         self._leg_active = False
-        magnet.move_to_field(
-            p["start_t"],
-            tolerance_t=p["field_tolerance_t"],
-            timeout_s=p["move_timeout_s"],
-            stop_event=self._stop,
-            progress=lambda field: self._emit_progress(field),
-        )
+        start_tolerance = (p.get("point_tolerance_t", 0.010)
+                           if p.get("acquisition_mode") == "point_pairing"
+                           else p["field_tolerance_t"])
+        self._move_to_mcd_field(magnet, p["start_t"], start_tolerance,
+                                p["move_timeout_s"])
         actual_limits = magnet.set_limits_t(low_t, high_t)
         if p["start_settle_s"] > 0:
             self._sleep_stop_aware(p["start_settle_s"])
@@ -763,7 +817,10 @@ class _ContinuousMCDWorker(QObject):
         with self._csv_path.open("w", newline="", encoding="utf-8") as handle:
             writer = csv.writer(handle)
             paired = p.get("acquisition_mode") == "point_pairing"
-            writer.writerow(MCD_SCALAR_FIELDS + (["target_field_T", "pair_id", "angle_label"] if paired else []) + wl_headers)
+            scalar_columns = MCD_SCALAR_FIELDS + (["target_field_T", "pair_id", "angle_label"] if paired else []) + ["field_quality"]
+            self._metadata["csv_scalar_columns"] = scalar_columns
+            self._write_metadata()
+            writer.writerow(scalar_columns + wl_headers)
             handle.flush()
             try:
                 if paired:
@@ -796,7 +853,6 @@ class _ContinuousMCDWorker(QObject):
                         leg_label = "forward" if leg_index == 1 else "backward"
                         self._leg_target_t = float(target)
                         self._leg_active = True
-                        previous_field = self._leg_start_t
                         leg_started = time.monotonic()
                         last_progress = leg_started
                         stable_reads = 0
@@ -806,6 +862,32 @@ class _ContinuousMCDWorker(QObject):
                         progress_epsilon = max(
                             0.0, float(p.get("sweep_progress_epsilon_t", 0.0001))
                         )
+                        progress = _SweepProgress(
+                            self._leg_start_t, leg_direction, progress_epsilon,
+                            abs(float(p["field_tolerance_t"])),
+                        )
+                        pending_reverse = [False]
+                        def observe_field(value, source, row):
+                            previous, retreat, advanced = progress.observe(value)
+                            if leg_direction * (value - previous) < 0:
+                                pending_reverse[0] = True
+                                event = {
+                                    "time_utc": _utc_now(), "leg": leg_index,
+                                    "direction": leg_dir, "source": source,
+                                    "previous_field_T": previous, "field_T": value,
+                                    "best_field_T": progress.best, "retreat_T": retreat,
+                                    "tolerance_T": progress.tolerance,
+                                    "action": "stopped" if retreat > progress.tolerance else "continued",
+                                    "csv_row": row,
+                                }
+                                self._metadata.setdefault("reverse_field_observations", []).append(event)
+                                self._write_metadata()
+                            if retreat > progress.tolerance:
+                                raise RuntimeError(
+                                    f"APS100 field moved the wrong way: {progress.best:.6g} T "
+                                    f"to {value:.6g} T during a {leg_dir} sweep"
+                                )
+                            return advanced
                         while True:
                             self._check_stop()
                             now = time.monotonic()
@@ -825,6 +907,8 @@ class _ContinuousMCDWorker(QObject):
                             at_target = leg_direction * (current - target) >= -abs(
                                 float(p["field_tolerance_t"])
                             )
+                            if observe_field(current, "sweep_poll", None if at_target else self._spectra_written + 2):
+                                last_progress = now
                             if at_target:
                                 stable_reads += 1
                                 if stable_reads >= required_stable_reads:
@@ -832,14 +916,6 @@ class _ContinuousMCDWorker(QObject):
                                 self._sleep_stop_aware(float(p.get("field_poll_s", 0.2)))
                                 continue
                             stable_reads = 0
-                            signed_progress = leg_direction * (current - previous_field)
-                            if signed_progress < -progress_epsilon:
-                                raise RuntimeError(
-                                    f"APS100 field moved the wrong way: {previous_field:.6g} T "
-                                    f"to {current:.6g} T during a {leg_dir} sweep"
-                                )
-                            if signed_progress >= progress_epsilon:
-                                last_progress = now
                             if now - last_progress > float(
                                 p.get("sweep_progress_timeout_s", 120.0)
                             ):
@@ -847,7 +923,6 @@ class _ContinuousMCDWorker(QObject):
                                     f"APS100 sweep made no measurable progress for "
                                     f"{float(p.get('sweep_progress_timeout_s', 120.0)):g} s"
                                 )
-                            previous_field = current
                             order = ("A", "B") if cycle % 2 == 0 else ("B", "A")
                             for label in order:
                                 self._check_stop()
@@ -867,6 +942,8 @@ class _ContinuousMCDWorker(QObject):
                                     before_field, before_status,
                                     expected_direction=leg_dir, target_t=target,
                                 )
+                                if observe_field(field_before, "before_exposure", self._spectra_written + 2):
+                                    last_progress = time.monotonic()
                                 timing["read_s"] += time.monotonic() - read_started
                                 timing["reads"] += 1
                                 timestamp_start = _utc_now()
@@ -881,6 +958,8 @@ class _ContinuousMCDWorker(QObject):
                                     after_field, after_status,
                                     expected_direction=leg_dir, target_t=target,
                                 )
+                                if observe_field(field_after, "after_exposure", self._spectra_written + 2):
+                                    last_progress = time.monotonic()
                                 timing["read_s"] += time.monotonic() - read_started
                                 timing["reads"] += 1
                                 if wl.size != wavelengths.size or not np.allclose(
@@ -907,12 +986,14 @@ class _ContinuousMCDWorker(QObject):
                                         None,
                                         None,
                                         None,
+                                        "reverse_readback" if pending_reverse[0] else "",
                                     ]
                                     + counts.tolist()
                                 )
                                 handle.flush()
                                 os.fsync(handle.fileno())
                                 self._spectra_written += 1
+                                pending_reverse[0] = False
                                 self.spectrum.emit(wl, counts, label, field_mean)
                                 self._emit_progress(field_after)
                             cycle += 1
@@ -978,17 +1059,27 @@ class _ContinuousMCDWorker(QObject):
             self._leg_active = True
             for target in points:
                 self._check_stop()
-                magnet.move_to_field(target, tolerance_t=tolerance,
-                                     timeout_s=p["move_timeout_s"], stop_event=self._stop,
-                                     progress=lambda field: self._emit_progress(field))
+                self._move_to_mcd_field(magnet, target, tolerance, p["move_timeout_s"])
                 magnet.pause()
                 stability = FieldStability(tolerance, hold)
+                previous_point_field = [None]
+                pending_fluctuation = [False]
+                def observe_point_field(value, source):
+                    previous = previous_point_field[0]
+                    previous_point_field[0] = value
+                    if previous is not None and (value - previous) * (1 if direction == "up" else -1) < 0:
+                        pending_fluctuation[0] = True
+                        pair_event("readback_fluctuation", json.dumps({
+                            "source": source, "previous_field_T": previous,
+                            "field_T": value, "csv_row": self._spectra_written + 2,
+                        }))
                 def read_hold():
                     snap = magnet.read_snapshot()
                     field = self._validate_magnet_snapshot(snap)
                     state = str(snap.sweep_state).lower()
                     if snap.status.sweep_active or not ("pause" in state or "standby" in state):
                         raise RuntimeError("APS100 did not confirm paused holding state")
+                    observe_point_field(field, "hold")
                     return field
                 def wait_stable():
                     started = time.monotonic()
@@ -1043,6 +1134,7 @@ class _ContinuousMCDWorker(QObject):
                         state = str(snapshot.sweep_state).lower()
                         if snapshot.status.sweep_active or not ("pause" in state or "standby" in state):
                             raise RuntimeError("APS100 did not confirm paused holding state")
+                        observe_point_field(after, "after_exposure")
                     except Exception as exc:
                         after_error = exc
                     if wl.size != wavelengths.size or not np.allclose(wl, wavelengths, rtol=0.0, atol=1e-6):
@@ -1054,10 +1146,12 @@ class _ContinuousMCDWorker(QObject):
                                      "increasing" if direction == "up" else "decreasing",
                                      measured_angle, before, after, mean, p["vtg_v"], p["vbg_v"],
                                      p["vbias_v"], doping, efield, None, None, None,
-                                     target, pair_id, label] + counts.tolist())
+                                     target, pair_id, label,
+                                     "reverse_readback" if pending_fluctuation[0] else ""] + counts.tolist())
                     handle.flush()
                     os.fsync(handle.fileno())
                     self._spectra_written += 1
+                    pending_fluctuation[0] = False
                     self.spectrum.emit(wl, counts, label, mean)
                     fields.extend((before, after))
                     if after_error is not None:
@@ -2390,7 +2484,8 @@ class MCDPanel(QWidget):
         heater_text = "ON — driven" if snapshot.heater_on else "OFF — persistent"
         self._heater.setText(f"{heater_text} · {operating_mode}")
         self._sweep.setText(snapshot.sweep_state)
-        if not math.isfinite(snapshot.field_t) or abs(snapshot.field_t) > _mcd_field_limit():
+        if (not math.isfinite(snapshot.field_t)
+                or abs(snapshot.field_t) > _mcd_readback_limit(getattr(self._magnet, "adapter", None))):
             self._mode_notice.setText(
                 f"MCD unavailable — return within ±{_mcd_field_limit():g} T using "
                 "Safe Magnet Control before enabling continuous Driven operation."
@@ -3269,7 +3364,7 @@ class MCDPanel(QWidget):
             QMessageBox.warning(self, "APS100", "The magnet must be in driven mode.")
             return
         if (not math.isfinite(self._last_snapshot.field_t)
-                or abs(self._last_snapshot.field_t) > _mcd_field_limit()):
+                or abs(self._last_snapshot.field_t) > _mcd_readback_limit(getattr(self._magnet, "adapter", None))):
             QMessageBox.warning(
                 self, "APS100 field limit",
                 f"Return within ±{_mcd_field_limit():g} T using Safe Magnet Control before MCD.",
