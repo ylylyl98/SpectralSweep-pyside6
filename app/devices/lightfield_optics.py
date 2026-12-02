@@ -21,6 +21,21 @@ def _key(setup, name):
     return key if key is not None and _checked(setup, lambda: setup.experiment.Exists(key)) else None
 
 
+def _setting_choices(setup, key):
+    """Avoid capability queries that can crash LightField's Automation host.
+
+    LightField 6.14 can terminate AddInProcess.exe when GetCurrentCapabilities
+    is called for a read-only setting. Python exception handling cannot protect
+    that process, so require the read-only check to succeed before querying.
+    Keep the SDK objects for writable enum settings and the current fixed value
+    for read-only settings. Every SDK call retains the capture ownership guard.
+    """
+    read_only = _checked(setup, lambda: bool(setup.experiment.IsReadOnly(key)))
+    values = ([_checked(setup, lambda: setup.experiment.GetValue(key))] if read_only else
+              _checked(setup, lambda: list(setup.experiment.GetCurrentCapabilities(key))))
+    return values, read_only
+
+
 def read_optics(setup, *, include_capabilities=True):
     result = {"backend": "lightfield", "grating_infos": [], "output_ports": [], "readback_errors": {}}
     for field, setting, choices in (
@@ -35,7 +50,7 @@ def read_optics(setup, *, include_capabilities=True):
             value = _checked(setup, lambda: setup.experiment.GetValue(key))
             result[field] = float(value) if field == "wavelength_nm" else str(value)
             if choices and include_capabilities:
-                values = _checked(setup, lambda: list(setup.experiment.GetCurrentCapabilities(key)))
+                values, _ = _setting_choices(setup, key)
                 result[choices] = ([{"index": str(value), "label": str(value)} for value in values]
                                    if field == "grating" else [str(value) for value in values])
         except (LightFieldAcquisitionStalled, LightFieldCaptureOwnershipError):
@@ -125,11 +140,14 @@ def apply_optics(setup, requested, *, timeout_s=15.0):
         key = _key(setup, setting)
         if key is None:
             raise ValueError(f"LightField {field} is not available")
-        choices = _checked(setup, lambda: {
-            str(value): value for value in setup.experiment.GetCurrentCapabilities(key)})
+        values, read_only = _setting_choices(setup, key)
+        choices = {str(value): value for value in values}
         target = str(requested[field])
         if target not in choices:
             raise ValueError(f"Unsupported LightField {field}: {target}")
+        if read_only:
+            # Selecting the already fixed value is a no-op, never a SetValue.
+            continue
         writes.append((field, key, choices[target]))
     for field, key, value in writes:
         _checked(setup, lambda: setup.wait_until_setting_writable(key, timeout_s=remaining()))

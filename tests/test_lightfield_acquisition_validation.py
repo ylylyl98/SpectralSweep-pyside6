@@ -38,6 +38,9 @@ class Experiment:
     def IsWritable(self, key):
         return True
 
+    def IsReadOnly(self, key):
+        return False
+
     def GetValue(self, key):
         if key == CENTER and self.center_reads:
             value = self.center_reads.pop(0)
