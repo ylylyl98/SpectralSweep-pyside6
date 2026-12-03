@@ -57,7 +57,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 import pyqtgraph as pg
-from utils.config import cfg
+from utils.config import ATTO1000_STATION_ID, cfg
 from ui.andor_controls_widget import AndorControlsWidget
 from ui.signal_connections import SignalConnections
 from ui.spectrum_pair import SpectrumPairCapture, SpectrumPairCenterApply, SpectrumPairDisplay
@@ -1085,7 +1085,10 @@ class SpectrumPanel(QWidget):
         enabled = enabled and identity.get("shamrock_connected", True)
         self._apply_optics_btn.setEnabled(enabled)
         self._grating.setEnabled(enabled and self._grating.currentData() is not None)
-        self._output_port.setEnabled(enabled and self._output_port.currentData() is not None)
+        detector_selects_exit = cfg.lf6.station_id == ATTO1000_STATION_ID
+        self._output_port.setEnabled(enabled and not detector_selects_exit and self._output_port.currentData() is not None)
+        self._output_port.setToolTip("Select the detector in Instruments to change the spectrograph exit."
+                                     if detector_selects_exit else "")
 
     def _apply_optics(self):
         if not self._apply_optics_btn.isEnabled():
@@ -1094,7 +1097,7 @@ class SpectrumPanel(QWidget):
         requested = {"wavelength_nm": self._center.value()}
         if self._grating.currentData() is not None:
             requested["grating"] = self._grating.currentData()
-        if self._output_port.currentData() is not None:
+        if self._output_port.isEnabled() and self._output_port.currentData() is not None:
             requested["output_port"] = self._output_port.currentData()
         method = getattr(self._ctrl, "apply_andor_controls" if identity.get("backend") == "andor_sdk2" else "lightfield_optics", None)
         if callable(method):
@@ -2529,7 +2532,7 @@ class SpectrumPanel(QWidget):
         if (getattr(self._ctrl, 'identity', {}) or {}).get('backend') == 'winspec_ingaas':
             self._use_winspec_nm.setChecked(any(
                 r.get('kind') in ('physical_grating_model', 'sp500i_physical_grating_model') and
-                r.get('context', {}).get('profile') == cfg.lf6.optical_profile
+                r.get('context', {}).get('profile') == cfg.lf6.effective_optical_profile
                 for r in cfg.lf6.winspec_wavelength_calibrations))
         if (getattr(self._ctrl, 'identity', {}) or {}).get('backend') != 'winspec_ingaas' and self._wavelength_dialog is not None:
             if not self._wavelength_dialog.embedded:

@@ -17,12 +17,13 @@ from ui.instrument_panel import _LF6Section, _PM100DSection
 from ui.quick_instrument_layouts import configure_instrument_layout
 from ui.quick_parameter_forms import install_parameter_forms
 from ui.spectrum_preview import PreviewSpectrumController
-from utils.config import cfg
+from utils.config import AppConfig, cfg
 
 
 @pytest.mark.parametrize("width", [328, 438])
 def test_detector_setup_label_stays_above_its_selector_and_disclosure_works(monkeypatch, width):
     quick_application()
+    monkeypatch.setattr(cfg, 'lf6', AppConfig().lf6)
     monkeypatch.setattr(cfg, "save", lambda: None)
     monkeypatch.setattr(cfg.lf6, "backend", "lightfield")
     controller = PreviewSpectrumController()
@@ -63,6 +64,61 @@ def test_detector_setup_label_stays_above_its_selector_and_disclosure_works(monk
         assert not profile.visible
     finally:
         for form in coverage["forms"]:
+            form.shutdown()
+        section._status_refresh_timer.stop()
+        section.close()
+        section.deleteLater()
+        controller.deleteLater()
+        drain_qt_deletions()
+
+
+def test_quick_detector_options_follow_atto1000_without_activating_hardware(monkeypatch):
+    quick_application()
+    monkeypatch.setattr(cfg, 'lf6', AppConfig().lf6)
+    controller = PreviewSpectrumController()
+
+    def set_station(station):
+        cfg.lf6.station_id = station
+        return True
+
+    def fail_on_route(*_args, **_kwargs):
+        raise AssertionError('Changing the station must not issue hardware commands')
+
+    controller.set_station = set_station
+    controller.select_setup_path = fail_on_route
+    controller.connect_instrument = fail_on_route
+    section = _LF6Section(controller)
+    configure_instrument_layout(SimpleNamespace(_sections={'lf6': section}))
+    coverage = install_parameter_forms(section, 'instruments')
+    fields = {source: field for form in coverage['forms'] for field, source in form.adapter._fields.items()}
+    try:
+        section.show()
+        fields[section._advanced_expander._btn].trigger()
+        assert fields[section._optical_profile].visible
+        assert fields[section._mock_chk].visible
+        section._station.setCurrentIndex(section._station.findData('attodry1000'))
+        QTest.qWait(80)
+        assert fields[section._station_label].visible and fields[section._station_label].text == 'Physical station:'
+        assert fields[section._station].text == 'attoDRY1000 (shared spectrograph)'
+        assert any(field.visible and field.text == 'Measurement setup:' for field in fields.values())
+        assert fields[section._backend].options == ['PIXIS — front exit', 'InGaAs — side exit (Local WinUSB)']
+        assert not fields[section._optical_profile].visible
+        assert not fields[section._winspec_acquisition_backend].visible
+        assert not fields[section._mock_chk].visible
+        controller.is_connected = True
+        controller.connected_backends = ('lightfield',)
+        section._update_connection_actions()
+        assert section._connect_btn.text() == 'Use setup' and section._connect_btn.isEnabled()
+        controller.is_connected = False
+        controller.connected_backends = ()
+        section._station.setCurrentIndex(section._station.findData('attodry2100'))
+        QTest.qWait(80)
+        assert 'Andor Shamrock + Si CCD' in fields[section._backend].options
+        assert fields[section._optical_profile].visible
+        assert fields[section._winspec_acquisition_backend].visible
+        assert fields[section._mock_chk].visible
+    finally:
+        for form in coverage['forms']:
             form.shutdown()
         section._status_refresh_timer.stop()
         section.close()

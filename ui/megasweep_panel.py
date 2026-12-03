@@ -60,6 +60,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 import pyqtgraph as pg
 from ui.plot_factory import create_plot, create_image_view
 from utils.config import cfg
+from app.optical_station import validate_atto1000_scan_backends
 from utils.bias_control import resolve_bias2, apply_bias_pair, check_setpoint_readings
 from ui.bias_controls import Bias2Control
 from ui.workflow_sections import DisclosureSection, divide_grid_fields, inline_divider
@@ -346,7 +347,7 @@ class _OpticalSequenceWidget(QWidget):
         decimals, minimum, maximum, _ = exposure.recipe_editor.normal_range
         fits_normal = (minimum <= condition.exposure_ms <= maximum
                        and round(condition.exposure_ms, decimals) == condition.exposure_ms)
-        local_configured = cfg.lf6.winspec_acquisition_backend == 'winusb_local'
+        local_configured = cfg.lf6.effective_winspec_acquisition_backend == 'winusb_local'
         legacy_local_only = not condition.backend and local_configured and not fits_normal
         if not condition.backend and not has_local_draft and not legacy_local_only:
             with QSignalBlocker(exposure):
@@ -408,7 +409,7 @@ class _OpticalSequenceWidget(QWidget):
             identity = local_detector_identity(self._controller, setup.currentData())
             previous = exposure.recipe_editor.capability
             value = exposure.property('pendingLocalExposureMs')
-            if setup.currentData() and cfg.lf6.winspec_acquisition_backend != 'winusb_local' and identity is None:
+            if setup.currentData() and cfg.lf6.effective_winspec_acquisition_backend != 'winusb_local' and identity is None:
                 value = None
                 self._pending_exposure(exposure, None)
             elif previous is not None and identity is None and setup.currentData() == 'winspec_ingaas':
@@ -2397,6 +2398,15 @@ class _MegaSweepWorker(QObject):
 
     def _run_sweep(self, p: dict):
         andor_backend = p.get("pair_andor_backend")
+        conditions = [
+            dict(condition)
+            for condition in p.get("optical_conditions", [])
+            if bool(condition.get("enabled", True))
+        ]
+        validate_atto1000_scan_backends(
+            cfg.lf6.station_id, getattr(self._lf6, 'backend', ''),
+            [andor_backend] if andor_backend else [condition.get('backend') for condition in conditions],
+        )
         if andor_backend:
             self._lf6.validate_station_pair(andor_backend, p["pair_recipes"])
         iv = self._smu.device if self._smu and self._smu.is_connected else None
@@ -2425,11 +2435,6 @@ class _MegaSweepWorker(QObject):
         if not points:
             raise RuntimeError("No sweep points within safety limits.")
 
-        conditions = [
-            dict(condition)
-            for condition in p.get("optical_conditions", [])
-            if bool(condition.get("enabled", True))
-        ]
         if not conditions:
             conditions = [{
                 "enabled": True,
@@ -4091,6 +4096,19 @@ class MegaSweepPanel(QWidget):
 
     def _validate(self, params: dict) -> bool:
         pair_backend = params.get("pair_andor_backend")
+        enabled_conditions = [
+            condition
+            for condition in params.get("optical_conditions", [])
+            if bool(condition.get("enabled", True))
+        ]
+        try:
+            validate_atto1000_scan_backends(
+                cfg.lf6.station_id, getattr(self._lf6, 'backend', ''),
+                [pair_backend] if pair_backend else [condition.get('backend') for condition in enabled_conditions],
+            )
+        except ValueError as exc:
+            QMessageBox.critical(self, "Detector setup unavailable", str(exc))
+            return False
         if pair_backend:
             try:
                 self._lf6.validate_station_pair(pair_backend, params["pair_recipes"])
@@ -4122,11 +4140,6 @@ class MegaSweepPanel(QWidget):
         if not str(params.get("sample", "")).strip():
             QMessageBox.critical(self, "Sample ID required", "Enter a Sample ID before starting the sweep.")
             return False
-        enabled_conditions = [
-            condition
-            for condition in params.get("optical_conditions", [])
-            if bool(condition.get("enabled", True))
-        ]
         if not enabled_conditions:
             QMessageBox.critical(
                 self,

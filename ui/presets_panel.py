@@ -65,7 +65,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from utils.config import cfg
+from utils.config import ATTO1000_BACKENDS, ATTO1000_STATION_ID, cfg
+from app.optical_station import validate_atto1000_scan_backends
 from utils.numeric_sequences import (
     MAX_SEQUENCE_VALUES, NUMERIC_SEQUENCE_HELP, parse_numeric_sequence,
 )
@@ -168,6 +169,8 @@ _SHARED_VALUE_TEXT = "same for both detectors"
 
 
 def _setup_choices() -> dict:
+    if cfg.lf6.station_id == ATTO1000_STATION_ID:
+        return {backend: _SETUP_LABELS[backend] for backend in ATTO1000_BACKENDS}
     return {backend: label for backend, label in _SETUP_LABELS.items()
             if backend not in _PAIRED_SETUPS or cfg.lf6.station_id == PAIRED_STATION_ID}
 
@@ -183,7 +186,11 @@ def _physical_setups(requested) -> set:
         ("lightfield", *(_PAIRED_SETUPS[setup] for setup in paired)) if paired else ())
 
 
-def _pair_station_issue(requested) -> str:
+def _scan_station_issue(requested, *, active_backend=None) -> str:
+    try:
+        validate_atto1000_scan_backends(cfg.lf6.station_id, active_backend, requested)
+    except ValueError as exc:
+        return str(exc)
     if cfg.lf6.station_id != PAIRED_STATION_ID and set(requested).intersection(_PAIRED_SETUPS):
         return "Concurrent PIXIS + Andor measurement setups require the AttoDRY2100 station."
     return ""
@@ -233,7 +240,7 @@ def _validate_setup_group(active: Sequence[tuple]) -> dict:
 def _setup_readiness_issues(controller, schedule, requested=None) -> List[str]:
     if requested is None:
         requested = _requested_setups(schedule)
-    station_issue = _pair_station_issue(requested)
+    station_issue = _scan_station_issue(requested, active_backend=getattr(controller, "backend", ""))
     if station_issue:
         return [station_issue]
     status = getattr(controller, "capture_status", {})
@@ -2956,7 +2963,7 @@ class _RunWorker(QObject):
         if issues:
             raise _RunFlowError("planning", issues[0])
         self._resolve_run_requirements()
-        station_issue = _pair_station_issue(self._requested_setups)
+        station_issue = _scan_station_issue(self._requested_setups, active_backend=getattr(self._lf6, "backend", ""))
         if station_issue:
             raise _RunFlowError("acquisition", station_issue)
         if self._stop.is_set():
@@ -6736,7 +6743,7 @@ class PresetsPanel(QWidget):
                     valid_values = bool(values)
                     value_error = 'enter valid numeric values.'
                     if row["Parameter"] == _SETUP_PARAM and values:
-                        station_issue = _pair_station_issue(values)
+                        station_issue = _scan_station_issue(values)
                         if station_issue:
                             valid_values, value_error = False, station_issue
                 except ValueError as exc:
@@ -8903,7 +8910,7 @@ class PresetsPanel(QWidget):
         requested_setups = (requirements[3]
                             if requirements is not None and requirements[0] is self._acquisition_schedule
                             else _requested_setups(self._acquisition_schedule))
-        station_issue = _pair_station_issue(requested_setups)
+        station_issue = _scan_station_issue(requested_setups, active_backend=getattr(self._lf6, "backend", ""))
         if station_issue:
             QMessageBox.warning(self, "Cannot start run", station_issue)
             self._log(station_issue)

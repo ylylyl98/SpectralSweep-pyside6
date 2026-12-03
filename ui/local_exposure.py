@@ -118,7 +118,7 @@ class ExposureEditor(QObject):
             fits_normal = minimum <= value <= maximum and round(value, decimals) == value
             local_selected_offline = (cfg.lf6.backend == 'winspec_ingaas'
                                       and not getattr(self.controller, 'is_connected', False))
-            if self.capability is not None or (cfg.lf6.winspec_acquisition_backend == 'winusb_local'
+            if self.capability is not None or (cfg.lf6.effective_winspec_acquisition_backend == 'winusb_local'
                                                and (not fits_normal or local_selected_offline)):
                 local = value
             else:

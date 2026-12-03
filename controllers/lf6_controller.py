@@ -49,7 +49,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from utils.config import cfg
+from utils.config import ATTO1000_BACKENDS, ATTO1000_STATION_ID, cfg
 from utils import mock_lf6
 from app.lightfield_capture_guard import capture_status
 from app.paired_spectra import (
@@ -62,6 +62,15 @@ _CAPTURE_RECOVERY_ERROR = ("LightField acquisition stalled; the connection is re
                            "Wait for the hardware call to return, then disconnect and reconnect LightField.")
 _PAIRED_BUSY_ERROR = "Wait for paired spectrum acquisition to finish before using either detector."
 _PAIRED_MEASUREMENT_OWNERS = {None, "spectrum", "presets", "mcd", "bfp", "megasweep", "power_sweep"}
+
+
+def _station_detector_error(backend: str, use_mock: bool) -> Optional[str]:
+    if cfg.lf6.station_id == ATTO1000_STATION_ID:
+        if use_mock:
+            return "attoDRY1000 requires a physical detector connection."
+        if backend not in ATTO1000_BACKENDS:
+            return "attoDRY1000 supports only PIXIS and local USB InGaAs."
+    return None
 
 
 class LightFieldLifecycleState(str, Enum):
@@ -300,11 +309,13 @@ class _LF6Worker(QObject):
     def prepare_scan_condition(self, request):
         """Scan-owned, serialized setup change; measurement locks stay held."""
         from app.devices.winusb_ingaas import LocalWinUSBScanCancelled
+        from app.optical_station import validate_atto1000_scan_backends
         backend = request['backend']
         local = (backend == 'winspec_ingaas' and backend in self.connected_backends
                  and self._session(backend)[2].get('acquisition_backend') == 'winusb_local')
         stopped = LocalWinUSBScanCancelled if local else RuntimeError
         try:
+            validate_atto1000_scan_backends(cfg.lf6.station_id, self._backend, (backend,))
             self._require_capture_access()
             if request['stop'].is_set():
                 raise stopped('Optical sequence stopped')
@@ -314,7 +325,9 @@ class _LF6Worker(QObject):
                 raise RuntimeError(f'Please connect {backend} before starting the optical sequence')
             if getattr(self._scan_adapter, 'identity', {}).get('acquisition_backend') == 'winusb_local':
                 self._scan_adapter.invalidate_preparation()
-            self.ensure_light_path(backend, stop_event=request['stop'])
+            fixed_route = cfg.lf6.station_id == ATTO1000_STATION_ID
+            routing = {'verify_only': True} if fixed_route else {}
+            self.ensure_light_path(backend, stop_event=request['stop'], **routing)
             if request['stop'].is_set():
                 raise stopped('Optical sequence stopped')
             self._scan_adapter = None
@@ -341,7 +354,8 @@ class _LF6Worker(QObject):
                         center_nm=request['center'], exposure_ms=request['exposure'], frames=frames,
                         stop_event=request['stop']))
                 else:
-                    self.configure_for_acquisition(center_nm=request['center'], exposure_ms=request['exposure'], frames=frames)
+                    self.configure_for_acquisition(center_nm=request['center'], exposure_ms=request['exposure'], frames=frames,
+                                                   **({'verify_output_only': True} if fixed_route else {}))
             if request['reduction'] == 'average':
                 if backend == 'lightfield':
                     readback = self._setup.readback_online_process()
@@ -376,6 +390,10 @@ class _LF6Worker(QObject):
             self.error.emit(_CAPTURE_RECOVERY_ERROR)
             return
         backend = str(backend or "lightfield").strip().lower()
+        error = _station_detector_error(backend, use_mock)
+        if error:
+            self.error.emit(error)
+            return
         if backend not in {"lightfield", "andor_si", "andor_ingaas", "winspec_ingaas"}:
             self.error.emit(f"Unknown spectrum backend: {backend}")
             return
@@ -421,17 +439,17 @@ class _LF6Worker(QObject):
             if backend == "winspec_ingaas":
                 lightfield = self._parked["lightfield"][0]
                 common = dict(pixel_pitch_um=cfg.lf6.winspec_pixel_pitch_um,
-                              output_route=cfg.lf6.optical_profiles[cfg.lf6.optical_profile]['winspec_ingaas'])
-                if cfg.lf6.winspec_acquisition_backend == 'winusb_local':
+                              output_route=cfg.lf6.effective_output_route(backend))
+                transport = cfg.lf6.effective_winspec_acquisition_backend
+                if transport == 'winusb_local':
                     from app.devices.winusb_ingaas import LocalWinUSBSetup
                     self._setup = LocalWinUSBSetup(lightfield, **common)
                 else:
                     from app.devices.winspec_adapter import WinSpecSetup
                     self._setup = WinSpecSetup(
                         lightfield, host=cfg.lf6.winspec_host, port=cfg.lf6.winspec_port,
-                        acquisition_backend=cfg.lf6.winspec_acquisition_backend,
-                        start_acceleration=(cfg.lf6.winspec_start_acceleration
-                                            and cfg.lf6.winspec_acquisition_backend == 'winspec'), **common)
+                        acquisition_backend=transport,
+                        start_acceleration=(cfg.lf6.winspec_start_acceleration and transport == 'winspec'), **common)
                 self._adapter = self._setup
                 self._identity = self._setup.identity
             elif use_mock:
@@ -452,13 +470,13 @@ class _LF6Worker(QObject):
                 import lf6_automation
                 self._setup = lf6_automation.LF6Setup()
                 self._setup._capture_wait_timeout_s = cfg.lf6.lightfield_capture_wait_timeout_s
-                self._setup.detector_output_route = cfg.lf6.optical_profiles[cfg.lf6.optical_profile]['lightfield']
+                self._setup.detector_output_route = cfg.lf6.effective_output_route(backend)
                 from app.devices.lf6_adapter import SpectrometerLF6
                 self._adapter = SpectrometerLF6(self._setup)
                 self._identity = {"backend": "lightfield"}
             if backend in {'lightfield', 'winspec_ingaas'} and not use_mock:
-                self._identity.update({'optical_profile': cfg.lf6.optical_profile,
-                                       'output_route': cfg.lf6.optical_profiles[cfg.lf6.optical_profile][backend]})
+                self._identity.update({'optical_profile': cfg.lf6.effective_optical_profile,
+                                       'output_route': cfg.lf6.effective_output_route(backend)})
             elif not use_mock and backend.startswith('andor_'):
                 from app.devices.andor_adapter import (
                     AndorConnectionOptions,
@@ -762,15 +780,16 @@ class _LF6Worker(QObject):
         if self._state is not LightFieldLifecycleState.READY:
             self._transition(LightFieldLifecycleState.READY)
 
-    def configure_for_acquisition(self, *, center_nm, exposure_ms, frames):
+    def configure_for_acquisition(self, *, center_nm, exposure_ms, frames, verify_output_only=False):
         self._require_capture_access()
         if self._setup is None or self._state is not LightFieldLifecycleState.READY:
             raise RuntimeError(f"LightField is not ready for acquisition (state={self._state.value})")
-        self.ensure_light_path()
+        self.ensure_light_path(**({'verify_only': True} if verify_output_only else {}))
         method = getattr(self._setup, "configure_for_acquisition", None)
         if not callable(method):
             raise RuntimeError("LightField acquisition preparation is unavailable")
-        result = method(center_nm=center_nm, exposure_ms=exposure_ms, frames=frames)
+        routing = {'verify_output_only': True} if verify_output_only and not self.setup_uses_mock(self._backend) else {}
+        result = method(center_nm=center_nm, exposure_ms=exposure_ms, frames=frames, **routing)
         self._report_actual_center(result)
         sensor = self.prepare_sensor_for_acquisition()
         if sensor is not None:
@@ -1026,6 +1045,11 @@ class _LF6Worker(QObject):
         try:
             self._require_capture_access()
             from app.devices.lightfield_optics import read_optics, apply_optics
+            if cfg.lf6.station_id == ATTO1000_STATION_ID and requested and "output_port" in requested:
+                route = cfg.lf6.effective_output_route(self._backend)
+                port = str(requested["output_port"]).lower()
+                if port not in {route, route + "exit"}:
+                    raise ValueError(f"attoDRY1000 uses the {route} exit for this detector. Select a detector in Instruments to change exits.")
             optics_setup = self._setup.lightfield if self._backend == "winspec_ingaas" else self._setup
             snapshot = read_optics(optics_setup) if requested is None else apply_optics(optics_setup, dict(requested))
             if requested is not None and self._adapter is not None:
@@ -1320,6 +1344,10 @@ class LF6Controller(QObject):
     def select_setup_path(self, backend, use_mock=False):
         if self._capture_recovery_blocks_action():
             return False
+        error = _station_detector_error(backend, use_mock)
+        if error:
+            self.error.emit(error)
+            return False
         if self.switching_locked:
             self.error.emit('Cannot change light path during a measurement or connection change')
             return False
@@ -1335,7 +1363,7 @@ class LF6Controller(QObject):
 
     def set_station(self, station_id: str) -> bool:
         """Select the station without routing a detector or changing its recipe."""
-        if station_id not in {"default", PAIRED_STATION_ID}:
+        if station_id not in {"default", ATTO1000_STATION_ID, PAIRED_STATION_ID}:
             self.error.emit(f"Unknown optical station: {station_id}")
             return False
         previous = cfg.lf6.station_id
@@ -1346,11 +1374,18 @@ class LF6Controller(QObject):
         if self.switching_locked:
             self.error.emit("Cannot change stations during a measurement or connection change.")
             return False
+        if ATTO1000_STATION_ID in (previous, station_id) and self.connected_backends:
+            self.error.emit("Disconnect the online spectrum detectors before changing to or from attoDRY1000.")
+            return False
+        previous_backend = cfg.lf6.backend
         cfg.lf6.station_id = station_id
+        if station_id == ATTO1000_STATION_ID and previous_backend not in ATTO1000_BACKENDS:
+            cfg.lf6.backend = "lightfield"
         try:
             cfg.save()
         except (OSError, TypeError, ValueError) as exc:
             cfg.lf6.station_id = previous
+            cfg.lf6.backend = previous_backend
             self.error.emit(f"Could not save optical station: {exc}")
             return False
         self.station_changed.emit(station_id)
@@ -1383,7 +1418,13 @@ class LF6Controller(QObject):
         if self.switching_locked:
             self.error.emit("Cannot switch spectrum devices during a measurement or connection change")
             return
-        selected = str(backend or cfg.lf6.backend or "lightfield")
+        selected = str(backend or cfg.lf6.backend or "lightfield").strip().lower()
+        if backend is None and cfg.lf6.station_id == ATTO1000_STATION_ID and selected not in ATTO1000_BACKENDS:
+            selected = "lightfield"
+        error = _station_detector_error(selected, use_mock)
+        if error:
+            self.error.emit(error)
+            return
         cfg.lf6.backend = selected
         self._temperature_generation += 1
         self._temperature_timer.start()
@@ -1488,6 +1529,7 @@ class LF6Controller(QObject):
 
     def configure_for_acquisition(self, *, center_nm, exposure_ms, frames, stop_event=None):
         """Shared LightField preflight used by every acquisition tab."""
+        fixed_route = cfg.lf6.station_id == ATTO1000_STATION_ID
         if self.backend == "winspec_ingaas":
             adapter = self.adapter
             if self.local_winusb_active:
@@ -1495,18 +1537,23 @@ class LF6Controller(QObject):
                 if stop_event is not None and stop_event.is_set():
                     from app.devices.winusb_ingaas import LocalWinUSBScanCancelled
                     raise LocalWinUSBScanCancelled("Local acquisition cancelled")
-            self._worker.ensure_light_path(stop_event=stop_event)
+            routing = {'verify_only': True} if fixed_route else {}
+            self._worker.ensure_light_path(stop_event=stop_event, **routing)
             result = adapter.configure_for_acquisition(
                 center_nm=center_nm, exposure_ms=exposure_ms, frames=frames, stop_event=stop_event)
             self._worker._report_actual_center(result)
             return result
         return self._worker.configure_for_acquisition.__func__(
-            self._worker, center_nm=center_nm, exposure_ms=exposure_ms, frames=frames
+            self._worker, center_nm=center_nm, exposure_ms=exposure_ms, frames=frames,
+            **({'verify_output_only': True} if fixed_route else {})
         )
 
     prepare_acquisition = configure_for_acquisition
 
     def prepare_scan_condition(self, backend, center_nm, exposure_ms, frames, reduction, stop_event):
+        from app.optical_station import validate_atto1000_scan_backends
+
+        validate_atto1000_scan_backends(cfg.lf6.station_id, self.backend, (backend,))
         if not self._temperature_pause_sources.intersection({'megasweep', 'presets'}):
             raise RuntimeError('Setup selection requires 2D or Dual Gate measurement ownership')
         if reduction not in {'average', 'device'}:

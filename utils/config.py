@@ -56,6 +56,11 @@ def _default_config_file() -> Path:
 
 _CONFIG_FILE = _default_config_file()
 
+ATTO1000_STATION_ID = "attodry1000"
+_ATTO1000_ROUTES = {"lightfield": "front", "winspec_ingaas": "side"}
+ATTO1000_BACKENDS = tuple(_ATTO1000_ROUTES)
+_FRONT_SIDE_PROFILE = "PIXIS front + WinSpec side"
+
 
 # ── Sub-configs (plain dataclasses — no Qt dependency) ───────────────────────
 
@@ -71,9 +76,9 @@ class LF6Config:
     winspec_reverse_pixel_display: bool = True
     winspec_pixel_pitch_um: float = 50.0  # Provisional OMA V value, not a wavelength calibration.
     winspec_wavelength_calibrations: List[Dict[str, Any]] = field(default_factory=list)
-    optical_profile: str = 'PIXIS front + WinSpec side'
+    optical_profile: str = _FRONT_SIDE_PROFILE
     optical_profiles: Dict[str, Dict[str, str]] = field(default_factory=lambda: {
-        'PIXIS front + WinSpec side': {'lightfield': 'front', 'winspec_ingaas': 'side'},
+        _FRONT_SIDE_PROFILE: dict(_ATTO1000_ROUTES),
         'Fixed front exit': {'lightfield': 'fixed_front', 'winspec_ingaas': 'disabled'},
     })
     exposure_ms: float = 2000.0       # ms  — matches main_ui.py sidebar default
@@ -118,6 +123,26 @@ class LF6Config:
     andor_invert_wavelength_axis: bool = True
     andor_discard_first: bool = False
     andor_timeout_margin_s: float = 2.0
+
+    @property
+    def effective_optical_profile(self) -> str:
+        """Keep the calibration name when the saved profile describes this optical path."""
+        if self.station_id == ATTO1000_STATION_ID:
+            routes = self.optical_profiles.get(self.optical_profile, {})
+            if any(routes.get(key) != route for key, route in _ATTO1000_ROUTES.items()):
+                return _FRONT_SIDE_PROFILE
+        return self.optical_profile
+
+    def effective_output_route(self, backend: str) -> str:
+        if self.station_id == ATTO1000_STATION_ID:
+            return _ATTO1000_ROUTES[backend]
+        return self.optical_profiles[self.optical_profile][backend]
+
+    @property
+    def effective_winspec_acquisition_backend(self) -> str:
+        if self.station_id == ATTO1000_STATION_ID:
+            return "winusb_local"
+        return self.winspec_acquisition_backend
 
 
 @dataclass

@@ -49,6 +49,29 @@ def setup(monkeypatch):
     return module.LocalWinUSBSetup(optics, bridge=Bridge())
 
 
+def test_atto1000_local_scan_only_reads_the_selected_exit(setup, monkeypatch):
+    from utils.config import ATTO1000_STATION_ID, cfg
+
+    monkeypatch.setattr(cfg.lf6, 'station_id', ATTO1000_STATION_ID)
+    route_calls = []
+    optics = {'wavelength_nm': 1300, 'output_port': 'SideExit', 'grating': '300'}
+
+    def verify_route(*_args, apply=True, **_kwargs):
+        route_calls.append(apply)
+        if optics['output_port'] != 'SideExit':
+            raise RuntimeError('Side output changed')
+        return optics.copy()
+
+    monkeypatch.setattr(backend(), 'ensure_output_route', verify_route)
+    setup.configure_for_scan(center_nm=1300, exposure_ms=100, frames=1)
+    assert route_calls == [False, False]
+    optics['output_port'] = 'FrontExit'
+    with pytest.raises(RuntimeError, match='Side output changed'):
+        setup.configure_for_scan(center_nm=1300, exposure_ms=100, frames=1)
+    assert route_calls == [False, False, False]
+    assert setup.lightfield.centers == [1300]
+
+
 def test_manual_apply_arms_exactly_one_raw_pixel_frame(setup):
     with pytest.raises(RuntimeError, match='Apply'):
         setup.acquire()

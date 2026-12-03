@@ -44,7 +44,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from utils.config import cfg
+from utils.config import ATTO1000_BACKENDS, ATTO1000_STATION_ID, cfg
 from ui.bias_controls import Bias2Control
 from ui.center_follow import follow_actual_center
 from app.devices.stage_profiles import get_linear_stage_profile
@@ -464,6 +464,15 @@ class _Expander(QWidget):
 # ── LF6 Section ───────────────────────────────────────────────────────────────
 
 class _LF6Section(QWidget):
+    _GENERAL_SETUPS = (
+        ('LightField + PIXIS / CCD', 'lightfield'),
+        ('Andor Shamrock + InGaAs CCD', 'andor_ingaas'),
+        ('Andor Shamrock + Si CCD', 'andor_si'),
+        ('WinSpec InGaAs + LightField spectrograph', 'winspec_ingaas'),
+    )
+    _ATTO1000_LABELS = {'lightfield': 'PIXIS — front exit',
+                        'winspec_ingaas': 'InGaAs — side exit (Local WinUSB)'}
+
     def __init__(self, lf6_ctrl, parent=None):
         super().__init__(parent)
         self._ctrl = lf6_ctrl
@@ -474,13 +483,14 @@ class _LF6Section(QWidget):
         self._pending_configuration = None
         self._winspec_readback = None
         self._winspec_readback_time = None
+        self._displayed_station = None
         self._build()
         self._wire()
         self._status_refresh_timer = QTimer(self)
         self._status_refresh_timer.setInterval(2000)
         self._status_refresh_timer.timeout.connect(self._update_winspec_temperature)
         self._status_refresh_timer.start()
-        self._update_connection_actions()
+        self._show_station(cfg.lf6.station_id)
 
     def _build(self):
         lay = QVBoxLayout(self)
@@ -491,9 +501,11 @@ class _LF6Section(QWidget):
 
         self._station = QComboBox()
         self._station.addItem("Default / other station", "default")
+        self._station.addItem("attoDRY1000 (shared spectrograph)", ATTO1000_STATION_ID)
         self._station.addItem("attoDRY2100 (split optical path)", "attodry2100")
         self._station.setCurrentIndex(max(0, self._station.findData(cfg.lf6.station_id)))
-        self._station.setToolTip("The physical station on this PC. On the 2100 you can choose a single detector or acquire with PIXIS and Andor together.")
+        self._station.setToolTip("Select the physical station on this PC. The 1000 uses one of the two cameras "
+                                 "on a shared spectrograph. The 2100 also supports paired PIXIS and Andor acquisition.")
         self._station_label = QLabel("Physical station:")
         self._station_label.setBuddy(self._station)
         lay.addWidget(self._station_label)
@@ -508,17 +520,6 @@ class _LF6Section(QWidget):
         self._backend = QComboBox()
         self._backend.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._backend.setMinimumContentsLength(22)
-        self._backend.addItem("LightField + PIXIS / CCD", "lightfield")
-        self._backend.addItem("Andor Shamrock + InGaAs CCD", "andor_ingaas")
-        self._backend.addItem("Andor Shamrock + Si CCD", "andor_si")
-        self._backend.addItem("WinSpec InGaAs + LightField spectrograph", "winspec_ingaas")
-        selected = self._backend.findData(getattr(cfg.lf6, "backend", "lightfield"))
-        self._backend.setCurrentIndex(max(0, selected))
-        self._backend.setToolTip(
-            "Choose the detector and spectrograph combination, then connect its required devices. "
-            "Selecting a real setup also routes MFF101 when automatic routing is enabled in Settings. "
-            "PIXIS and WinSpec share one LightField session. Switching preserves camera cooling."
-        )
         backend_row.addWidget(self._backend, stretch=1)
         lay.addLayout(backend_row)
         self._setup_help = QLabel()
@@ -551,6 +552,10 @@ class _LF6Section(QWidget):
         self._optical_profile.currentTextChanged.connect(self._load_optical_profile)
         self._load_optical_profile(cfg.lf6.optical_profile)
 
+        self._legacy_winspec_settings = QWidget()
+        legacy_layout = QVBoxLayout(self._legacy_winspec_settings)
+        legacy_layout.setContentsMargins(0, 0, 0, 0)
+        legacy_layout.setSpacing(4)
         winspec_row = QHBoxLayout()
         winspec_row.addWidget(QLabel("WinSpec XP host:"))
         self._winspec_host = QLineEdit(cfg.lf6.winspec_host)
@@ -560,7 +565,7 @@ class _LF6Section(QWidget):
         self._winspec_port.setRange(1, 65535)
         self._winspec_port.setValue(cfg.lf6.winspec_port)
         winspec_row.addWidget(self._winspec_port)
-        advanced_layout.addLayout(winspec_row)
+        legacy_layout.addLayout(winspec_row)
         acquisition_row = QHBoxLayout()
         acquisition_row.addWidget(QLabel('InGaAs acquisition:'))
         self._winspec_acquisition_backend = QComboBox()
@@ -575,13 +580,14 @@ class _LF6Section(QWidget):
             'when no calibration applies. Temperature is unverified.'
         )
         acquisition_row.addWidget(self._winspec_acquisition_backend)
-        advanced_layout.addLayout(acquisition_row)
+        legacy_layout.addLayout(acquisition_row)
         self._winspec_start_acceleration = QCheckBox('Enable WinSpec Start acceleration (experimental)')
         self._winspec_start_acceleration.setChecked(cfg.lf6.winspec_start_acceleration)
         self._winspec_start_acceleration.setToolTip(
             'Applies when connecting WinSpec. The first capture and captures after settings changes '
             'use a full Start; matching continuous captures can start faster. Disabled by default.')
-        advanced_layout.addWidget(self._winspec_start_acceleration)
+        legacy_layout.addWidget(self._winspec_start_acceleration)
+        advanced_layout.addWidget(self._legacy_winspec_settings)
 
         row = QHBoxLayout()
         self._mock_chk = QCheckBox("Use mock (no hardware)")
@@ -782,6 +788,8 @@ class _LF6Section(QWidget):
 
     @Slot(int)
     def _on_setup_selected(self, _index):
+        if self._station.currentData() == ATTO1000_STATION_ID:
+            return
         route = getattr(self._ctrl, 'select_setup_path', None)
         if callable(route):
             route(self._backend.currentData(), use_mock=self._mock_chk.isChecked())
@@ -808,14 +816,47 @@ class _LF6Section(QWidget):
         self._status.setText(f'In use: {label}' + (f' · Exit: {route}' if route else ''))
 
     def _show_station(self, station_id):
-        blocked = self._station.blockSignals(True)
-        self._station.setCurrentIndex(max(0, self._station.findData(station_id)))
-        self._station.blockSignals(blocked)
+        with QSignalBlocker(self._station):
+            self._station.setCurrentIndex(max(0, self._station.findData(station_id)))
+        station_id = self._station.currentData()
+        if self._displayed_station != station_id:
+            named_station = station_id == ATTO1000_STATION_ID
+            with QSignalBlocker(self._mock_chk):
+                if named_station:
+                    self._other_station_mock = self._mock_chk.isChecked()
+                    self._mock_chk.setChecked(False)
+                elif self._displayed_station == ATTO1000_STATION_ID:
+                    self._mock_chk.setChecked(self._other_station_mock)
+            self._mock_chk.setVisible(not named_station)
+            self._displayed_station = station_id
+            options = ([(self._ATTO1000_LABELS[backend], backend) for backend in ATTO1000_BACKENDS]
+                       if named_station else self._GENERAL_SETUPS)
+            preferred = self._backend.currentData() or cfg.lf6.backend
+            with QSignalBlocker(self._backend):
+                self._backend.clear()
+                for label, backend in options:
+                    self._backend.addItem(label, backend)
+                self._backend.setCurrentIndex(max(0, self._backend.findData(preferred)))
+            self._backend.setToolTip(
+                'The selected camera uses its assigned LightField exit when you connect or use the setup.'
+                if named_station else
+                'Choose a detector and spectrograph, then connect. Selecting a real setup routes MFF101 '
+                'when automatic routing is enabled. PIXIS and WinSpec share a LightField session.'
+            )
+            self._route_controls.setVisible(not named_station)
+            self._legacy_winspec_settings.setVisible(not named_station)
+        self._update_connection_actions()
 
     def _change_station(self, _index):
         change = getattr(self._ctrl, "set_station", None)
-        if not callable(change) or not change(self._station.currentData()):
-            self._show_station(cfg.lf6.station_id)
+        if callable(change):
+            change(self._station.currentData())
+        self._show_station(cfg.lf6.station_id)
+
+    def _selected_winspec_backend(self):
+        if self._station.currentData() == ATTO1000_STATION_ID:
+            return cfg.lf6.effective_winspec_acquisition_backend
+        return self._winspec_acquisition_backend.currentData()
 
     def _update_connection_actions(self, *_args):
         locked = self._pending_configuration is not None or bool(getattr(self._ctrl, "switching_locked", False))
@@ -836,20 +877,25 @@ class _LF6Section(QWidget):
                 self._temperature_detail.clear()
                 self._temperature_monitor.clear()
         online = tuple(getattr(self._ctrl, "connected_backends", ()))
-        self._route_controls.setEnabled(not locked and not any(key in online for key in ('lightfield', 'winspec_ingaas')))
+        named_station = self._station.currentData() == ATTO1000_STATION_ID
+        self._route_controls.setEnabled(not named_station and not locked
+                                        and not any(key in online for key in ('lightfield', 'winspec_ingaas')))
         selected = self._backend.currentData()
-        local_winusb = self._winspec_acquisition_backend.currentData() == 'winusb_local'
+        local_winusb = self._selected_winspec_backend() == 'winusb_local'
         self._winspec_host.setEnabled(not locked and "winspec_ingaas" not in online and not local_winusb)
         self._winspec_port.setEnabled(not locked and "winspec_ingaas" not in online and not local_winusb)
-        self._winspec_acquisition_backend.setEnabled(not locked and 'winspec_ingaas' not in online)
+        self._winspec_acquisition_backend.setEnabled(not named_station and not locked and 'winspec_ingaas' not in online)
         self._winspec_start_acceleration.setEnabled(
-            not locked and 'winspec_ingaas' not in online
+            not named_station and not locked and 'winspec_ingaas' not in online
             and self._winspec_acquisition_backend.currentData() == 'winspec')
         self._backend.setEnabled(not locked)
         self._connect_btn.setText("Use setup" if selected in online else "Connect")
-        self._connect_btn.setToolTip("Switch to this setup" if selected in online else "Connect the devices required by the selected measurement setup")
-        self._connect_btn.setEnabled(not locked and (not connected or selected != active))
-        self._mock_chk.setEnabled(not locked and selected not in online)
+        if named_station and selected in online:
+            self._connect_btn.setToolTip("Select this detector and apply its assigned spectrograph exit.")
+        else:
+            self._connect_btn.setToolTip("Switch to this setup" if selected in online else "Connect the devices required by the selected measurement setup")
+        self._connect_btn.setEnabled(not locked and (named_station or not connected or selected != active))
+        self._mock_chk.setEnabled(not named_station and not locked and selected not in online)
         self._disconnect_btn.setEnabled(not locked and connected)
         self._disconnect_btn.setText("Disconnect")
         self._disconnect_btn.setToolTip("Disconnect the current device. For Andor, this closes both camera and spectrograph. Use Spectrum → Andor controls to disconnect only Shamrock.")
@@ -857,9 +903,16 @@ class _LF6Section(QWidget):
         simulation = (str((getattr(self._ctrl, 'identity', {}) or {}).get('backend', '')).startswith('mock_')
                       if selected == active and connected else self._mock_chk.isChecked() and selected not in online)
         if selected in ('lightfield', 'winspec_ingaas'):
-            route = self._winspec_route.currentText() if selected == 'winspec_ingaas' else self._lf_route.currentText()
-            self._setup_help.setText(('Simulation mode — no hardware.\n' if simulation else '') +
-                f'Shared spectrograph · PIXIS: {self._lf_route.currentText()} · InGaAs: {self._winspec_route.currentText()}')
+            if named_station:
+                route = cfg.lf6.effective_output_route(selected).capitalize()
+                if selected == 'winspec_ingaas':
+                    route += ' · Local WinUSB'
+                setup_help = 'Shared LightField spectrograph · PIXIS at the front exit · InGaAs at the side exit via Local WinUSB'
+            else:
+                route = self._winspec_route.currentText() if selected == 'winspec_ingaas' else self._lf_route.currentText()
+                setup_help = (f'Shared spectrograph · PIXIS: {self._lf_route.currentText()} '
+                              f'· InGaAs: {self._winspec_route.currentText()}')
+            self._setup_help.setText(('Simulation mode — no hardware.\n' if simulation else '') + setup_help)
             requirements = [('LightField spectrograph', 'lightfield')]
             if selected == 'winspec_ingaas':
                 requirements.append(('Local USB InGaAs' if local_winusb else 'XP WinSpec InGaAs', 'winspec_ingaas'))
@@ -873,6 +926,8 @@ class _LF6Section(QWidget):
             + '\nActive setup: ' + (labels.get(active, active) if connected else 'none'))
         short_labels = {'lightfield': 'LightField / PIXIS', 'winspec_ingaas': 'WinSpec InGaAs',
                         'andor_si': 'Andor Si', 'andor_ingaas': 'Andor InGaAs'}
+        if named_station:
+            short_labels['winspec_ingaas'] = 'Local USB InGaAs'
         self._setup_summary.setText(
             ('Simulation · ' if simulation else '') +
             (f'Exit: {route}' if selected in ('lightfield', 'winspec_ingaas') else 'Shamrock + Andor detector'))
@@ -899,10 +954,11 @@ class _LF6Section(QWidget):
         if self._backend.currentData() != 'winspec_ingaas':
             return
         identity = getattr(self._ctrl, 'identity', {}) or {}
+        active_winspec = (getattr(self._ctrl, 'is_connected', False)
+                          and getattr(self._ctrl, 'backend', None) == 'winspec_ingaas')
         if (identity.get('acquisition_backend') == 'winusb_local'
-                or not getattr(self._ctrl, 'is_connected', False)
-                and self._winspec_acquisition_backend.currentData() == 'winusb_local'):
-            self._update_local_winusb_temperature(identity)
+                or not active_winspec and self._selected_winspec_backend() == 'winusb_local'):
+            self._update_local_winusb_temperature(identity if active_winspec else {})
             return
         import math
         connected = bool(getattr(self._ctrl, 'is_connected', False)) and self._ctrl.backend == 'winspec_ingaas'
@@ -942,7 +998,8 @@ class _LF6Section(QWidget):
 
     def _update_local_winusb_temperature(self, identity):
         import math
-        connected = bool(getattr(self._ctrl, 'is_connected', False))
+        connected = (bool(getattr(self._ctrl, 'is_connected', False))
+                     and identity.get('acquisition_backend') == 'winusb_local')
         supported = connected and identity.get('supports_temperature_readout') is True
         paused = bool(getattr(self._ctrl, 'temperature_monitor_paused', False)
                       or getattr(self._ctrl, 'is_busy', False))
@@ -989,29 +1046,31 @@ class _LF6Section(QWidget):
 
     @Slot()
     def _on_connect(self):
-        if self._route_controls.isEnabled():
-            name = self._optical_profile.currentText().strip() or 'Custom setup'
-            cfg.lf6.optical_profiles[name] = {'lightfield': self._lf_route.currentData(),
-                                             'winspec_ingaas': self._winspec_route.currentData()}
-            cfg.lf6.optical_profile = name
-        cfg.lf6.winspec_host = self._winspec_host.text().strip()
-        cfg.lf6.winspec_port = self._winspec_port.value()
-        cfg.lf6.winspec_acquisition_backend = self._winspec_acquisition_backend.currentData()
-        cfg.lf6.winspec_start_acceleration = (
-            self._winspec_start_acceleration.isChecked()
-            and cfg.lf6.winspec_acquisition_backend == 'winspec')
-        cfg.save()
+        if self._station.currentData() != ATTO1000_STATION_ID:
+            if self._route_controls.isEnabled():
+                name = self._optical_profile.currentText().strip() or 'Custom setup'
+                cfg.lf6.optical_profiles[name] = {'lightfield': self._lf_route.currentData(),
+                                                 'winspec_ingaas': self._winspec_route.currentData()}
+                cfg.lf6.optical_profile = name
+            cfg.lf6.winspec_host = self._winspec_host.text().strip()
+            cfg.lf6.winspec_port = self._winspec_port.value()
+            cfg.lf6.winspec_acquisition_backend = self._winspec_acquisition_backend.currentData()
+            cfg.lf6.winspec_start_acceleration = (
+                self._winspec_start_acceleration.isChecked()
+                and cfg.lf6.winspec_acquisition_backend == 'winspec')
+            cfg.save()
         self._status.setText("Connecting…")
         set_style_role(self._status, 'text', tone='warning', strong=True)
         self._connect_btn.setEnabled(False)
         self._backend.setEnabled(False)
         self._mock_chk.setEnabled(False)
         target = self._backend.currentData()
-        if target == 'winspec_ingaas' and not self._mock_chk.isChecked() and 'lightfield' not in tuple(getattr(self._ctrl, 'connected_backends', ())):
+        use_mock = self._station.currentData() != ATTO1000_STATION_ID and self._mock_chk.isChecked()
+        if target == 'winspec_ingaas' and not use_mock and 'lightfield' not in tuple(getattr(self._ctrl, 'connected_backends', ())):
             self._pending_configuration = target
             target = 'lightfield'
         self._ctrl.connect_instrument(
-            use_mock=self._mock_chk.isChecked(),
+            use_mock=use_mock,
             backend=target,
         )
 
@@ -4552,7 +4611,7 @@ class InstrumentPanel(QScrollArea):
         lf6_state = state.get("lf6")
         lf6 = self._sections.get("lf6")
         if isinstance(lf6_state, dict) and isinstance(lf6, _LF6Section):
-            if "use_mock" in lf6_state:
+            if "use_mock" in lf6_state and lf6._station.currentData() != ATTO1000_STATION_ID:
                 lf6._mock_chk.setChecked(bool(lf6_state["use_mock"]))
             backend = lf6_state.get("backend")
             if isinstance(backend, str):

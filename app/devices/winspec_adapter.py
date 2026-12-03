@@ -17,6 +17,7 @@ import uuid
 
 import numpy as np
 from tools.winspec.temperature_guard import validate_temperature
+from utils.config import cfg
 
 from .lightfield_optics import ensure_output_route, read_optics as _read_optics
 
@@ -113,6 +114,7 @@ class WinSpecSetup:
             raise RuntimeError('WinSpec detector is disabled in this optical setup profile')
         self.lightfield = lightfield
         self.output_route = output_route
+        self.optical_profile = cfg.lf6.effective_optical_profile
         self.client = client or WinSpecClient(host, port)
         self._closed = False
         self._temperature_checked_monotonic = None
@@ -133,14 +135,13 @@ class WinSpecSetup:
         self.last_calibration_context = None
 
     def _calibration_context(self, optics):
-        from utils.config import cfg
         try:
             if any(key in optics.get('readback_errors', {}) for key in ('grating','wavelength_nm','output_port')):
                 return None
             devices = [{'type': str(d.Type), 'model': str(d.Model), 'serial': str(d.SerialNumber)}
                        for d in self.lightfield.experiment.ExperimentDevices if 'spectrom' in str(d.Type).lower()]
             if not devices or any(not d['serial'] or d['serial'] == 'None' for d in devices): return None
-            return {'profile': cfg.lf6.optical_profile, 'grating': optics['grating'],
+            return {'profile': self.optical_profile, 'grating': optics['grating'],
                     'center_nm': float(optics['wavelength_nm']),
                     'output_port': optics.get('output_port') or self.output_route,
                     'spectrometer': devices,

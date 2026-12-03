@@ -832,7 +832,7 @@ class LF6Setup:
 
     @_guard_setup_call
     def configure_for_acquisition(self, *, center_nm, exposure_ms, frames,
-                                  timeout_s=LIGHTFIELD_SETTING_TIMEOUT_S):
+                                  timeout_s=LIGHTFIELD_SETTING_TIMEOUT_S, verify_output_only=False):
         """Apply the complete mutable run recipe immediately before acquisition."""
         self._acquisition_prepared = False
         # A new run owns its next explicit ROI preparation. Do not carry a
@@ -852,7 +852,7 @@ class LF6Setup:
         self._acquisition_recipe = dict(center_nm=float(center_nm), exposure_ms=float(exposure_ms), frames=int(frames))
         self._configuring_acquisition = True
         try:
-            self._ensure_detector_output(timeout_s=remaining())
+            self._ensure_detector_output(apply=not verify_output_only, timeout_s=remaining())
             grating = getattr(SpectrometerSettings, 'GratingSelected', None)
             if grating is not None and self.experiment.Exists(grating):
                 value = self.experiment.GetValue(grating)

@@ -5,6 +5,22 @@ through a private 32-bit process. The local backend acquires the InGaAs
 detector frames, and LightField controls the spectrograph's center wavelength,
 grating, and output route.
 
+### Select the camera on the attoDRY1000
+
+In **Instruments → Spectrum Detector**, set **Physical station** to
+**attoDRY1000 (shared spectrograph)**. The app saves this choice on this PC.
+If a spectrum detector is already online, disconnect it before changing stations.
+
+Under **Measurement setup**, choose **PIXIS — front exit** or
+**InGaAs — side exit (Local WinUSB)** and click **Connect**. To select a
+camera that is already online, click **Use setup**. Both cameras use the same
+LightField spectrograph.
+If LightField opens with an empty experiment, load the experiment containing
+the spectrograph, then click **Use setup** for PIXIS to apply its front exit
+or **Connect** for InGaAs to apply its side exit.
+A scan uses one camera throughout. To measure with the other camera, finish the
+scan and select that setup in Instruments.
+
 ### Exposure and gain on the bound v9 controller
 
 The OMA V:512 uses the side exit on this station. In Spectrum, **Acquire 1D**

@@ -10,7 +10,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtWidgets import QApplication
 from controllers.lf6_controller import _LF6Worker
 from ui.spectrum_panel import SpectrumPanel
-from ui.instrument_panel import _LF6Section
+from ui.instrument_panel import InstrumentPanel, _LF6Section
 from controllers.lf6_controller import LF6Controller
 from utils.config import AppConfig, cfg
 from app.wavelength_calibration import fit_calibration
@@ -324,6 +324,115 @@ def test_connection_panel_configuration_and_advanced_hierarchy(monkeypatch, back
         assert controller.connect_instrument.call_args.kwargs == {'use_mock': False, 'backend': 'winspec_ingaas'}
     finally:
         panel.close(); controller.shutdown()
+
+
+def test_atto1000_detector_controls_show_fixed_assignments_without_rewriting_other_stations(monkeypatch):
+    monkeypatch.setattr(cfg, 'lf6', AppConfig().lf6)
+    monkeypatch.setattr(cfg, 'save', Mock())
+    cfg.lf6.backend = 'andor_si'
+    cfg.lf6.optical_profile = 'Legacy custom route'
+    cfg.lf6.optical_profiles[cfg.lf6.optical_profile] = {'lightfield': 'fixed_side', 'winspec_ingaas': 'front'}
+    cfg.lf6.winspec_acquisition_backend = 'pvcam'
+    cfg.lf6.winspec_host = '192.0.2.1'
+    controller = LF6Controller()
+    controller.select_setup_path = Mock()
+    controller.connect_instrument = Mock()
+    panel = _LF6Section(controller)
+
+    def station(value):
+        panel._station.setCurrentIndex(panel._station.findData(value))
+
+    try:
+        station('attodry1000')
+        assert [panel._backend.itemData(i) for i in range(panel._backend.count())] == ['lightfield', 'winspec_ingaas']
+        assert panel._backend.currentData() == 'lightfield'
+        assert 'Front' in panel._setup_summary.text()
+        assert panel._route_controls.isHidden() and panel._legacy_winspec_settings.isHidden()
+        panel._backend.setCurrentIndex(panel._backend.findData('winspec_ingaas'))
+        panel._backend.activated.emit(panel._backend.currentIndex())
+        assert 'Side' in panel._setup_summary.text() and 'Local WinUSB' in panel._setup_summary.text()
+        assert 'Local USB InGaAs' in panel._connections_status.text()
+        controller.select_setup_path.assert_not_called()
+        controller.connect_instrument.assert_not_called()
+
+        station('attodry2100')
+        assert {panel._backend.itemData(i) for i in range(panel._backend.count())} == {
+            'lightfield', 'winspec_ingaas', 'andor_si', 'andor_ingaas'}
+        assert not panel._route_controls.isHidden() and not panel._legacy_winspec_settings.isHidden()
+        assert panel._optical_profile.currentText() == 'Legacy custom route'
+        assert (panel._lf_route.currentData(), panel._winspec_route.currentData()) == ('fixed_side', 'front')
+        assert panel._winspec_acquisition_backend.currentData() == 'pvcam'
+
+        station('attodry1000')
+        panel._mock_chk.setChecked(False)
+        cfg.save.reset_mock()
+        panel._on_connect()
+        controller.connect_instrument.assert_called_once_with(use_mock=False, backend='lightfield')
+        assert panel._pending_configuration == 'winspec_ingaas'
+        assert cfg.lf6.optical_profile == 'Legacy custom route'
+        assert cfg.lf6.optical_profiles[cfg.lf6.optical_profile] == {'lightfield': 'fixed_side', 'winspec_ingaas': 'front'}
+        assert cfg.lf6.winspec_acquisition_backend == 'pvcam' and cfg.lf6.winspec_host == '192.0.2.1'
+        cfg.save.assert_not_called()
+    finally:
+        panel.close()
+        controller.shutdown()
+
+
+@pytest.mark.parametrize('backend', ['lightfield', 'winspec_ingaas'])
+def test_atto1000_ignores_saved_mock_and_connects_only_real_detectors(monkeypatch, backend):
+    monkeypatch.setattr(cfg, 'lf6', AppConfig().lf6)
+    cfg.lf6.station_id = 'attodry1000'
+    controller = LF6Controller()
+    controller.select_setup_path = Mock()
+    controller.connect_instrument = Mock()
+    panel = InstrumentPanel(lf6_ctrl=controller)
+    section = panel._sections['lf6']
+    try:
+        panel.show()
+        section._advanced_expander._btn.setChecked(True)
+        panel.restore_session_state({'lf6': {'backend': backend, 'use_mock': True}})
+        controller.select_setup_path.assert_not_called()
+        controller.connect_instrument.assert_not_called()
+        assert not panel.capture_session_state()['lf6'].get('use_mock', False)
+        assert not section._mock_chk.isVisibleTo(panel)
+        assert 'Simulation' not in section._setup_summary.text()
+        assert 'Simulation' not in section._setup_help.text()
+
+        section._connect_btn.click()
+        controller.connect_instrument.assert_called_once_with(use_mock=False, backend='lightfield')
+        if backend == 'winspec_ingaas':
+            assert section._pending_configuration == 'winspec_ingaas'
+            section._continue_configuration()
+            assert controller.connect_instrument.call_count == 2
+            assert controller.connect_instrument.call_args.kwargs == {'use_mock': False, 'backend': 'winspec_ingaas'}
+        else:
+            assert section._pending_configuration is None
+    finally:
+        section._status_refresh_timer.stop()
+        panel.close()
+        controller.shutdown()
+
+
+def test_other_station_still_restores_and_dispatches_mock(monkeypatch):
+    monkeypatch.setattr(cfg, 'lf6', AppConfig().lf6)
+    monkeypatch.setattr(cfg, 'save', Mock())
+    controller = LF6Controller()
+    controller.connect_instrument = Mock()
+    panel = InstrumentPanel(lf6_ctrl=controller)
+    section = panel._sections['lf6']
+    try:
+        panel.show()
+        section._advanced_expander._btn.setChecked(True)
+        section._mock_chk.setChecked(False)
+        panel.restore_session_state({'lf6': {'backend': 'lightfield', 'use_mock': True}})
+        assert section._mock_chk.isVisibleTo(panel)
+        assert panel.capture_session_state()['lf6']['use_mock'] is True
+        section._connect_btn.click()
+        controller.connect_instrument.assert_called_once_with(use_mock=True, backend='lightfield')
+    finally:
+        section._status_refresh_timer.stop()
+        panel.close()
+        controller.shutdown()
 
 
 def test_winspec_temperature_display_expires_and_real_session_not_mock():

@@ -17,7 +17,7 @@ from app.devices.winusb_recipe import (
     DEFAULT_CONTROLLER_GAIN, microsecond_recipe, recipe, saved_members, validate_controller_gain,
 )
 from app.wavelength_calibration import local_calibration_context_matches
-from utils.config import cfg
+from utils.config import ATTO1000_STATION_ID, cfg
 
 LOCAL_TEMPERATURE_NOTICE = 'Local WinUSB experimental capture: temperature unverified; cooling is not controlled.'
 
@@ -41,6 +41,7 @@ class LocalWinUSBSetup:
             raise ValueError('Choose a valid InGaAs output route')
         self.lightfield = lightfield
         self.output_route = output_route
+        self.optical_profile = cfg.lf6.effective_optical_profile
         self.bridge = bridge or PersistentCaptureBridge()
         device = (self.bridge.preflight() or {}).get('device', {})  # Read-only PnP and file checks.
         self._device_instance = str(device.get('instance') or '').strip().upper()
@@ -109,7 +110,7 @@ class LocalWinUSBSetup:
                              if 'spectrom' in str(device.Type).lower()]
             if not spectrometers or any(item['serial'] in ('', 'None') for item in spectrometers):
                 return None
-            return {'profile': cfg.lf6.optical_profile, 'grating': str(optics['grating']),
+            return {'profile': self.optical_profile, 'grating': str(optics['grating']),
                     'center_nm': float(optics['wavelength_nm']),
                     'output_port': optics.get('output_port') or self.output_route,
                     'spectrometer': spectrometers,
@@ -192,7 +193,8 @@ class LocalWinUSBSetup:
             return duration
         remaining()
         self.bridge.preflight()
-        optics = ensure_output_route(self.lightfield, self.output_route, timeout_s=remaining())
+        route_options = {'apply': False} if scan and cfg.lf6.station_id == ATTO1000_STATION_ID else {}
+        optics = ensure_output_route(self.lightfield, self.output_route, timeout_s=remaining(), **route_options)
         self.set_center_wavelength_when_ready(center_nm, timeout_s=remaining())
         if scan:
             optics = ensure_output_route(self.lightfield, self.output_route, apply=False)
