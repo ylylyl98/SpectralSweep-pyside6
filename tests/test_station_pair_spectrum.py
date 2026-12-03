@@ -399,18 +399,28 @@ def test_spectrum_pair_keeps_separate_recipes_plots_and_files(quick, tmp_path, m
         assert panel._side_panel.isVisibleTo(panel)
         assert panel._pair_reference_target.currentData() == "lightfield"
         click_source(panel._add_spectrum_btn)
-        assert len(panel.references) == 1
-        kept = panel.references[0]
+        kept_all = list(panel.references)
+        assert len(kept_all) == (2 if quick else 1)  # an errored detector has nothing to keep
+        kept = kept_all[0]
         assert kept["setup_key"] == "lightfield"
         pixis, andor = (entry[2] for entry in panel._pair_display._entries)
         assert kept["id"] in pixis._reference_curves and kept["id"] not in andor._reference_curves
+        assert pixis._reference_curves[kept["id"]].isVisible()
+        if quick:
+            kept_andor = kept_all[1]
+            assert kept_andor["setup_key"] == "andor_ingaas" and kept_andor["name"] != kept["name"]
+            assert kept_andor["id"] in andor._reference_curves and kept_andor["id"] not in pixis._reference_curves
+            assert andor._reference_curves[kept_andor["id"]].isVisible()
         panel._pair_reference_target.setCurrentIndex(1)
-        assert panel._reference_list.item(0).isHidden()
+        assert all(not panel._reference_list.item(i).isHidden() for i in range(len(kept_all)))
+        assert kept["_row_source"].text() == "PIXIS"
+        assert not quick or kept_andor["_row_source"].text() == "Andor InGaAs"
+        assert pixis._reference_curves[kept["id"]].isVisible()
         imported = tmp_path / "andor_reference.csv"
         imported.write_text("pixel,intensity_counts\n0,5\n1,7\n")
         monkeypatch.setattr("ui.spectrum_panel.QFileDialog.getOpenFileNames", lambda *a: ([str(imported)], ""))
         click_source(panel._load_spectra_btn)
-        assert len(panel.references) == 2
+        assert len(panel.references) == len(kept_all) + 1
         loaded = panel.references[-1]
         assert loaded["reference_backend"] == "andor_ingaas"
         assert loaded["id"] not in pixis._reference_curves and loaded["id"] in andor._reference_curves
@@ -427,11 +437,11 @@ def test_spectrum_pair_keeps_separate_recipes_plots_and_files(quick, tmp_path, m
         else:
             QTest.mouseClick(loaded["_row_checkbox"], Qt.MouseButton.LeftButton)
         assert not loaded["visible"] and not andor._reference_curves[loaded["id"]].isVisible()
-        panel._reference_list.setCurrentRow(1)
+        panel._reference_list.setCurrentRow(len(kept_all))
         remove = next(action for action, source in panel._reference_menu_actions
                       if source is panel._remove_reference_btn)
         remove.trigger()
-        assert panel.references == [kept]
+        assert panel.references == kept_all
         assert loaded["id"] not in andor._reference_curves
 
         if quick:

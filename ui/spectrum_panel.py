@@ -840,7 +840,7 @@ class SpectrumPanel(QWidget):
         reference_view = getattr(self, "_quick_reference_list", self._reference_list)
         self._reference_stack.setCurrentWidget(reference_view if scoped else self._reference_empty)
         if self._pair_reference_backend():
-            self._reference_empty.setText("No references for this detector\n\nChoose Keep spectrum or Load spectra.")
+            self._reference_empty.setText("No references for this detector pair\n\nChoose Keep spectrum or Load spectra.")
         else:
             self._reference_empty.setText(
                 "No references for this setup\n\nChoose Compare to see spectra from other setups."
@@ -1587,10 +1587,26 @@ class SpectrumPanel(QWidget):
         return self._setup_key({"instrument_identity": identity}) or str(getattr(self._ctrl, "backend", "lightfield"))
 
     def _reference_in_scope(self, ref):
+        # Dual mode lists both detectors of the active pair; refs of any other
+        # detector stay hidden. The Target combo only affects imports/fit.
+        if self._pair_controls.andor_backend:
+            return self._reference_backend(ref) in ("lightfield", self._pair_controls.andor_backend)
+        return self._single_reference_in_scope(ref)
+
+    def _reference_in_target(self, ref):
+        """Target-detector-only scope (axis/fit semantics tied to the Target plot)."""
         backend = self._pair_reference_backend()
         if backend:
             return self._reference_backend(ref) == backend
         return self._single_reference_in_scope(ref)
+
+    def _reference_source_text(self, ref):
+        if self._pair_controls.andor_backend:
+            source = self._reference_backend(ref)
+            return PAIR_LABELS.get(source, source or "Imported / unassigned")
+        source = ref.get("setup_key") or ref.get("reference_backend")
+        labels = {**PAIR_LABELS, "lightfield": "LightField / PIXIS", "winspec_ingaas": "WinSpec InGaAs"}
+        return labels.get(source, source or "Imported / unassigned")
 
     @staticmethod
     def _reference_backend(ref):
@@ -1628,6 +1644,9 @@ class SpectrumPanel(QWidget):
             self._update_reference_visibility(ref)
             item = self._reference_list.item(index)
             hidden = not self._reference_in_scope(ref)
+            source_label = ref.get("_row_source")
+            if source_label is not None:
+                source_label.setText(self._reference_source_text(ref))
             visibility_changed |= item.isHidden() != hidden
             item.setHidden(hidden)
             if item.isHidden() and item is self._reference_list.currentItem():
@@ -1763,10 +1782,9 @@ class SpectrumPanel(QWidget):
         }
 
     def _on_add_spectrum(self) -> None:
-        backend = self._pair_reference_backend()
-        if backend:
-            record = self._pair_record(backend)
-            if record and record.get("wavelengths") is not None and record.get("counts") is not None:
+        if self._pair_controls.andor_backend:
+            for backend in self._pair_keep_backends():
+                record = self._pair_record(backend)
                 _, _, files, manifest = self._pair_result
                 settings = {
                     **(record.get("settings") or {}),
@@ -1801,14 +1819,20 @@ class SpectrumPanel(QWidget):
             return {}
         return self._pair_result[1].get(backend, {})
 
+    def _pair_keep_backends(self):
+        """Detectors of the latest pair result that have a keepable spectrum."""
+        andor = self._pair_controls.andor_backend
+        if not andor:
+            return []
+        return [backend for backend in ("lightfield", andor)
+                if self._pair_record(backend).get("wavelengths") is not None
+                and self._pair_record(backend).get("counts") is not None]
+
     def _refresh_pair_keep(self):
-        backend = self._pair_reference_backend()
-        if backend:
-            record = self._pair_record(backend)
+        if self._pair_controls.andor_backend:
             self._add_spectrum_btn.setEnabled((not self.paired_acquisition_pending
                                               or self._pending_acquisition == "pair_run")
-                                             and record.get("wavelengths") is not None
-                                             and record.get("counts") is not None)
+                                             and bool(self._pair_keep_backends()))
 
     def _on_normalize_references(self, enabled: bool) -> None:
         self._normalize_references = bool(enabled)
@@ -1928,10 +1952,10 @@ class SpectrumPanel(QWidget):
         self._spec_plot.set_references_visible(visibility)
         plot = self._pair_reference_plot()
         if plot is not None:
-            plot.set_references_visible(paired_visibility)
-            if self._pair_display.showing_overlay:
-                target = dict(self._pair_display.plots(self._pair_controls.andor_backend))[self._pair_reference_backend()]
-                target.set_references_visible(paired_visibility)
+            # Both detectors are in scope: route each ref to its own plot/overlay.
+            for ref in self._references:
+                if ref["id"] in paired_visibility:
+                    self._update_reference_visibility(ref)
             self._pair_fit_btn.setEnabled(plot._fit_visible_btn.isEnabled())
         quick = getattr(self, "_quick_reference_list", None)
         if quick is not None:
@@ -1994,9 +2018,7 @@ class SpectrumPanel(QWidget):
                     status_label.setText("saved" if ref["saved"] else "unsaved")
                 source_label = ref.get("_row_source")
                 if source_label is not None:
-                    source = ref.get("setup_key") or ref.get("reference_backend")
-                    labels = {**PAIR_LABELS, "lightfield": "LightField / PIXIS", "winspec_ingaas": "WinSpec InGaAs"}
-                    source_label.setText(labels.get(source, source or "Imported / unassigned"))
+                    source_label.setText(self._reference_source_text(ref))
                 swatch = ref.get("_row_swatch")
                 if swatch is not None:
                     swatch.setStyleSheet(f"background-color: {ref['color']}; border: 1px solid #777;")
@@ -3079,7 +3101,7 @@ class SpectrumPanel(QWidget):
             "metadata_path": None,
             "save_error": None,
         }
-        if self._reference_in_scope(ref):
+        if self._reference_in_target(ref):
             plot = self._pair_reference_plot()
             if plot is not None and not plot._wl.size and not self._pair_display.showing_overlay:
                 plot.set_axis_unit(ref["axis_unit"])
