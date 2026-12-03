@@ -157,6 +157,135 @@ def assert_no_capture_events(run):
         "capture_started", "capture_completed", "capture_failed"}]
 
 
+@pytest.mark.parametrize("explicit_recipe", [False, True])
+def test_local_ingaas_saves_native_pixels_at_each_gate_point(tmp_path, monkeypatch, explicit_recipe):
+    recipes = [{"Measurement setup": "winspec_ingaas"}] if explicit_recipe else None
+    test = build_worker(tmp_path, monkeypatch, points=3, recipes=recipes)
+    test.detector.backend = "lightfield" if explicit_recipe else "winspec_ingaas"
+    test.detector.scan_axis_unit = "nm" if explicit_recipe else "pixel"
+    test.detector.local_winusb_active = not explicit_recipe
+    configure = test.detector.configure_for_acquisition
+
+    def configure_pixel_recipe(*, stop_event=None, **settings):
+        assert stop_event is (None if explicit_recipe else test.stop)
+        return configure(**settings)
+
+    test.detector.configure_for_acquisition = configure_pixel_recipe
+    prepare = test.detector.prepare_scan_condition
+
+    def prepare_pixel_recipe(*args):
+        assert args[0] == "winspec_ingaas"
+        assert args[-1] is test.stop
+        test.detector.scan_axis_unit = "pixel"
+        test.detector.local_winusb_active = True
+        return prepare(*args)
+
+    test.detector.prepare_scan_condition = prepare_pixel_recipe
+    pixels = np.arange(1, 513, dtype=float)
+    acquired_points = []
+
+    def acquire():
+        point = len(acquired_points) + 1
+        recorder = test.detector.setup._metadata_recorder
+        capture = recorder.begin(test.detector.read_metadata_snapshot(), 1, "measurement")
+        recorder.finish(capture, dimensions={"width": 512, "height": 1},
+                        frame_observation={"native_capture": {"request_id": f"native-{point}"}})
+        acquired_points.append(point)
+        return pixels, pixels + point
+
+    test.detector.adapter.acquire = acquire
+    payloads = []
+    test.worker._preview_event = threading.Event()
+    test.worker._preview_event.set()
+    test.worker.acquisition_ready.connect(payloads.append)
+
+    test.worker.run()
+
+    assert test.finished[-1][0], test.finished
+    assert acquired_points == [1, 2, 3]
+    assert [payload["axis_unit"] for payload in payloads] == ["pixel"] * 3
+    np.testing.assert_array_equal(payloads[-1]["wavelengths"], pixels)
+    path = Path(payloads[-1]["csv_path"])
+    with path.open(newline="", encoding="utf-8") as handle:
+        header, *rows = csv.reader(handle)
+    assert header[-512:] == [f"pixel_{i}" for i in range(1, 513)]
+    assert [float(row[-1]) for row in rows] == [513, 514, 515]
+    loaded = panel.load_last_dual_gate_acquisition(path)
+    assert loaded["axis_unit"] == "pixel"
+    np.testing.assert_array_equal(loaded["data"], pixels + 3)
+    viewer = panel.DualGateSpectrumViewer()
+    viewer.set_acquisition(loaded)
+    assert viewer._plot.getAxis("bottom").labelText == "Detector pixel"
+    viewer.deleteLater()
+    started = next(event for event in file_events(test.run) if event["event"] == "file_started")
+    assert started["context"]["axis_unit"] == "pixel"
+    captures = [event for event in journal(test.run) if event["event"] == "capture_started"]
+    assert [event["context"]["point_index"] for event in captures] == acquired_points
+    assert all(event["context"]["axis_unit"] == "pixel" for event in captures)
+    receipts = [event for event in journal(test.run) if event["event"] == "capture_completed"]
+    assert [event["frame_observation"]["native_capture"]["request_id"] for event in receipts] == [
+        "native-1", "native-2", "native-3"]
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_local_stop_distinguishes_cancelled_capture_from_failure(tmp_path, monkeypatch, cancelled):
+    test = build_worker(tmp_path, monkeypatch, points=2)
+    test.detector.backend = "winspec_ingaas"
+    test.detector.scan_axis_unit = "pixel"
+    test.detector.local_winusb_active = True
+    configure = test.detector.configure_for_acquisition
+    test.detector.configure_for_acquisition = lambda *, stop_event, **settings: configure(**settings)
+    pixels = np.arange(1, 513, dtype=float)
+    points = iter((1, 2))
+
+    def acquire():
+        if next(points) == 1:
+            return pixels, pixels
+        test.stop.set()
+        if cancelled:
+            raise panel.LocalWinUSBScanCancelled("Local acquisition cancelled")
+        raise RuntimeError("Native capture receipt mismatch")
+
+    test.detector.adapter.acquire = acquire
+
+    test.worker.run()
+
+    assert ("stopped by user" if cancelled else "receipt mismatch") in test.finished[-1][1].lower()
+    assert file_events(test.run)[-1]["event"] == ("file_stopped" if cancelled else "file_failed")
+    assert file_events(test.run)[-1]["completed_points"] == 1
+
+
+def test_local_ingaas_switches_between_native_and_calibrated_gate_files(tmp_path, monkeypatch):
+    recipes = [{"Center Wavelength (nm)": center} for center in (720, 750)]
+    test = build_worker(tmp_path, monkeypatch, points=2, recipes=recipes)
+    test.detector.backend = "winspec_ingaas"
+    test.detector.local_winusb_active = True
+    test.detector.scan_axis_unit = "nm"
+    configure = test.detector.configure_for_acquisition
+    pixels = np.arange(1, 513, dtype=float)
+
+    def prepare(*, stop_event, **settings):
+        assert stop_event is test.stop
+        test.detector.scan_axis_unit = "pixel" if settings["center_nm"] == 720 else "nm"
+        return configure(**settings)
+
+    def acquire():
+        if test.detector.scan_axis_unit == "pixel":
+            return pixels.copy(), pixels.copy()
+        return np.array([749., 750., 751.]), np.array([1., 2., 3.])
+
+    test.detector.configure_for_acquisition = prepare
+    test.detector.adapter.acquire = acquire
+    test.worker.run()
+
+    assert test.finished[-1][0], test.finished
+    paths = sorted(tmp_path.rglob("*.csv"))
+    assert len(paths) == 2
+    assert [panel.load_last_dual_gate_acquisition(path)["axis_unit"] for path in paths] == ["pixel", "nm"]
+    started = [event for event in file_events(test.run) if event["event"] == "file_started"]
+    assert [event["context"]["axis_unit"] for event in started] == ["pixel", "nm"]
+
+
 def test_one_file_persists_full_precision_before_first_capture_and_summary_after_close(tmp_path, monkeypatch):
     closed_paths = set()
 

@@ -99,6 +99,8 @@ class _MFF101Worker(QObject):
                     raise RuntimeError("Connected MFF101 does not match the configured serial number.")
                 target = value['position']
                 self._position = self._adapter.get_position()
+                if value.get('verify_only') and self._position != target:
+                    raise RuntimeError(f'MFF101 changed from required position {target}; preview stopped.')
                 if self._position != target:
                     if stop is not None and stop.is_set():
                         raise RuntimeError("Setup routing stopped.")
@@ -228,7 +230,7 @@ class MFF101Controller(QObject):
             self.error.emit(str(exc))
             return False
 
-    def ensure_setup_position(self, backend, use_mock=False, stop_event=None):
+    def ensure_setup_position(self, backend, use_mock=False, stop_event=None, *, verify_only=False):
         """Blocking preflight for acquisition workers; no GUI dispatch needed.
 
         Wait for any accepted manual operation, then verify the actual position.
@@ -242,6 +244,7 @@ class MFF101Controller(QObject):
             return
         request['done'] = threading.Event()
         request['stop'] = stop_event
+        request['verify_only'] = verify_only
         deadline = time.monotonic() + 10
         while True:
             if stop_event is not None and stop_event.is_set():

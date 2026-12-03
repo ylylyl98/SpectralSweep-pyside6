@@ -1,8 +1,46 @@
-# Local WinUSB InGaAs: experimental manual acquisition
+# Local WinUSB InGaAs acquisition
 
 The Windows 64-bit SpectralSweep app can acquire from the tested ST133/InGaAs
-through a private 32-bit process. XP and the WinSpec GUI are not involved.
-LightField continues to own the spectrograph and output route.
+through a private 32-bit process. The local backend acquires the InGaAs
+detector frames, and LightField controls the spectrograph's center wavelength,
+grating, and output route.
+
+### Exposure and gain on the bound v9 controller
+
+The OMA V:512 uses the side exit on this station. In Spectrum, **Acquire 1D**
+returns one spectrum. **Run 1D** updates the plot with successive completed
+spectra until **Stop**. A matching wavelength calibration provides the axis
+in nm. Dark subtraction is optional.
+
+The v9 runtime accepts single-frame integration requests from **0.020 ms to
+4,294,967.295 ms** in **0.001 ms** increments. The ST133 timer quantizes the
+request. Exported native metadata records the requested time, the vendor
+driver's readback and the programmed timer. Multiply `exposure_timer_ticks_100ns`
+by 0.0001 to obtain milliseconds. Spectrum also shows the programmed time in
+the acquisition details. For example, a 5,000 ms request programs 4,992 ms.
+The upper endpoint comes from the native request field. Offline tests
+exercise that setting without a full-duration exposure.
+
+With Local WinUSB InGaAs selected, choose **Settings → Instruments → InGaAs
+gain**. **Low (X1)** and **High (GAMMA)** correspond to WinSpec gain values
+1 and 3. High matches this station's original configuration. Changing the
+selection applies to the next acquisition or scan recipe. **Save config to
+disk** remembers it for subsequent launches. Both driver gain getters and
+the completed USB head-configuration word are checked before exposure.
+Each raw frame carries the gain evidence with the exposure evidence.
+
+On this station, detector-only tests returned five 512-pixel frames. The
+0.5 ms and 10,000 ms requests programmed 0.4992 ms and 9,984 ms respectively.
+The short frame contained zero counts throughout, and seven pixels saturated
+in the long frame. At a fixed 100 ms, High → Low → High produced maximum
+counts of 2,486 → 4 → 2,474 with matching gain readbacks. Each session
+closed normally. The count values describe the lamp and detector conditions
+of that test.
+
+The private v9 transfer bundle is `ST133-InGaAs-Win11-x64-v9-microseconds.zip`.
+Installation and selection use the same steps as other portable releases,
+with `--version v9` and `use-runtime v9`. Acquisition and temperature
+readout use the same selected runtime.
 
 For moving the same detector/controller to another Windows 11 x64 PC, use the
 [portable v6 installation guide](st133-new-pc-setup.md). The v5 instructions
@@ -22,15 +60,15 @@ initialization. Each
 frame still requires its own START, STOP, USB drain, joined workers and verified
 transport bytes before publication. Disconnect closes the native session and
 verifies destruction and process exit. Empty idle sessions remain connected.
-Applying settings does not start the camera. Each capture needs Apply (the
-Spectrum buttons do this automatically).
+Applying settings prepares the detector. The Spectrum buttons apply the
+recipe before each manual capture. A measurement scan applies the recipe
+before acquiring a separate spectrum at each point.
 
-Temperature is **unverified**. No Celsius conversion, lock status, cooling
-control or passed temperature guard is claimed. The existing XP temperature
-guard is unchanged. The UI and saved metadata identify this experimental mode.
-Continuous acquisition, 2D frames, automated scans and wavelength
-calibration are unavailable. Data uses pixel positions 1–512. Existing XP
-calibrations are not automatically reassigned to the local detector identity.
+The v7 runtime supports both acquisition and idle temperature readout through
+the selected local binding. Cooler settings are managed separately.
+Single-detector measurement pages can request one 512-pixel spectrum per point.
+Spectrum can repeat verified 1D acquisitions when the connected runtime
+advertises preview support. The local detector provides 512 × 1 frames.
 
 ## Installation on the tested computer
 
@@ -61,14 +99,86 @@ Each rebuilt candidate needs a matching reviewed manifest before installation.
 
 1. Release the ST133 USB device from the XP VM so Windows owns it with WinUSB.
 2. Start the updated SpectralSweep app. Select the InGaAs + LightField setup.
-3. In the connection settings, choose **Local WinUSB — manual acquisition
-   (experimental)** under **InGaAs acquisition**. The XP address is disabled.
+3. In the connection settings, choose **Local WinUSB — 1D acquisition
+   (experimental)** under **InGaAs acquisition**. The XP address field is used
+   by the XP backends.
 4. Connect the required devices and load the correct spectrograph experiment
    in the existing LightField session. Check the physical InGaAs output route.
 5. In Spectrum, select the center wavelength, exposure and accumulation count,
    then **Acquire 1D**. Use **Save current…** to export the mean spectrum, all raw
    subframes and their metadata. The initial recipe remains 100 ms / 1 exposure.
    Legacy helpers continue to expose only their fixed 100 ms / 1-frame controls.
+
+Reusable Local WinUSB runtimes also support **Spectrum → Run 1D**. The initial
+Apply configures the active setup. Each subsequent spectrum verifies the same
+optical settings, submits a separate capture, and waits for its result before
+requesting another. Changing the verified route stops preview. **Stop** cancels
+the current request, retains the last completed spectrum for **Save current…**,
+and keeps the detector busy until native cleanup finishes. Unsaved native data
+remain available subject to the bounded cache. Preview stops before acquiring
+another frame when that cache reaches capacity.
+
+For a point-by-point measurement, use the active InGaAs detector in Dual Gate,
+2D Sweep, Motion Sweep, or MCD. BFP supports **Bin all**. Each requested point
+has its own exposure or accumulation batch. The software checks acquisition
+receipts and optical readbacks. Physical frame freshness across changing
+experimental conditions still needs a controlled dark/bright test on the
+measurement station.
+
+### Wavelength calibration
+
+Use the WinSpec InGaAs wavelength calibration page with the local detector
+connected. A saved calibration applies when the live detector and optical
+settings match its recorded setup, including the grating and output route.
+Fixed calibration applies at its validated center and across its fitted pixel
+range. Broad calibration applies within the independently validated center
+intervals and pixel coverage. The broad workflow targets 900–1700 nm and
+uses the portions it validates.
+
+An imported SP-500i grating model computes the wavelength of each of the
+512 native detector pixels at the actual center readback within its supported
+center intervals. The calibration details give the RMS and maximum measured
+line residuals in nm. Each interval and its measured pixel coverage are
+available in the model. Spectrum and scan acquisition use the same model for
+the matching detector, spectrometer, grating and exit.
+
+For a calibrated 1D acquisition, **Save Current** writes the wavelength
+and its original intensity as `wavelength_nm,intensity_counts`. The
+companion experiment metadata retains the model and the raw detector frame.
+Wide scan CSVs use the calibrated wavelength values as spectral column names.
+
+Applicable calibrations produce wavelength coordinates in nm for the covered
+bins. With no matching calibration for the current setup and center, spectra
+use native detector pixels 1–512. Wide CSVs label those columns `pixel_1`
+through `pixel_512`. XP calibration records retain their XP detector identity.
+
+### Temperature readout with v7
+
+The v7 temperature readout uses the same bound ST133 and the same USB owner
+as acquisition. A manual **Read temperature** can initialize an idle controller
+at its default 100 ms setting without triggering an exposure. Automatic polls
+use an already-open idle session and pause for measurements. Cooling and
+setpoint writes are outside this readout.
+
+**Unlocked** can provide a controller estimate in °C. **Locked** reports the
+controller's lock flag. For the recognized type-10 controller, the locked
+display also shows the factory default in the controller EEPROM (entry 0x2038).
+It has no readback of the current cooling target or the actual locked temperature.
+**Range endpoint** means that the conversion reached
+the edge of its nominal range. The latter two states do not have an independent
+temperature value. In the earlier room-temperature test, eleven zero readings
+mapped to −25 °C. That value was the upper endpoint. Numerical accuracy still
+requires an independent temperature reference under the actual cooling conditions.
+
+Install the verified private bundle and select it once while the controller is
+idle. The GUI and the temperature command both follow that selection. The
+temperature command closes its session after one read.
+
+```powershell
+.\.venv-pyside6-313\Scripts\python.exe -m tools.winspec.migrate_winusb install --version v7 --zip C:\Transfer\ST133-InGaAs-Win11-x64-v7-temperature.zip
+.\.venv-pyside6-313\Scripts\python.exe -m tools.winspec.migrate_winusb use-runtime v7
+.\.venv-pyside6-313\Scripts\python.exe -m tools.winspec.migrate_winusb temperature
+```
 
 The default acquisition backend remains XP WinSpec; selecting Local WinUSB is
 explicit. Source changes do not update an already-running Python process.
@@ -78,7 +188,9 @@ Finish any active measurement before restarting the app to load this release.
 
 Abort cancels publication of the current spectrum, including the entire pending
 accumulation. No partial average is published, and unacknowledged subframes
-remain protected. The persistent helper completes
+remain protected. In v9 the bridge can signal cancellation during a long
+integration. The helper confirms STOP, USB drain and worker completion
+before releasing the device. In earlier releases the persistent helper completes
 its own native STOP/drain and the bridge requests session close; Abort is not
 an immediate hardware Stop. Reconnect explicitly after cancellation or failure.
 The process is never killed and acquisition is never retried automatically.
@@ -129,9 +241,9 @@ lifecycle and observer are separately tested. Original single-frame diagnostic
 manifests and receipts remain unchanged.
 
 Automated tests cover raw-data and lifecycle rejection, cancellation, owner
-retention, fixed settings, scan restrictions, backend selection, and pixel/CSV
-provenance. Temperature control, arbitrary exposures, hardware-triggered abort,
-continuous acquisition and long scans require further native validation.
+retention, recipe checks, point-by-point acquisition, backend selection, and
+spectral export provenance. Controlled optical freshness through long scans,
+temperature control, and hardware-triggered abort require native validation.
 
 Validation on the tested computer, October 13, 2026:
 
@@ -189,8 +301,8 @@ The persistent release now performs identity/configuration once per connection.
 Offline validation includes multiple changing frames, consumer-unlock/rearm
 races, short/stale/error/disconnected transfers, late native errors, atomic
 receipt publication, EOF/truncated commands, cancellation and retained ownership.
-Physical exposure freshness and long-duration continuous acquisition still need
-separate validation before enabling continuous acquisition.
+This historical run did not establish physical exposure freshness or
+long-duration preview throughput.
 
 ### Persistent-session measurement
 

@@ -1,8 +1,11 @@
 """Setup selection must reach the configured optical path before acquisition."""
 import threading
 
+import numpy as np
 import pytest
 
+from controllers.lf6_controller import LF6Controller, LightFieldLifecycleState
+from controllers.mff101_controller import MFF101RoutingError
 from tests.test_mff101_control import Device, wait_for
 from tests.test_mff101_control import app  # noqa: F401
 from utils.config import AppConfig, MFF101Config, cfg
@@ -145,6 +148,78 @@ def test_disabled_and_mock_selection_never_open_hardware(app, routing):
     cfg.mff101.auto_route = False
     assert ctrl.route_for_setup('andor_si')
     assert device.calls == []
+
+
+def test_preview_checks_wrong_flipper_without_moving_it(app, routing):
+    ctrl, device = routing
+    with pytest.raises(MFF101RoutingError, match='changed from required position 2'):
+        ctrl.ensure_setup_position('winspec_ingaas', verify_only=True)
+    wait_for(app, lambda: not ctrl.is_busy)
+    assert moves(device) == [] and device.position == 1
+    ctrl.ensure_setup_position('winspec_ingaas')
+    wait_for(app, lambda: not ctrl.is_busy)
+    assert moves(device) == [('move', 2)]
+    ctrl.ensure_setup_position('winspec_ingaas', verify_only=True)
+    wait_for(app, lambda: not ctrl.is_busy)
+    assert moves(device) == [('move', 2)]
+
+
+def test_local_preview_controller_applies_once_and_checks_the_flipper_during_frames(app, routing):
+    flipper, device = routing
+    calls = []
+
+    class Setup:
+        identity = {'backend': 'winspec_ingaas', 'acquisition_backend': 'winusb_local', 'max_accumulations': 100}
+        is_ready = True
+        is_busy = False
+        last_calibration_context = None
+
+        def configure_for_acquisition(self, **settings):
+            calls.append(('configure', settings['exposure_ms']))
+            return settings
+
+        def acquire_preview_frame(self, event):
+            calls.append(('preview', event))
+            return np.arange(1., 513.), np.zeros(512)
+
+        def invalidate_wavelengths(self):
+            pass
+
+        def calibration_wavelengths(self, **_options):
+            return np.arange(1., 513.)
+
+        def read_metadata_snapshot(self):
+            return {'observed': {'last_frame': {}}}
+
+    controller = LF6Controller()
+    setup = Setup()
+    controller.set_flipper_controller(flipper)
+    worker = controller._worker
+    worker._setup = worker._adapter = setup
+    worker._backend = 'winspec_ingaas'
+    worker._identity = setup.identity
+    worker._state = LightFieldLifecycleState.READY
+    stop = threading.Event()
+    applied, spectra, failures = [], [], []
+    controller.settings_applied.connect(lambda: applied.append(True))
+    controller.spectrum_ready.connect(lambda *data: spectra.append(data))
+    controller.error.connect(failures.append)
+    try:
+        controller.prepare_local_preview(exposure_ms=100, center_nm=900, accumulations=1, stop_event=stop)
+        wait_for(app, lambda: applied or failures)
+        assert not failures
+        controller.acquire_local_preview_frame(stop)
+        wait_for(app, lambda: spectra or failures)
+        assert len(spectra) == 1 and calls == [('configure', 100.), ('preview', stop)]
+        device.position = 1
+        controller.acquire_local_preview_frame(stop)
+        wait_for(app, lambda: failures and not controller.local_preview_draining)
+        assert 'changed from required position' in failures[-1]
+        assert len(calls) == 2 and moves(device) == [('move', 2)]
+    finally:
+        controller.finish_local_preview(stop)
+        wait_for(app, lambda: not controller.local_preview_draining)
+        controller.shutdown()
 
 
 def test_reversed_mapping_does_not_parse_descriptive_names(app, routing):

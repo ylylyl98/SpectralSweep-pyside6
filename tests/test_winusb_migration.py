@@ -3,6 +3,7 @@ import hashlib
 import importlib
 import json
 from pathlib import Path
+import uuid
 import zipfile
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 def migration_fixture(tmp_path, monkeypatch):
     from app.devices import winusb_binding as binding
     module = importlib.import_module('tools.winspec.migrate_winusb')
+    monkeypatch.setattr(module, 'MUTEX', 'Local\\SpectralSweep-test-' + uuid.uuid4().hex)
     source = tmp_path / 'source'
     source.mkdir()
     (source / 'helper.exe').write_bytes(b'fixture helper')
@@ -43,6 +45,101 @@ def test_bundle_round_trip_is_verified_and_preserves_older_installation(tmp_path
     with pytest.raises(RuntimeError):
         module.install_bundle(archive, state)
     assert (installed / 'helper.exe').read_bytes() == b'changed'
+
+
+@pytest.mark.parametrize('version', ['v7', 'v8', 'v9'])
+def test_temperature_candidate_installs_separately_and_switching_keeps_same_detector(tmp_path, monkeypatch, version):
+    from app.devices import winusb_binding as binding
+    module, source, archive, state = migration_fixture(tmp_path, monkeypatch)
+    instance = r'USB\VID_0BD7&PID_A010\9&NEWPC&0&3'
+    module.create_bundle(source, archive)
+    stable = module.install_bundle(archive, state)
+    binding.save_binding(state, instance)
+    (source / 'helper.exe').write_bytes(b'temperature helper')
+    temperature_release = binding.portable_release()
+    temperature_release['runtime_files']['helper.exe'] = hashlib.sha256(b'temperature helper').hexdigest()
+    temperature_release.update(runtime_directory='runtime-v7-temperature', temperature_protocol=1, release='temperature fixture')
+    if version == 'v8':
+        temperature_release.update(runtime_directory='runtime-v8-long-exposure', recipe_protocol=1,
+                                   long_exposure_protocol=1, exposure_min_ms=10, exposure_max_ms=5000)
+    if version == 'v9':
+        temperature_release.update(runtime_directory='runtime-v9-microseconds', recipe_protocol=1,
+                                   long_exposure_protocol=2, exposure_min_us=20,
+                                   exposure_max_us=2**32-1, exposure_step_us=1, gain_protocol=1)
+        malformed_older_manifest = tmp_path / 'unselected-v8.json'
+        malformed_older_manifest.write_text('not a JSON document')
+        monkeypatch.setattr(binding, 'LONG_EXPOSURE_MANIFEST', malformed_older_manifest)
+    manifest = tmp_path / 'temperature-release.json'
+    manifest.write_text(json.dumps(temperature_release))
+    manifest_attribute = {'v7': 'TEMPERATURE_MANIFEST', 'v8': 'LONG_EXPOSURE_MANIFEST', 'v9': 'MICROSECOND_MANIFEST'}
+    monkeypatch.setattr(binding, manifest_attribute[version], manifest)
+    transfer = tmp_path / 'temperature.zip'
+    module.create_bundle(source, transfer, version)
+    with pytest.raises(RuntimeError, match='manifest'):
+        module.install_bundle(transfer, state)
+    candidate = module.install_bundle(transfer, state, version)
+    assert candidate != stable
+    from app.devices.winusb_persistent import PersistentCaptureBridge
+    previous = PersistentCaptureBridge(state_dir=state)
+    assert previous.runtime_dir == stable and not previous.supports_temperature_readout
+    with pytest.raises(RuntimeError, match='does not support'):
+        previous.read_temperature(start_session=True)
+    assert binding.select_release(state, {})['runtime_directory'] == stable.name
+    claim = state / 'active.json'
+    claim.write_text('{}')
+    with pytest.raises(RuntimeError, match='owner'):
+        module.use_runtime(state, version)
+    claim.unlink()
+    assert module.use_runtime(state, version)['device_instance'] == instance
+    assert binding.select_release(state, {})['runtime_directory'] == candidate.name
+    current = PersistentCaptureBridge(state_dir=state)
+    assert current.runtime_dir == candidate and current.supports_temperature_readout
+    assert current._release['device_instance'] == instance
+    if version == 'v8':
+        assert current.recipe_capabilities['exposure_max_ms'] == 5000
+    if version == 'v9':
+        assert current.recipe_capabilities['exposure_min_ms'] == .020
+        assert current.recipe_capabilities['exposure_max_ms'] == 4294967.295
+        assert current.recipe_capabilities['exposure_step_ms'] == .001
+        assert current.recipe_capabilities['integer_exposure'] is False
+    module.use_runtime(state, 'v6')
+    assert binding.select_release(state, {})['runtime_directory'] == stable.name
+    (candidate / 'helper.exe').write_bytes(b'other')
+    with pytest.raises(RuntimeError):
+        module.use_runtime(state, version)
+    assert binding.select_release(state, {})['runtime_directory'] == stable.name
+
+
+@pytest.mark.parametrize('failure', [None, 'bad receipt', 'native shutdown error'])
+@pytest.mark.parametrize('recipe_protocol', [None, 2])
+def test_explicit_temperature_command_uses_no_capture_and_always_closes(tmp_path, monkeypatch, failure, recipe_protocol):
+    from unittest.mock import Mock
+    from app.devices import winusb_persistent
+    from tools.winspec import migrate_winusb
+    from utils.config import cfg
+    result = {'session_id': 'test-session', 'request_id': 'test-request',
+              'state': 'range_endpoint', 'temperature_c': None}
+    bridge = Mock(spec=['read_temperature', 'close', '_fault', 'recipe_capabilities'])
+    bridge.recipe_capabilities = {'long_exposure_protocol': 2} if recipe_protocol else None
+    monkeypatch.setattr(cfg.lf6, 'local_winusb_controller_gain', 1)
+    bridge._fault = 'native shutdown error' if failure == 'native shutdown error' else None
+    bridge.read_temperature.return_value = result
+    if failure == 'bad receipt':
+        bridge.read_temperature.side_effect = RuntimeError(failure)
+    monkeypatch.setattr(migrate_winusb, 'check', lambda state_dir: {})
+    constructor = Mock(return_value=bridge)
+    monkeypatch.setattr(winusb_persistent, 'PersistentCaptureBridge', constructor)
+    if failure:
+        with pytest.raises(RuntimeError, match=failure):
+            migrate_winusb.read_temperature(tmp_path)
+    else:
+        data = migrate_winusb.read_temperature(tmp_path)
+        assert data['state'] == 'range_endpoint' and data['controller_estimate_c'] is None
+        assert data['physical_temperature_verified'] is False
+    options = {'controller_gain': 1} if recipe_protocol else {}
+    bridge.read_temperature.assert_called_once_with(start_session=True, **options)
+    bridge.close.assert_called_once()
+    constructor.assert_called_once_with(state_dir=tmp_path)
 
 
 @pytest.mark.parametrize('name,content', [

@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 from utils.mcd_common import build_mcd2100_filename, resolve_gate_conditions
+from utils.spectral_axis import spectrum_column_headers, validate_pixel_spectrum
+from app.devices.winusb_ingaas import LocalWinUSBScanCancelled
 from app.engine.magnet_preparation import MagnetPreparation, MagnetPreparationCancelled
 from app.engine.mcd_metadata import condition_metadata_summary
 from app.engine.mcd_point_pairing import field_points, FieldStability, validate_pair_fields
@@ -266,7 +268,8 @@ class DiscreteMCD2100Worker:
             raise RuntimeError("optical wavelengths must be finite and non-empty")
         return values
 
-    def _acquire(self, target: float, angle: float) -> tuple[list[Any], list[float], str]:
+    def _acquire(self, target: float, angle: float, expected_axis: list[float],
+                 axis_unit: str) -> tuple[list[Any], list[float], str]:
         self._check_cancelled()
         before = self._read_snapshot()
         field_before, _ = self._snapshot_values(before)
@@ -276,6 +279,8 @@ class DiscreteMCD2100Worker:
         if not isinstance(acquired, tuple) or len(acquired) != 3:
             raise RuntimeError("optical acquire must return wavelengths, counts, measured angle")
         wavelengths, counts, measured_angle = acquired
+        if axis_unit == "pixel":
+            validate_pixel_spectrum(expected_axis, wavelengths, counts)
         wavelengths = [float(v) for v in wavelengths]
         counts = [float(v) for v in counts]
         if not counts or len(wavelengths) != len(counts) or any(not math.isfinite(v) for v in counts + wavelengths):
@@ -322,10 +327,11 @@ class DiscreteMCD2100Worker:
         outcome, error, cleanup_error = WorkflowOutcome.COMPLETED, None, None
         try:
             wavelengths = self._prepare_wavelengths()
+            axis_unit = getattr(self.optical, "axis_unit", "nm")
+            metadata["axis_unit"] = axis_unit
             with csv_path.open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.writer(stream)
-                # Wavelength columns use four decimals on every page.
-                writer.writerow(MCD2100_SCALAR_FIELDS + [f"{value:.4f}" for value in wavelengths])
+                writer.writerow(MCD2100_SCALAR_FIELDS + spectrum_column_headers(wavelengths, axis_unit))
                 stream.flush()
                 for target in self.targets:
                     self._check_cancelled()
@@ -334,7 +340,7 @@ class DiscreteMCD2100Worker:
                     self._execute_handle(self.controller.start_field_control_async())
                     self._wait_stable(target)
                     for angle in self.angles:
-                        row, counts, _acquisition_id = self._acquire(target, angle)
+                        row, counts, _acquisition_id = self._acquire(target, angle, wavelengths, axis_unit)
                         writer.writerow(row + counts)
                         stream.flush()
                         metadata["spectra_written"] += 1
@@ -443,6 +449,8 @@ class MCD2100Worker:
     ) -> None:
         self.controller = controller
         self.optical = optical
+        self._axis_unit = "nm"
+        self._local_winusb = False
         self.start_field_t = float(start_field_t)
         self.stop_field_t = float(stop_field_t)
         self.angles = [float(v) for v in angles_deg]
@@ -581,7 +589,7 @@ class MCD2100Worker:
         if callable(self._spectrum_cb):
             self._spectrum_cb(list(wavelengths), list(counts), str(label), float(field_t))
         if callable(self._spectrum_event_cb) and event is not None:
-            self._spectrum_event_cb(dict(event))
+            self._spectrum_event_cb(dict(event, axis_unit=self._axis_unit))
 
     def _validate_inputs(self) -> None:
         values = (self.start_field_t, self.stop_field_t, self.gate_ratio,
@@ -987,7 +995,10 @@ class MCD2100Worker:
     def _capture_point(self, angle, acquisition_id, measured_angle, field_before, condition_index, leg, **scalars):
         pair = self._station_pair
         if pair is None:
-            return _optical_acquire(self.optical, angle, str(angle), self.stop_event, acquisition_id)
+            try:
+                return _optical_acquire(self.optical, angle, str(angle), self.stop_event, acquisition_id)
+            except LocalWinUSBScanCancelled as exc:
+                raise MCD2100Cancelled(str(exc)) from exc
         try:
             axis, counts = pair.capture(acquisition_id, self.stop_event, dict(
                 condition_index=condition_index, leg=leg, requested_angle_deg=angle,
@@ -1008,18 +1019,20 @@ class MCD2100Worker:
             self.vbias_v = float(condition.get("vbias_v", 0.0))
         configure_fn = getattr(self.optical, "configure", None)
         if configure and callable(configure_fn):
+            detector = "Local InGaAs" if self._local_winusb else "LightField"
             ensure_optical = getattr(self.optical, "ensure_ready", None)
             if callable(ensure_optical):
-                self._emit_phase("LightField: Initializing")
+                self._emit_phase(f"{detector}: Initializing")
                 ensure_optical()
             # Complete optical readiness/configuration before any magnet or SMU
             # mutation can begin. This is the MCD2100 preflight boundary.
-            self._emit_phase("Configuring LightField")
+            self._emit_phase(f"Configuring {detector}")
+            options = {"stop_event": self.stop_event} if self._local_winusb else {}
             applied["lightfield"] = _jsonable(configure_fn(
                 center_nm=self.lf_center_nm, exposure_ms=self.lf_exposure_ms,
-                frames=self.lf_frames,
+                frames=self.lf_frames, **options,
             ))
-            self._emit_log("LightField configuration complete")
+            self._emit_log(f"{detector} configuration complete")
         apply_gates = getattr(self.optical, "apply_gates", None)
         if apply_gate and self.apply_voltages and callable(apply_gates):
             self._emit_phase(
@@ -1175,6 +1188,8 @@ class MCD2100Worker:
                                                pair_id=pair_id, field_target_T=point)
                 timestamp_end = _utc_now()
                 raw_wavelengths, raw_counts, measured_angle = acquired
+                if self._axis_unit == "pixel":
+                    validate_pixel_spectrum(wavelengths, raw_wavelengths, raw_counts)
                 raw_wavelengths = [float(v) for v in raw_wavelengths]
                 if self._station_pair:
                     wavelengths = raw_wavelengths
@@ -1211,7 +1226,17 @@ class MCD2100Worker:
                 metadata["spectra_written"] += 1
                 pair["spectra"].append({"acquisition_id": acquisition_id, "angle": angle,
                                         "field_before_t": before, "field_after_t": after})
-                self._emit_spectrum(wavelengths, counts, "AB"[angle_index], after if after is not None else before)
+                label = "AB"[angle_index]
+                field = after if after is not None else before
+                self._emit_spectrum(wavelengths, counts, label, field, event={
+                    "label": label, "wavelengths": list(wavelengths), "counts": list(counts),
+                    "requested_angle_deg": float(angle), "measured_angle_deg": measured_angle,
+                    "acquisition_id": acquisition_id, "pair_id": pair_id, "field_target_t": point,
+                    "B0_T": before, "B1_T": field, "Bmid_T": (before + field) / 2.0,
+                    "gate_index": condition_index, "gate_count": condition_count,
+                    "direction": direction, "file_path": metadata.get("current_file_path"),
+                    "total_spectra": int(metadata["spectra_written"]),
+                })
                 if self.metadata_run is not None:
                     self.metadata_run.record_observation(
                         {"spectrum_index": metadata["spectra_written"], "acquisition_id": acquisition_id,
@@ -1363,7 +1388,7 @@ class MCD2100Worker:
                 try:
                     acquired = self._capture_point(angle, acquisition_id, measured_angle, b0, condition_index, leg)
                 except BaseException as exc:
-                    if self.stop_event.is_set() and self._station_pair is None:
+                    if not self._local_winusb and self.stop_event.is_set() and self._station_pair is None:
                         raise MCD2100Cancelled(
                             "measurement cancelled during optical acquisition"
                         ) from exc
@@ -1375,8 +1400,10 @@ class MCD2100Worker:
                 # acquisition id; write the row that references them, then let
                 # the next cancellation check end the run.
                 if not isinstance(acquired, tuple) or len(acquired) != 3:
-                    raise RuntimeError("optical acquire must return wavelengths, counts, measured angle")
+                    raise RuntimeError("optical acquire must return the spectral axis, counts, and measured angle")
                 raw_wavelengths, raw_counts, reported_angle = acquired
+                if self._axis_unit == "pixel":
+                    validate_pixel_spectrum(wavelengths, raw_wavelengths, raw_counts)
                 row_wavelengths = [float(v) for v in raw_wavelengths]
                 if self._station_pair:
                     wavelengths = row_wavelengths
@@ -1619,15 +1646,22 @@ class MCD2100Worker:
                     "magnet readiness was lost after temperature stabilization"
                 )
             self._optics_entered = True
-            metadata["setup_applied"] = self._apply_setup(
-                configure=True, apply_gate=False
-            )
+            paired = self._station_pair
+            self._local_winusb = not paired and bool(getattr(self.optical, "local_winusb_active", False))
+            try:
+                metadata["setup_applied"] = self._apply_setup(configure=True, apply_gate=False)
+            except LocalWinUSBScanCancelled as exc:
+                raise MCD2100Cancelled(str(exc)) from exc
+            wavelengths = self._prepare_wavelengths()
+            self._axis_unit = "nm" if paired else getattr(self.optical, "axis_unit", "nm")
+            if not paired:
+                metadata["axis_unit"] = self._axis_unit
+                metadata["setup_applied"]["axis_unit"] = self._axis_unit
             if self.metadata_run is not None and isinstance(metadata.get("setup_applied"), Mapping):
                 self.metadata_run.update_applied({"mcd2100": metadata["setup_applied"]})
-            wavelengths = self._prepare_wavelengths()
-            spectral_headers = ["point_id"] if self._station_pair else [f"{value:.4f}" for value in wavelengths]
-            self._emit_log("Dual detector axes will be recorded at each capture." if self._station_pair
-                           else f"Optical wavelength axis prepared: {len(wavelengths)} pixel(s)")
+            spectral_headers = ["point_id"] if paired else spectrum_column_headers(wavelengths, self._axis_unit)
+            self._emit_log("Dual detector axes will be recorded at each capture." if paired
+                           else f"Spectral axis prepared: {len(wavelengths)} points ({self._axis_unit})")
             if not self.conditions:
                 gate_setup = self._apply_setup(
                     configure=False, apply_gate=True,
@@ -1743,6 +1777,8 @@ class MCD2100Worker:
                         "spectra_written": 0, "file_status": "partial", "complete": False,
                     }
                     metadata["batch_file_paths"].append(str(batch_path))
+                    if not paired:
+                        detail["axis_unit"] = self._axis_unit
                     metadata["file_details"].append(detail)
                     metadata["current_file_detail"] = detail
                     metadata["current_file_path"] = str(batch_path)
@@ -1898,9 +1934,12 @@ class MCD2100Worker:
                 except Exception:
                     pass
         csv_paths = metadata.get("batch_file_paths") or [str(csv_path)]
+        file_details = list(metadata.get("file_details", []))
+        if not file_details and "axis_unit" in metadata:
+            file_details.append({"path": str(csv_path), "axis_unit": metadata["axis_unit"]})
         return {"status": outcome.value, "error": error, "cleanup_error": cleanup_error,
                 "csv_path": str(csv_paths[0]), "csv_paths": list(csv_paths),
-                "file_details": list(metadata.get("file_details", [])),
+                "file_details": file_details,
                 "metadata_path": str(metadata_path),
                 "spectra_written": metadata["spectra_written"],
                 "completed_legs": metadata["completed_legs"]}

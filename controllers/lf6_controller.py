@@ -102,6 +102,13 @@ class _LF6Worker(QObject):
     sensor_preflight_finished = Signal(object)
     station_pair_finished = Signal(object)
     center_wavelength_actual = Signal(float)  # verified spectrograph readback, nm
+    exposure_identities_ready = Signal(object)
+
+    def _publish_exposure_identities(self):
+        identities = {backend: dict(entry[2]) for backend, entry in self._parked.items()}
+        if self._setup is not None:
+            identities[self._backend] = dict(self._identity)
+        self.exposure_identities_ready.emit(identities)
 
     def _report_actual_center(self, data) -> None:
         """Publish a center readback so every center input can follow the hardware."""
@@ -223,12 +230,13 @@ class _LF6Worker(QObject):
                     else self._parked[backend][2] if backend in self._parked else None)
         return bool(fallback) if identity is None else str(identity.get('backend', '')).startswith('mock_')
 
-    def ensure_light_path(self, backend=None, use_mock=False, stop_event=None):
+    def ensure_light_path(self, backend=None, use_mock=False, stop_event=None, *, verify_only=False):
         self._require_capture_access()
         backend = backend or self._backend
         if self.flipper is not None and cfg.lf6.station_id != PAIRED_STATION_ID:
+            options = {'verify_only': True} if verify_only else {}
             self.flipper.ensure_setup_position(
-                backend, self.setup_uses_mock(backend, use_mock), stop_event=stop_event)
+                backend, self.setup_uses_mock(backend, use_mock), stop_event=stop_event, **options)
 
     @property
     def connected_backends(self):
@@ -283,6 +291,7 @@ class _LF6Worker(QObject):
         self._backend = backend
         self._transition(LightFieldLifecycleState.READY)
         if notify:
+            self._publish_exposure_identities()
             self.connected.emit(self._experiments)
         if snapshot is not None and notify:
             self.spectrograph_status_ready.emit(snapshot)
@@ -290,18 +299,24 @@ class _LF6Worker(QObject):
     @Slot(object)
     def prepare_scan_condition(self, request):
         """Scan-owned, serialized setup change; measurement locks stay held."""
+        from app.devices.winusb_ingaas import LocalWinUSBScanCancelled
+        backend = request['backend']
+        local = (backend == 'winspec_ingaas' and backend in self.connected_backends
+                 and self._session(backend)[2].get('acquisition_backend') == 'winusb_local')
+        stopped = LocalWinUSBScanCancelled if local else RuntimeError
         try:
             self._require_capture_access()
             if request['stop'].is_set():
-                raise RuntimeError('Optical sequence stopped')
+                raise stopped('Optical sequence stopped')
             if not self.temperature_monitor_paused.is_set() or self.is_busy:
                 raise RuntimeError('Setup selection requires an idle detector under measurement ownership')
-            backend = request['backend']
             if backend not in self.connected_backends:
                 raise RuntimeError(f'Please connect {backend} before starting the optical sequence')
+            if getattr(self._scan_adapter, 'identity', {}).get('acquisition_backend') == 'winusb_local':
+                self._scan_adapter.invalidate_preparation()
             self.ensure_light_path(backend, stop_event=request['stop'])
             if request['stop'].is_set():
-                raise RuntimeError('Optical sequence stopped')
+                raise stopped('Optical sequence stopped')
             self._scan_adapter = None
             if backend != self._backend:
                 previous = self._backend
@@ -323,7 +338,8 @@ class _LF6Worker(QObject):
             with center_write_context(self._setup, source='scan recipe', backend=backend):
                 if backend == 'winspec_ingaas':
                     self._report_actual_center(adapter.configure_for_acquisition(
-                        center_nm=request['center'], exposure_ms=request['exposure'], frames=frames))
+                        center_nm=request['center'], exposure_ms=request['exposure'], frames=frames,
+                        stop_event=request['stop']))
                 else:
                     self.configure_for_acquisition(center_nm=request['center'], exposure_ms=request['exposure'], frames=frames)
             if request['reduction'] == 'average':
@@ -335,6 +351,8 @@ class _LF6Worker(QObject):
                 adapter = AveragedScanAdapter(adapter, request['frames'], request['stop'])
             self._scan_adapter = adapter
             request['result'] = adapter
+        except LocalWinUSBScanCancelled as exc:
+            request['error'] = exc
         except Exception as exc:
             error = RuntimeError(
                 f"Setup preparation failed (requested_setup={request.get('backend')}, "
@@ -366,7 +384,7 @@ class _LF6Worker(QObject):
             return
         if backend == "winspec_ingaas":
             if use_mock:
-                self.error.emit("WinSpec uses the XP bridge; uncheck Use mock and connect LightField first")
+                self.error.emit("Uncheck Use mock and connect LightField to use the InGaAs detector on the shared spectrograph")
                 return
             if "lightfield" not in self.connected_backends:
                 self.error.emit("Connect LightField first, load its spectrograph experiment, then select WinSpec InGaAs")
@@ -525,6 +543,7 @@ class _LF6Worker(QObject):
 
             self._transition(LightFieldLifecycleState.READY)
             self._experiments = experiments
+            self._publish_exposure_identities()
             self.connected.emit(experiments)
             if route_snapshot is not None:
                 self.spectrograph_status_ready.emit(route_snapshot)
@@ -570,6 +589,7 @@ class _LF6Worker(QObject):
         self._adapter = None
         self._identity = {}
         self._transition(LightFieldLifecycleState.DISCONNECTED)
+        self._publish_exposure_identities()
         self.disconnected.emit()
         return True
 
@@ -832,19 +852,35 @@ class _LF6Worker(QObject):
 
     @Slot(object)
     def acquire_single(self, stop_event=None) -> None:
+        self._acquire_spectrum(stop_event)
+
+    @Slot(object, object)
+    def acquire_local_preview_frame(self, stop_event, preview_stop) -> None:
+        self._acquire_spectrum(stop_event, preview_stop=preview_stop)
+
+    def _acquire_spectrum(self, stop_event, *, preview_stop=None) -> None:
         try:
-            if stop_event is not None and stop_event.is_set():
+            if ((stop_event is not None and stop_event.is_set())
+                    or (preview_stop is not None and preview_stop.is_set())):
                 return
             if self._adapter is None:
                 raise RuntimeError("Spectrometer not connected.")
             self._require_spectrum_access()
-            self.ensure_light_path(stop_event=stop_event)
+            if preview_stop is None:
+                self.ensure_light_path(stop_event=stop_event)
             if stop_event is not None and stop_event.is_set():
                 return
             sensor = self._spectrum_sensor_mode("1d", stop_event)
             if stop_event is not None and stop_event.is_set():
                 return
-            wl, cts = self._adapter.acquire()
+            if preview_stop is None:
+                wl, cts = self._adapter.acquire()
+            else:
+                if self._identity.get('acquisition_backend') != 'winusb_local':
+                    raise RuntimeError('Local WinUSB preview lost its detector connection')
+                self.ensure_light_path(stop_event=preview_stop, verify_only=True)
+                wl, cts = self._setup.acquire_preview_frame(preview_stop)
+                self.ensure_light_path(stop_event=preview_stop, verify_only=True)
             if stop_event is not None and stop_event.is_set():
                 return
             readback = None
@@ -868,7 +904,11 @@ class _LF6Worker(QObject):
                         'signal_emitted_unix': time.time()}}
             self._emit_acquisition_result(stop_event, {"spectrum": (wl, cts), "readback": readback})
         except Exception as exc:
-            self._emit_acquisition_result(stop_event, {"error": f"Spectrometer acquire failed: {exc}"})
+            if (preview_stop is not None and preview_stop.is_set()
+                    and 'cleanup/ownership unresolved' in str(exc)):
+                self.error.emit(f'Local WinUSB preview stopped with unresolved native cleanup: {exc}')
+            else:
+                self._emit_acquisition_result(stop_event, {"error": f"Spectrometer acquire failed: {exc}"})
         finally:
             self.acquisition_finished.emit(stop_event)
 
@@ -924,14 +964,18 @@ class _LF6Worker(QObject):
             self.error.emit(f"Detector temperature read failed: {exc}")
 
     @Slot(int)
-    def read_temperature_snapshot(self, generation: int) -> None:
+    @Slot(int, bool)
+    def read_temperature_snapshot(self, generation: int, start_local_session: bool = False) -> None:
         # Recheck after queueing: a measurement may have started meanwhile.
         result = None
         try:
             if not self.capture_status and not self.temperature_monitor_paused.is_set() and not self.is_busy:
                 method = getattr(self._setup, "get_temperature_snapshot", None)
                 if callable(method):
-                    result = method()
+                    if start_local_session and self._identity.get('acquisition_backend') == 'winusb_local':
+                        result = method(start_session=True)
+                    else:
+                        result = method()
                 for backend, session in self._parked.items():
                     if self.temperature_monitor_paused.is_set() or self.is_busy:
                         break
@@ -1102,9 +1146,11 @@ class LF6Controller(QObject):
     _disconnect_requested = Signal()
     _apply_requested = Signal(float, float, int)
     _acquire_requested = Signal(object)
+    _local_preview_frame_requested = Signal(object, object)
     _acquire_2d_requested = Signal(object)
     _temperature_requested = Signal()
     _temperature_snapshot_requested = Signal(int)
+    _manual_temperature_snapshot_requested = Signal(int, bool)
     _scan_prepare_requested = Signal(object)
     _cooler_requested = Signal(bool)
     _andor_status_requested = Signal()
@@ -1128,12 +1174,14 @@ class LF6Controller(QObject):
         self._acquisition_requests = 0
         self._acquisition_cancellations: set[threading.Event] = set()
         self._acquisition_abort_error = None
+        self._local_preview_owner = None
         self._sensor_preflight_requests = set()
         self._station_pair = None
         self._closing = False
         self._flipper_busy = False
         self._temperature_pause_sources: set[str] = set()
         self._last_temperature_monitor_state = None
+        self._exposure_identities = {}
         self._temperature_timer = QTimer(self)
         self._temperature_timer.setInterval(2000)
         self._temperature_timer.timeout.connect(self.poll_temperature)
@@ -1148,6 +1196,7 @@ class LF6Controller(QObject):
         # wire worker → controller signals (queued across thread boundary)
         self._worker.connected.connect(self._on_backend_connected)
         self._worker.disconnected.connect(self._on_backend_disconnected)
+        self._worker.exposure_identities_ready.connect(self._set_exposure_identities)
         self._worker.error.connect(self.error)
         self._worker.error.connect(self._clear_pending_operations)
         self._worker.settings_applied.connect(self._clear_pending_operations)
@@ -1177,9 +1226,11 @@ class LF6Controller(QObject):
         self._disconnect_requested.connect(self._worker.disconnect_instrument)
         self._apply_requested.connect(self._worker.apply_settings)
         self._acquire_requested.connect(self._worker.acquire_single)
+        self._local_preview_frame_requested.connect(self._worker.acquire_local_preview_frame)
         self._acquire_2d_requested.connect(self._worker.acquire_2d)
         self._temperature_requested.connect(self._worker.read_temperature)
         self._temperature_snapshot_requested.connect(self._worker.read_temperature_snapshot)
+        self._manual_temperature_snapshot_requested.connect(self._worker.read_temperature_snapshot)
         self._scan_prepare_requested.connect(self._worker.prepare_scan_condition)
         self._cooler_requested.connect(self._worker.set_cooler)
         self._andor_status_requested.connect(self._worker.refresh_andor_status)
@@ -1372,6 +1423,33 @@ class LF6Controller(QObject):
         center_nm: float,
         accumulations: int,
     ) -> None:
+        if self._local_preview_owner is not None:
+            self.error.emit('Stop the Local WinUSB preview before applying a different recipe.')
+            return
+        self._queue_spectrum_settings(exposure_ms, center_nm, accumulations)
+
+    @property
+    def local_preview_supported(self):
+        return self.local_winusb_active and bool(self.identity.get('max_accumulations'))
+
+    @property
+    def local_preview_draining(self):
+        return bool(self._settings_pending or self._acquisition_requests)
+
+    def prepare_local_preview(self, *, exposure_ms, center_nm, accumulations, stop_event):
+        if (self._closing or not self.local_preview_supported or self._local_preview_owner is not None
+                or self.local_preview_draining):
+            self.error.emit('Local WinUSB preview requires an idle reusable detector.')
+            return
+        self._local_preview_owner = stop_event
+        self._queue_spectrum_settings(exposure_ms, center_nm, accumulations)
+
+    def finish_local_preview(self, stop_event):
+        stop_event.set()
+        if self._local_preview_owner is stop_event:
+            self._local_preview_owner = None
+
+    def _queue_spectrum_settings(self, exposure_ms, center_nm, accumulations):
         if self.spectrum_actions_blocked:
             self.error.emit(_SPECTRUM_OWNERSHIP_ERROR)
             return
@@ -1408,12 +1486,18 @@ class LF6Controller(QObject):
         """Wait for the existing shared LightField connection to become usable."""
         self._worker.ensure_ready.__func__(self._worker, **kwargs)
 
-    def configure_for_acquisition(self, *, center_nm, exposure_ms, frames):
+    def configure_for_acquisition(self, *, center_nm, exposure_ms, frames, stop_event=None):
         """Shared LightField preflight used by every acquisition tab."""
         if self.backend == "winspec_ingaas":
-            self.ensure_light_path()
-            result = self.adapter.configure_for_acquisition(
-                center_nm=center_nm, exposure_ms=exposure_ms, frames=frames)
+            adapter = self.adapter
+            if self.local_winusb_active:
+                adapter.invalidate_preparation()
+                if stop_event is not None and stop_event.is_set():
+                    from app.devices.winusb_ingaas import LocalWinUSBScanCancelled
+                    raise LocalWinUSBScanCancelled("Local acquisition cancelled")
+            self._worker.ensure_light_path(stop_event=stop_event)
+            result = adapter.configure_for_acquisition(
+                center_nm=center_nm, exposure_ms=exposure_ms, frames=frames, stop_event=stop_event)
             self._worker._report_actual_center(result)
             return result
         return self._worker.configure_for_acquisition.__func__(
@@ -1436,6 +1520,10 @@ class LF6Controller(QObject):
         if 'error' in request:
             raise request['error']
         if stop_event.is_set():
+            if getattr(request['result'], 'identity', {}).get('acquisition_backend') == 'winusb_local':
+                from app.devices.winusb_ingaas import LocalWinUSBScanCancelled
+                request['result'].invalidate_preparation()
+                raise LocalWinUSBScanCancelled('Optical sequence stopped')
             raise RuntimeError('Optical sequence stopped')
         return request['result']
 
@@ -1540,14 +1628,28 @@ class LF6Controller(QObject):
         self.set_temperature_monitor_paused("paired_spectra", False)
 
     def acquire_single(self) -> None:
+        self._queue_single_spectrum()
+
+    def acquire_local_preview_frame(self, stop_event):
+        if stop_event.is_set() or self._local_preview_owner is not stop_event:
+            return
+        self._queue_single_spectrum(preview_stop=stop_event)
+
+    def _queue_single_spectrum(self, *, preview_stop=None):
         if self.spectrum_actions_blocked:
             self.error.emit(_SPECTRUM_OWNERSHIP_ERROR)
+            return
+        if preview_stop is None and self._local_preview_owner is not None:
+            self.error.emit('Stop the Local WinUSB preview before acquiring a separate spectrum.')
             return
         stop_event = threading.Event()
         self._acquisition_cancellations.add(stop_event)
         self._acquisition_requests = len(self._acquisition_cancellations)
         self.set_temperature_monitor_paused("acquisition", True)
-        self._acquire_requested.emit(stop_event)
+        if preview_stop is None:
+            self._acquire_requested.emit(stop_event)
+        else:
+            self._local_preview_frame_requested.emit(stop_event, preview_stop)
 
     def acquire_2d(self) -> None:
         if self.spectrum_actions_blocked:
@@ -1629,7 +1731,7 @@ class LF6Controller(QObject):
         self.switching_lock_changed.emit(self.switching_locked)
 
     @Slot()
-    def poll_temperature(self) -> None:
+    def poll_temperature(self, *, start_local_session: bool = False) -> None:
         if self.sensor_preflight_pending or self.capture_status:
             return
         active_detector = self.is_connected and self.identity.get("backend") in {"andor_sdk2", "winspec_ingaas"}
@@ -1642,7 +1744,10 @@ class LF6Controller(QObject):
         if self._temperature_pending:
             return
         self._temperature_pending = True
-        self._temperature_snapshot_requested.emit(self._temperature_generation)
+        if start_local_session and self.local_winusb_active:
+            self._manual_temperature_snapshot_requested.emit(self._temperature_generation, True)
+        else:
+            self._temperature_snapshot_requested.emit(self._temperature_generation)
 
     @Slot(object)
     def _on_temperature_snapshot(self, result) -> None:
@@ -1674,6 +1779,8 @@ class LF6Controller(QObject):
     def abort_acquisition(self) -> bool:
         """Cancel pending requests even when the detector cannot confirm Stop."""
         self._acquisition_abort_error = None
+        if self._local_preview_owner is not None:
+            self._local_preview_owner.set()
         if self._station_pair is not None:
             self._station_pair["stop"].set()
             return True
@@ -1752,6 +1859,14 @@ class LF6Controller(QObject):
     def identity(self) -> dict:
         return self._worker.identity
 
+    @Slot(object)
+    def _set_exposure_identities(self, identities):
+        self._exposure_identities = identities
+
+    def measurement_backend_identity(self, backend):
+        """Read connection-time capabilities without querying the device or SDK."""
+        return dict(self._exposure_identities.get(backend, {}))
+
     @property
     def is_ready(self) -> bool:
         return (self._station_pair is None and not self.sensor_preflight_pending
@@ -1774,6 +1889,17 @@ class LF6Controller(QObject):
     def center_wavelength_write_stats(self):
         setup = self._worker.setup
         return dict(getattr(setup, "center_wavelength_write_stats", {}) or {})
+
+    @property
+    def local_winusb_active(self):
+        return (self.backend == 'winspec_ingaas'
+                and getattr(self.setup, 'identity', {}).get('acquisition_backend') == 'winusb_local')
+
+    @property
+    def scan_axis_unit(self):
+        if self.backend == 'winspec_ingaas' and self.adapter is not None:
+            return self.adapter.axis_unit
+        return 'nm'
 
     @property
     def adapter(self):
@@ -1802,6 +1928,8 @@ class LF6Controller(QObject):
         if self.acquisition_in_progress or self.sensor_preflight_pending:
             raise RuntimeError("LightField acquisition is still active; application must remain open.")
         self._closing = True
+        if self._local_preview_owner is not None:
+            self.finish_local_preview(self._local_preview_owner)
         self._capture_timer.stop()
         self._temperature_timer.stop()
         self._worker.temperature_monitor_paused.set()

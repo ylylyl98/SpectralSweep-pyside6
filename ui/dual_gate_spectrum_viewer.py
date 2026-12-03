@@ -100,12 +100,10 @@ class DualGateSpectrumViewer(QWidget):
             value = payload.get(key)
             if value is not None:
                 voltage_bits.append(f"{label}={float(value):g} V")
+        axis_label, axis_unit = ("Detector pixel", "") if payload.get("axis_unit") == "pixel" else ("Wavelength", "nm")
         if data.ndim == 1:
             self._stack.setCurrentWidget(self._plot)
-            if payload.get("axis_unit") == "pixel":
-                self._plot.setLabel("bottom", "Detector pixel", units="")
-            else:
-                self._plot.setLabel("bottom", "Wavelength", units="nm")
+            self._plot.setLabel("bottom", axis_label, units=axis_unit)
             self._curve.setData(wl, shown)
             detector = PAIR_LABELS.get(payload.get("measurement_setup"))
             if detector:
@@ -113,6 +111,7 @@ class DualGateSpectrumViewer(QWidget):
             self._info.setText(point_text + " | ".join(voltage_bits + [f"1D spectrum: {data.size} points"]))
         else:
             self._stack.setCurrentWidget(self._image)
+            self._image.view.setLabel("bottom", axis_label, units=axis_unit)
             self._image.setImage(shown.T, autoLevels=True, autoRange=True)
             y = np.asarray(payload.get("y_pixels", np.arange(data.shape[0])), dtype=float)
             if wl.size and y.size:

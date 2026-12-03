@@ -158,6 +158,117 @@ def _params(out_path: Path) -> dict:
     }
 
 
+@pytest.mark.parametrize("reduction", [None, "device", "average"])
+def test_local_ingaas_maps_export_native_pixels(tmp_path, reduction):
+    from app.devices.scan_average import AveragedScanAdapter
+
+    class NativeDetector(_FakeSpectrometer):
+        pixels = np.arange(1, 513, dtype=float)
+
+        def calibration_wavelengths(self, force=False):
+            return self.pixels.copy()
+
+        def get_wavelength_calibration(self):
+            pytest.fail("Local WinUSB must use its native pixel axis")
+
+        def bind_metadata_run(self, run):
+            pass
+
+        def acquire(self):
+            self.acquire_count += 1
+            return self.pixels.copy(), self.pixels + self.acquire_count
+
+    class Controller(_FakeLF6Controller):
+        connected_backends = ("lightfield", "winspec_ingaas")
+
+        def __init__(self):
+            super().__init__()
+            self.backend = "lightfield" if reduction else "winspec_ingaas"
+            self.native = NativeDetector()
+            if reduction is None:
+                self.adapter = self.setup = self.native
+
+        @property
+        def scan_axis_unit(self):
+            return "pixel" if self.backend == "winspec_ingaas" else "nm"
+
+        @property
+        def local_winusb_active(self):
+            return self.backend == "winspec_ingaas"
+
+        def configure_for_acquisition(self, *, stop_event=None, **settings):
+            assert stop_event is (worker._stop if reduction is None else None)
+            return super().configure_for_acquisition(**settings)
+
+        def prepare_scan_condition(self, backend, center, exposure, frames, mode, stop):
+            assert backend == "winspec_ingaas"
+            assert stop is worker._stop
+            self.backend = backend
+            self.adapter = self.setup = self.native
+            self.configure_for_acquisition(center_nm=center, exposure_ms=exposure, frames=frames)
+            return AveragedScanAdapter(self.native, frames, stop) if mode == "average" else self.native
+
+    smu, detector = _FakeSMUController(), Controller()
+    params = _params(tmp_path)
+    params["optical_conditions"] = params["optical_conditions"][:1]
+    if reduction:
+        params["optical_conditions"][0].update(backend="winspec_ingaas", reduction=reduction)
+    run = ExperimentMetadataService(tmp_path, tmp_path / "history.sqlite").begin(
+        "gate_map_2d", "device", output_dir=tmp_path, settings=params)
+
+    worker = _MegaSweepWorker(params, smu, detector, run)
+    worker._run_sweep(params)
+
+    assert detector.native.acquire_count == (4 if reduction == "average" else 2)
+    path = next(tmp_path.glob("*.csv"))
+    with path.open(newline="", encoding="utf-8") as handle:
+        header, *rows = csv.reader(handle)
+    assert header[-512:] == [f"pixel_{i}" for i in range(1, 513)]
+    assert [float(row[-1]) for row in rows] == ([513.5, 515.5] if reduction == "average" else [513, 514])
+    meta = path.with_suffix(".meta.txt")
+    description = meta.read_text(encoding="utf-8")
+    assert "# Spectral_axis_unit: pixel" in description
+    assert "# Wavelength_calibration: uncalibrated" in description
+    assert "Wavelength_start_nm" not in description
+    state = run.reconstruct_compatibility_state(meta.name)
+    assert state["params"]["axis_unit"] == "pixel"
+    assert state["detector_pixels"] == detector.native.pixels.tolist()
+    assert "wavelengths" not in state
+
+
+def test_local_ingaas_switches_between_native_and_calibrated_maps(tmp_path):
+    params = _params(tmp_path)
+    detector = _FakeLF6Controller()
+    detector.local_winusb_active = True
+    detector.scan_axis_unit = "nm"
+    configure = detector.configure_for_acquisition
+    acquire_calibrated = detector.adapter.acquire
+    pixels = np.arange(1, 513, dtype=float)
+
+    def prepare(*, stop_event, **settings):
+        assert stop_event is worker._stop
+        detector.scan_axis_unit = "pixel" if settings["center_nm"] == 720 else "nm"
+        return configure(**settings)
+
+    def acquire():
+        if detector.scan_axis_unit == "pixel":
+            return pixels.copy(), pixels.copy()
+        return acquire_calibrated()
+
+    detector.configure_for_acquisition = prepare
+    detector.adapter.calibration_wavelengths = lambda: pixels.copy()
+    detector.adapter.acquire = acquire
+    worker = _MegaSweepWorker(params, _FakeSMUController(), detector)
+    worker._run_sweep(params)
+
+    for fragment, expected in (("720", "pixel_512"), ("750", "751.0000")):
+        path = next(path for path in tmp_path.glob("*.csv") if fragment in path.name)
+        with path.open(newline="", encoding="utf-8") as handle:
+            header, *rows = csv.reader(handle)
+        assert header[-1] == expected
+        assert len(rows) == 2
+
+
 @pytest.mark.parametrize("partial", [False, True])
 def test_station_pair_map_writes_both_sides_of_each_held_point(tmp_path, partial):
     app = QApplication.instance() or QApplication([])

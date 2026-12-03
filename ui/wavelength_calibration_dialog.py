@@ -15,6 +15,17 @@ from ui.plot_factory import create_plot
 
 REFERENCE = Path(__file__).resolve().parents[1]/'calibrations/ingaas-2026-09-26/LightField-SourceSpectra.xml'
 
+
+def grating_model_details(record):
+    if record.get('kind') not in ('physical_grating_model', 'sp500i_physical_grating_model'):
+        return ''
+    domains = record.get('center_intervals_nm') or ([record['center_range']] if record.get('center_range') else [])
+    if not domains or record.get('rms_nm') is None or record.get('max_check_error_nm') is None:
+        return ''
+    ranges = ', '.join(f'{lo:g}–{hi:g}' for lo, hi in domains)
+    return (f'512-pixel wavelength model · centers {ranges} nm · '
+            f'check RMS {record["rms_nm"]:.4f} nm · max {record["max_check_error_nm"]:.4f} nm')
+
 class WavelengthCalibrationDialog(QDialog):
     capture_requested = Signal()
     broad_capture_requested = Signal(float)
@@ -26,16 +37,17 @@ class WavelengthCalibrationDialog(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle('WinSpec InGaAs — Wavelength Calibration')
+        self.setWindowTitle('InGaAs — Wavelength Calibration')
         self.resize(1000,800)
         self.frame=None
         self.lines=[]
+        self._detector_identity = {}
         layout=QVBoxLayout(self)
-        note=QLabel('WinSpec only · fixed grating / center / exit · PIXIS calibration is unchanged.\n'
-                    'Assign known reference lines explicitly. Use ≥3 Fit + ≥1 Check lines for linear; ≥4 Fit + ≥1 Check for quadratic.\n'
-                    'Only the fitted pixel interval will display nm; pixels outside it are not extrapolated.')
+        note=QLabel('For a fixed-center calibration, assign ≥3 Fit + ≥1 Check reference lines for a linear fit, '
+                    'or ≥4 Fit + ≥1 Check for a quadratic fit. The fitted pixel interval displays in nm.\n'
+                    'An imported SP-500i grating model supplies a wavelength for all 512 pixels at supported center settings.')
         note.setWordWrap(True); layout.addWidget(note)
-        self.context_label=QLabel('Acquire a WinSpec lamp spectrum first.'); self.context_label.setWordWrap(True)
+        self.context_label=QLabel('Acquire an InGaAs lamp spectrum first.'); self.context_label.setWordWrap(True)
         layout.addWidget(self.context_label)
         self.source_confirm=QCheckBox('Ne/Ar lamp is on; same physical InGaAs detector and mounting as this setup profile')
         layout.addWidget(self.source_confirm)
@@ -67,7 +79,10 @@ class WavelengthCalibrationDialog(QDialog):
         self.history.addItem('Saved WinSpec calibrations (read-only history)')
         for record in reversed(cfg.lf6.winspec_wavelength_calibrations):
             context=record.get('context',{})
-            self.history.addItem(f"{record.get('created_utc','')} | {context.get('grating','')} | {context.get('center_nm','')} nm | {context.get('output_port','')} | RMS {record.get('rms_nm',0):.4f} nm")
+            details = grating_model_details(record)
+            if not details:
+                details = f"{context.get('center_nm','')} nm | RMS {record.get('rms_nm',0):.4f} nm"
+            self.history.addItem(f"{record.get('created_utc','')} | {context.get('grating','')} | {context.get('output_port','')} | {details}")
         layout.addWidget(self.history)
         self.result=QLabel('No calibration fitted.'); self.result.setWordWrap(True); layout.addWidget(self.result)
         fit=QPushButton('Fit and validate'); fit.clicked.connect(self.fit)
@@ -92,9 +107,9 @@ class WavelengthCalibrationDialog(QDialog):
             scroll.setWidget(content); self.steps.addTab(scroll, title)
             page_layouts.append(flow)
         prepare, review, results = page_layouts
-        note.setText('WinSpec InGaAs wavelength calibration\n'
-                     'Connect WinSpec and LightField, select the grating and exit, then turn on the PI Ne/Ar lamp. '
-                     'PIXIS calibration is unchanged.')
+        note.setText('InGaAs wavelength calibration\n'
+                     'Connect the InGaAs detector through Local WinUSB or WinSpec and connect LightField for '
+                     'spectrograph control. Select the grating and exit, then turn on the PI Ne/Ar lamp.')
         prepare.addWidget(note); prepare.addWidget(self.context_label)
         self.source_confirm.setText('Ne/Ar lamp on; detector and mounting confirmed')
         prepare.addWidget(self.source_confirm)
@@ -148,6 +163,10 @@ class WavelengthCalibrationDialog(QDialog):
         simple.addWidget(title)
         description = QLabel('Connect the Ne/Ar lamp and select the InGaAs setup. The app calibrates all installed gratings and saves each result automatically.')
         description.setWordWrap(True); simple.addWidget(description)
+        self.temperature_note = QLabel()
+        self.temperature_note.setWordWrap(True)
+        simple.addWidget(self.temperature_note)
+        self.temperature_note.hide()
         simple.addWidget(self.source_confirm)
         actions = QHBoxLayout()
         capture.setText('Calibrate all gratings')
@@ -163,7 +182,7 @@ class WavelengthCalibrationDialog(QDialog):
         simple.addLayout(actions)
         self.progress_host = QVBoxLayout(); simple.addLayout(self.progress_host)
         simple.addWidget(self.result)
-        self.result.setText('Ready. Temperature: Locked or <= -100 C. Target: 900-1700 nm.')
+        self.result.setText('Ready. Target range 900–1700 nm.')
         self.advanced_toggle = QToolButton()
         self.advanced_toggle.setText('Advanced settings and manual calibration')
         self.advanced_toggle.setCheckable(True)
@@ -180,6 +199,16 @@ class WavelengthCalibrationDialog(QDialog):
         self.automatic_finished.connect(lambda ok: self.stop_button.setEnabled(False))
         self.automatic_finished.connect(lambda ok: self.result.setText('Finished. See grating results above.' if ok else 'Stopped or validation failed. Previous calibrations retained.'))
 
+    def set_detector_identity(self, identity):
+        self._detector_identity = dict(identity or {})
+        if self._detector_identity.get('acquisition_backend') == 'winusb_local':
+            temperature = 'Local WinUSB does not verify detector temperature or control cooling.'
+        elif self._detector_identity.get('backend') == 'winspec_ingaas':
+            temperature = 'Detector temperature must be Locked or at or below −100 °C.'
+        else:
+            temperature = ''
+        self.temperature_note.setText(temperature)
+        self.temperature_note.setVisible(bool(temperature))
 
     def _start_simple_calibration(self):
         self.mode.setCurrentIndex(1)
@@ -201,7 +230,7 @@ class WavelengthCalibrationDialog(QDialog):
             if not getattr(self, 'save_callback', lambda r: False)(record):
                 raise ValueError('Could not save imported calibration')
             self.record = record
-            self.result.setText('Calibration loaded and validation recomputed. It applies only to matching WinSpec optics and validated intervals.')
+            self.result.setText(grating_model_details(record) or 'Calibration loaded and validation recomputed. It applies to the recorded detector, optics and interval.')
         except Exception as exc:
             self.result.setText('Calibration not loaded: ' + str(exc))
 
@@ -212,10 +241,18 @@ class WavelengthCalibrationDialog(QDialog):
             return
         if self.mode.currentIndex() == 1:
             if self.broad_dialog is not None and (self.broad_dialog.batch_active or self.broad_dialog.sweep_active or self.broad_dialog.analysis_running):return
+            exposure = 1000.
+            if self._detector_identity.get('acquisition_backend') == 'winusb_local':
+                from app.auto_wavelength_calibration import local_winusb_exposure_range
+                try:
+                    low, high = local_winusb_exposure_range(self._detector_identity)
+                    exposure = min(max(exposure, low), high)
+                except ValueError as exc:
+                    self.result.setText(str(exc))
+                    return
             self.open_broad()
             self.broad_dialog.confirm.setChecked(True)
             self.automatic_started.emit()
-            exposure=1000.  # Automatic calibration chooses its own bounded exposure.
             self.broad_dialog.start_all_gratings(getattr(self,'gratings_provider',lambda:[])(),exposure)
         else:
             self.capture_requested.emit()
@@ -280,8 +317,10 @@ class WavelengthCalibrationDialog(QDialog):
         self.frame=copy.deepcopy(frame); self.invalidate()
         y=np.asarray(frame['counts']); self.plot.clear(); self.plot.plot(np.arange(1,513),y)
         context=frame.get('context')
+        detector = ('Local WinUSB InGaAs' if frame.get('acquisition_backend') == 'winusb_local'
+                    else 'WinSpec InGaAs')
         self.context_label.setText(
-            f"Captured center: {context['center_nm']:g} nm · Grating: {context['grating']}\nExit: {context['output_port']} · Detector: WinSpec InGaAs"
+            f"Captured center: {context['center_nm']:g} nm · Grating: {context['grating']}\nExit: {context['output_port']} · Detector: {detector}"
             if valid_context(context) else 'Live optics identity unavailable / changed during exposure. This frame cannot be calibrated.')
         broad = self.broad_dialog
         if broad is not None and (broad.batch_active or broad.sweep_active or broad.analysis_running):

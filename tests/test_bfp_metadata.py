@@ -5,13 +5,14 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import ui.bfp_panel_integrated as bfp_ui
 from ui.bfp_panel_integrated import BFPPanel, _BRCWidget, _FRCWidget, _input_identity
@@ -47,6 +48,62 @@ class BFPMetadataTests(unittest.TestCase):
         after = _input_identity(sample, "sample")
         self.assertNotEqual(before["sha256"], after["sha256"])
         self.assertEqual(before["role"], "sample")
+
+    def test_local_usb_bin_all_averages_spectra_by_pixel(self):
+        pixels = np.arange(1, 513)
+        adapter = SimpleNamespace(calibration_wavelengths=lambda: pixels,
+                                  acquire=Mock(side_effect=[(pixels, pixels + offset) for offset in (0, 2, 4)]))
+        ctrl = SimpleNamespace(is_connected=True, backend="winspec_ingaas", adapter=adapter,
+                               local_winusb_active=True, scan_axis_unit="pixel", configure_for_acquisition=Mock())
+        worker = bfp_ui._AcquireWorker(ctrl, "Bin all", 1200, 100, 1, 2, True, True)
+        output, errors = [], []
+        worker.result.connect(output.append)
+        worker.error.connect(errors.append)
+        worker.run()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(output), 1)
+        self.assertEqual(output[0].mode, "binned")
+        self.assertEqual(output[0].axis_unit, "pixel")
+        self.assertEqual(len(output[0].acquisition_ids), 2)
+        np.testing.assert_array_equal(output[0].wls, pixels)
+        np.testing.assert_array_equal(output[0].data, pixels + 3)
+
+    def test_binned_pixel_background_and_export_preserve_units(self):
+        widget = _BRCWidget()
+        self.addCleanup(widget.close)
+        sample, background = self.root / "pixels.csv", self.root / "pixel_bg.csv"
+        pixels = np.arange(1, 513)
+        save_binned_csv(sample, pixels, pixels * 2, "pixel")
+        widget._sample_edit.setText(str(sample))
+        widget._bg_edit.setText(str(self.root / "background.csv"))
+        widget.compute()
+        self.assertIn("different spectral axis units", widget._info_lbl.text())
+        save_binned_csv(background, pixels, pixels, "pixel")
+        widget._bg_edit.setText(str(background))
+        widget.compute()
+        self.assertEqual(widget._rc_processing_context["result"]["pixel"], pixels.tolist())
+        widget.save_csv()
+        exported = next(self.root.glob("pixels_*.csv"))
+        self.assertEqual(exported.read_text().splitlines()[0], "pixel,intensity")
+
+    def test_local_usb_bin_all_uses_calibrated_axis_from_preparation(self):
+        wavelength = np.linspace(1140, 1185, 450)
+        counts = np.arange(wavelength.size) + 30
+        adapter = SimpleNamespace(calibration_wavelengths=Mock(return_value=wavelength),
+                                  acquire=Mock(return_value=(wavelength.copy(), counts)))
+        ctrl = SimpleNamespace(is_connected=True, backend='winspec_ingaas', adapter=adapter,
+                               local_winusb_active=True, scan_axis_unit='pixel')
+        ctrl.configure_for_acquisition = lambda **recipe: setattr(ctrl, 'scan_axis_unit', 'nm')
+        worker = bfp_ui._AcquireWorker(ctrl, 'Bin all', 1175, 100, 1, 1, False, False)
+        records, errors = [], []
+        worker.result.connect(records.append)
+        worker.error.connect(errors.append)
+        worker.run()
+        self.assertEqual(errors, [])
+        self.assertEqual(records[0].axis_unit, 'nm')
+        np.testing.assert_array_equal(records[0].wls, wavelength)
+        np.testing.assert_array_equal(records[0].data, counts)
+        adapter.calibration_wavelengths.assert_called_once()
 
     def _sidecar(self, kind):
         paths = sorted(self.root.glob("*.experiment.metadata.json"))

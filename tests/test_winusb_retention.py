@@ -237,6 +237,21 @@ def test_panel_save_acknowledges_frozen_acquisition_only_after_metadata_success(
     monkeypatch.setattr(module(), 'default_state_dir', lambda: owner.root)
     current = session(owner)
     old = frame(owner, current, 1); newer = frame(owner, current, 2)
+    optics = {
+        'backend': 'lightfield',
+        'wavelength_nm': 899.0390363289466,
+        'grating': '[500 nm,300][2][0]',
+        'output_port': 'SideExit',
+        'grating_infos': ['[500 nm,300][2][0]', '[750 nm,600][1][0]', '[500 nm,1200][0][0]'],
+        'output_ports': ['FrontExit', 'SideExit'],
+        'route_verification': 'sdk',
+        'configured_route': 'side',
+        'output_flipper_present': False,
+        'output_port_capability': 'unreported',
+        'readback_errors': {},
+    }
+    old = {'actual_readback': {'values': {'pre_capture_optics': optics}}, **old}
+    old['native_capture']['request_context'] = {'optics_before': optics}
     panel = SpectrumPanel.__new__(SpectrumPanel)
     panel._ctrl = SimpleNamespace(identity={})
     panel._last_data_kind = 'spectrum_1d'
@@ -244,7 +259,11 @@ def test_panel_save_acknowledges_frozen_acquisition_only_after_metadata_success(
     panel._last_wavelength = np.arange(1, 513)
     panel._last_acquisition_snapshot = old
     panel._acquisition_settings_snapshot = newer
-    panel.save_current(tmp_path/'saved.csv')
+    output = panel.save_current(tmp_path/'saved.csv')
+    sidecar = output.with_name(f'{output.name}.experiment.metadata.json')
+    stored = json.loads(sidecar.read_text())
+    saved = stored['settings']['requested']['acquisition_time_snapshot']
+    assert '$ref' in saved['native_capture']['request_context']['optics_before']
     owner.before_capture(current[1])
     assert not Path(old['native_capture']['evidence_directory']).exists()
     assert Path(newer['native_capture']['evidence_directory']).exists()

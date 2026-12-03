@@ -1,10 +1,24 @@
 """Conservative Ne/Ar matching and independent broad validation; no hardware I/O."""
-import copy
 import itertools
 import re
 import numpy as np
 from scipy.signal import find_peaks
 from app.wavelength_calibration import fit_calibration, fit_broad_calibration, valid_context
+from utils.local_exposure import local_exposure
+
+
+def is_local_winusb(data):
+    if data.get('acquisition_backend') == 'winusb_local':
+        return True
+    context = data.get('context')
+    detector = context.get('detector') if isinstance(context, dict) else None
+    return isinstance(detector, dict) and detector.get('acquisition_backend') == 'winusb_local'
+
+
+def local_winusb_exposure_range(data):
+    """Use the verified installed recipe, including fixed-exposure helpers."""
+    spec = local_exposure(data)
+    return spec.minimum_ms, spec.maximum_ms
 
 
 def peaks(counts):
@@ -25,12 +39,23 @@ def exposure_retry(frame, exposure_ms, attempt, maximum_ms=10000.):
     """Bounded retries. ADC clipping check only for explicitly known uint16 data."""
     y=np.asarray(frame['counts'],dtype=float)
     if y.shape!=(512,) or not np.all(np.isfinite(y)): raise ValueError('Invalid detector frame')
+    local = is_local_winusb(frame)
+    minimum_ms = 1.
+    if local:
+        spec = local_exposure(frame)
+        minimum_ms, maximum_ms = spec.minimum_ms, spec.maximum_ms
+        if not spec.accepts(exposure_ms):
+            raise ValueError('Calibration exposure is outside the Local WinUSB recipe')
     if attempt>=4:return None
     if frame.get('winspec_datatype')==3 and y.max()>=62000:
-        return max(1.,exposure_ms/4) if exposure_ms>1 else None
+        next_ms = exposure_ms / 4
+        if local:
+            next_ms = spec.floor(next_ms)
+        return max(minimum_ms, next_ms) if exposure_ms > minimum_ms else None
     noise=max(1.,np.median(np.abs(np.diff(y)-np.median(np.diff(y))))/.6745)
     if (y.max()-np.median(y)<30*noise or len(peaks(y))<6) and exposure_ms<maximum_ms:
-        return min(maximum_ms,exposure_ms*4)
+        next_ms = min(maximum_ms, exposure_ms * 4)
+        return spec.floor(next_ms) if local else next_ms
     return None
 
 
@@ -46,8 +71,9 @@ def match_frame(frame, reference, tolerance=.2):
     cp=p[held]; train=np.delete(p,held)
     if len(cp)<2 or len(train)<4:raise ValueError('Insufficient independent peaks')
     center=float(context['center_nm'])
-    grating=str(context['grating'])
-    match=re.search(r',\s*(\d+)\s*\]',grating)
+    grating=str(context['grating']).strip()
+    match=(re.search(r',\s*(\d+)\s*\]',grating)
+           or re.fullmatch(r'(\d+)\s*(?:grooves|lines)\s*/\s*mm', grating, re.IGNORECASE))
     grooves=float(match.group(1)) if match else float(grating) if grating.isdigit() else None
     if not grooves or grooves<=0:raise ValueError('Cannot determine grating density for automatic search')
     # Broad search prior for this 512 x 50 um OMA installation; not a calibration.
@@ -101,14 +127,20 @@ def match_frame(frame, reference, tolerance=.2):
 
 
 def build_broad(frames, reference, tolerance=.2, cancelled=lambda:False, progress=lambda text:None):
-    records=[]; rejected=[]
+    anchors=[]; checks=[]; rejected=[]
     for frame in frames:
         if cancelled():raise ValueError('Calibration cancelled')
-        center=frame['context']['center_nm']; progress('Matching Ne/Ar at %g nm' % center)
-        try:records.append(match_frame(frame,reference,tolerance))
-        except ValueError as exc:rejected.append({'center_nm':center,'reason':str(exc)})
-    anchors=[r for r in records if int(round(r['context']['center_nm']))%100==0]
-    checks=[r for r in records if int(round(r['context']['center_nm']))%100==50]
+        center=float(frame['context']['center_nm']); progress('Matching Ne/Ar at %g nm' % center)
+        requested = float(frame.get('requested_center_nm', round(center)))
+        role = requested % 100
+        if role not in (0, 50):
+            continue
+        try:
+            record = match_frame(frame,reference,tolerance)
+        except ValueError as exc:
+            rejected.append({'center_nm': center, 'requested_center_nm': requested, 'reason': str(exc)})
+        else:
+            (anchors if role == 0 else checks).append(dict(record, requested_center_nm=requested))
     # Never discard a known failed check to manufacture a passing interval.
     record=fit_broad_calibration(anchors,checks,tolerance)
     record['automatic_report']={'rejected_centers':rejected,'captured_centers':[f['context']['center_nm'] for f in frames],

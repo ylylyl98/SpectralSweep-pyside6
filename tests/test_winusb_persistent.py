@@ -18,12 +18,33 @@ HELPER = r'''
 import json,sys,shutil
 from pathlib import Path
 root,session,fixture,damage=Path(sys.argv[1]),sys.argv[2],Path(sys.argv[3]),sys.argv[4]
+temperature_protocol=int(sys.argv[5])
 root.mkdir()
 for name in ('eeprom.bin','detector-eeprom.bin'): shutil.copyfile(fixture/name,root/name)
-(root/'ready.json').write_text(json.dumps(dict(protocol=1,session_id=session,initialized=True,exposure_ms=100)))
+ready=dict(protocol=1,session_id=session,initialized=True,exposure_ms=100)
+if temperature_protocol and damage!='temp-ready':ready['temperature_protocol']=temperature_protocol
+(root/'ready.json').write_text(json.dumps(ready))
 completed=0
 for line in sys.stdin:
  if line.strip()=='Q': break
+ if line.startswith('T '):
+  _,request=line.split()
+  value=dict(temperature_protocol=1,session_id=session,request_id=request,state='unlocked',
+             temperature_c=-100.,raw_words=[150]*11,status_before=5,status_after=5)
+  if damage=='temp-locked':value.update(state='locked',temperature_c=None,raw_words=[],status_before=4,status_after=None)
+  if damage=='temp-final-lock':value.update(state='locked',temperature_c=None,status_after=4)
+  if damage=='temp-endpoint':value.update(state='range_endpoint',temperature_c=None,raw_words=[9]+[0]*10)
+  if damage=='temp-low-endpoint':value.update(state='range_endpoint',temperature_c=None,raw_words=[254]*11)
+  if damage=='temp-wrong-id':value['request_id']='wrong'
+  if damage=='temp-wrong-session':value['session_id']='wrong'
+  if damage=='temp-invalid-word':value['raw_words'][-1]=65536
+  if damage=='temp-invalid-status':value['status_after']=1
+  if damage=='temp-numeric-endpoint':value.update(temperature_c=-25,raw_words=[0]*11)
+  if damage=='temp-mismatched-estimate':value.update(temperature_c=-90)
+  output=root/f'temperature-{request}.json'
+  temporary=output.with_suffix('.partial')
+  temporary.write_text(json.dumps(value));temporary.rename(output)
+  continue
  _,sequence,request=line.split();sequence=int(sequence)
  frame=root/f'frame-{sequence:06d}';frame.mkdir()
  for name in ('frame-1024.bin','data82-transport.bin'):shutil.copyfile(fixture/name,frame/name)
@@ -46,6 +67,25 @@ def module():
     return importlib.import_module('app.devices.winusb_persistent')
 
 
+def test_locked_receipt_reads_factory_default_from_verified_controller_image(tmp_path, monkeypatch):
+    import hashlib
+    import struct
+
+    owner, _ = bridge(tmp_path, monkeypatch, 'temp-locked', temperature_protocol=1)
+    image = bytearray(281)
+    struct.pack_into('>Hhh', image, 211, 0x2038, -175, 2)
+    pin = hashlib.sha256(image).hexdigest()
+    (tmp_path / 'synthetic' / 'eeprom.bin').write_bytes(image)
+    owner._release['eeprom_files'] = {**EEPROM_PINS, 'eeprom.bin': pin}
+    monkeypatch.setattr(module(), 'TYPE10_CONTROLLER_EEPROM_SHA256', pin)
+    try:
+        receipt = owner.read_temperature(start_session=True)
+        assert receipt['factory_default_c'] == -87.5
+        assert receipt['state'] == 'locked' and receipt['temperature_c'] is None
+    finally:
+        owner.close()
+
+
 def test_manifest_selects_new_runtime_without_replacing_previous_release(tmp_path, monkeypatch):
     target=module();release=target.manifest();release['runtime_directory']='runtime-v3'
     monkeypatch.setattr(target,'manifest',lambda:release)
@@ -55,22 +95,143 @@ def test_manifest_selects_new_runtime_without_replacing_previous_release(tmp_pat
     assert (old/'preserved').read_text()=='p007'
 
 
-def bridge(tmp_path, monkeypatch, damage='none'):
+def bridge(tmp_path, monkeypatch, damage='none', temperature_protocol=0):
     target = module()
     fixture = write_capture(tmp_path / 'synthetic')
     release = target.manifest(); release.update(log_protocol=0, recipe_protocol=0, eeprom_files=EEPROM_PINS)
+    if temperature_protocol:
+        release['temperature_protocol'] = temperature_protocol
     monkeypatch.setattr(target, 'manifest', lambda: release)
     script = tmp_path/'helper.py'; script.write_text(HELPER)
     processes = []; real_popen = subprocess.Popen
     def launch(command, **kwargs):
         if Path(command[0]).name != 'persistent_ingaas.exe':
             return real_popen(command, **kwargs)
-        proc = real_popen([sys.executable, str(script), command[3], command[4], str(fixture.resolve()), damage], **kwargs)
+        proc = real_popen([sys.executable, str(script), command[3], command[4], str(fixture.resolve()),
+                          damage, str(temperature_protocol)], **kwargs)
         processes.append(proc); return proc
     monkeypatch.setattr(target.subprocess, 'Popen', launch)
     monkeypatch.setattr(target, 'verify_runtime', lambda path, **kwargs: Path(path).resolve())
     monkeypatch.setattr(target, 'inspect_device', lambda: {'service': 'WINUSB', 'present': True})
     return target.PersistentCaptureBridge(runtime_dir=tmp_path, state_dir=tmp_path/'state'), processes
+
+
+@pytest.mark.parametrize('damage,state,expected', [('none', 'unlocked', -100.),
+    ('temp-locked', 'locked', None), ('temp-final-lock', 'locked', None),
+    ('temp-endpoint', 'range_endpoint', None), ('temp-low-endpoint', 'range_endpoint', None)])
+def test_temperature_reuses_current_owner_and_leaves_no_receipts(tmp_path, monkeypatch, damage, state, expected):
+    owner, processes = bridge(tmp_path, monkeypatch, damage, temperature_protocol=1)
+    try:
+        assert owner.supports_temperature_readout
+        assert owner.read_temperature() is None and not processes
+        frame, _ = owner.capture(threading.Event())
+        with owner._lock:
+            assert owner.read_temperature() is None
+        first = owner.read_temperature()
+        second = owner.read_temperature()
+        assert 'factory_default_c' not in first  # No known default layout for this fixture identity.
+        assert first['state'] == second['state'] == state
+        assert first['temperature_c'] == second['temperature_c'] == expected
+        assert first['request_id'] != second['request_id']
+        assert first['session_id'] == second['session_id'] == frame['bridge_session_id']
+        assert not list((owner._output/'native').glob('temperature-*'))
+        assert owner.is_ready and owner._sequence == 1 and len(processes) == 1
+        next_frame, _ = owner.capture(threading.Event())
+        assert next_frame['process_pid'] == frame['process_pid']
+    finally:
+        owner.close()
+
+
+def test_temperature_v6_without_opt_in_sends_no_requests(tmp_path, monkeypatch):
+    owner, processes = bridge(tmp_path, monkeypatch)
+    try:
+        assert not owner.supports_temperature_readout
+        assert owner.read_temperature() is None and not processes
+        with pytest.raises(RuntimeError, match='does not support'):
+            owner.read_temperature(start_session=True)
+        owner.capture(threading.Event())
+        assert owner.read_temperature() is None and owner.is_ready
+        assert not list((owner._output/'native').glob('temperature-*'))
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize('damage', ['temp-wrong-id', 'temp-wrong-session', 'temp-invalid-word',
+                                    'temp-invalid-status', 'temp-numeric-endpoint', 'temp-mismatched-estimate'])
+def test_invalid_temperature_receipt_stops_session_without_publishing(tmp_path, monkeypatch, damage):
+    owner, processes = bridge(tmp_path, monkeypatch, damage, temperature_protocol=1)
+    try:
+        owner.capture(threading.Event())
+        with pytest.raises(RuntimeError, match='Native temperature receipt'):
+            owner.read_temperature()
+        assert not owner.is_ready and owner.read_temperature() is None
+        assert len(processes) == 1
+    finally:
+        owner.close()
+    assert not owner._claim.exists()
+
+
+def test_temperature_manifest_requires_matching_native_handshake(tmp_path, monkeypatch):
+    owner, processes = bridge(tmp_path, monkeypatch, 'temp-ready', temperature_protocol=1)
+    with pytest.raises(RuntimeError, match='temperature handshake'):
+        owner.capture(threading.Event())
+    assert len(processes) == 1 and processes[0].poll() == 0 and owner._sequence == 0
+
+
+def test_temperature_receipt_cleanup_block_does_not_accumulate_files_or_fault_session(tmp_path, monkeypatch):
+    owner, _ = bridge(tmp_path, monkeypatch, temperature_protocol=1)
+    real_unlink = Path.unlink
+    blocked = True
+
+    def unlink(path, *args, **kwargs):
+        if blocked and path.name.startswith('temperature-'):
+            raise PermissionError('simulated reader contention')
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'unlink', unlink)
+    try:
+        owner.capture(threading.Event())
+        assert owner.read_temperature()['state'] == 'unlocked'
+        receipts = list((owner._output/'native').glob('temperature-*'))
+        assert len(receipts) == 1
+        assert owner.read_temperature() is None and owner.is_ready
+        assert list((owner._output/'native').glob('temperature-*')) == receipts
+        blocked = False
+        assert owner.read_temperature()['state'] == 'unlocked'
+        assert not list((owner._output/'native').glob('temperature-*'))
+    finally:
+        owner.close()
+
+
+def test_explicit_temperature_diagnostic_opens_idle_session_without_capture(tmp_path, monkeypatch):
+    owner, processes = bridge(tmp_path, monkeypatch, temperature_protocol=1)
+    try:
+        with owner._lock:
+            with pytest.raises(RuntimeError, match='busy'):
+                owner.read_temperature(start_session=True)
+        assert owner.read_temperature(start_session=True)['state'] == 'unlocked'
+        assert owner._sequence == 0 and owner._exposure_ms == 100 and len(processes) == 1
+        assert not list((owner._output/'native').glob('frame-*'))
+        assert not list((owner._output/'native').glob('temperature-*'))
+        other = module().PersistentCaptureBridge(runtime_dir=tmp_path, state_dir=owner.state_dir)
+        with pytest.raises(RuntimeError, match='ownership unresolved'):
+            other.read_temperature(start_session=True)
+        other.close()
+        assert owner.is_ready and len(processes) == 1
+    finally:
+        owner.close()
+    assert processes[0].poll() == 0 and not owner._claim.exists()
+
+
+def test_explicit_temperature_handshake_failure_keeps_ownership_until_close(tmp_path, monkeypatch):
+    owner, processes = bridge(tmp_path, monkeypatch, 'temp-ready', temperature_protocol=1)
+    try:
+        with pytest.raises(RuntimeError, match='temperature handshake'):
+            owner.read_temperature(start_session=True)
+        assert len(processes) == 1 and owner._sequence == 0 and owner._claim.exists()
+    finally:
+        owner.close()
+    assert processes[0].poll() == 0 and not owner._claim.exists()
 
 
 @pytest.mark.parametrize('ready_fields', [{}, {'log_protocol': True, 'rotation_bytes': 67108864},

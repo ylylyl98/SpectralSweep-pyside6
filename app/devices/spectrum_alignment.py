@@ -7,6 +7,14 @@ from typing import Any
 import numpy as np
 
 
+def validate_local_pixel_axis(pixels: Any) -> np.ndarray:
+    """Return the full one-based detector axis for the local ST133."""
+    axis = np.asarray(pixels, dtype=float)
+    if not np.array_equal(axis, np.arange(1, 513, dtype=float)):
+        raise ValueError("Local InGaAs requires detector pixels 1 through 512 in order.")
+    return axis
+
+
 def align_wavelengths_to_intensities(
     wavelengths: Any,
     intensities: Any,

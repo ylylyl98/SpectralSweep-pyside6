@@ -143,6 +143,23 @@ class TemperatureMonitorTests(unittest.TestCase):
         self.assertEqual(self.reads, 0)
         self.wait_for(lambda: not self.controller._worker.temperature_monitor_paused.is_set())
 
+    def test_local_temperature_session_starts_only_for_manual_read(self):
+        ctrl = self.controller
+        ctrl._temperature_timer.stop()
+        identity = {'backend': 'winspec_ingaas', 'acquisition_backend': 'winusb_local'}
+        ctrl._worker._backend = 'winspec_ingaas'
+        ctrl._worker._identity = identity
+        ctrl._worker._setup.identity = identity
+        read = Mock(return_value={'temperature_verified': False})
+        ctrl._worker._setup.get_temperature_snapshot = read
+        ctrl.poll_temperature()
+        self.wait_for(lambda: not ctrl._temperature_pending)
+        read.assert_called_once_with()
+        ctrl.poll_temperature(start_local_session=True)
+        self.wait_for(lambda: not ctrl._temperature_pending)
+        read.assert_called_with(start_session=True)
+        self.assertEqual(read.call_count, 2)
+
     def test_queued_monitor_is_cancelled_when_measurement_takes_ownership(self):
         blocker = threading.Event()
         started = threading.Event()

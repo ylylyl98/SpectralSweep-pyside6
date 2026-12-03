@@ -60,3 +60,29 @@ def test_positive_dispersion_is_supported():
     f,refs=frame(); f['counts']=f['counts'][::-1]
     result=match_frame(f,refs)
     assert result['coefficients'][0]==pytest.approx(.5,abs=.001)
+
+
+@pytest.mark.parametrize('grating', ['300 grooves/mm', '300 lines/mm', '[750nm,300][1][0]'])
+def test_lightfield_grating_readback_provides_search_density(grating):
+    f, refs = frame()
+    f['context']['grating'] = grating
+    assert match_frame(f, refs)['matching_search']['nominal_nm_per_pixel'] == pytest.approx(.505)
+
+
+def test_local_retries_follow_current_and_fixed_recipes():
+    from app.auto_wavelength_calibration import exposure_retry
+
+    dark = {'acquisition_backend': 'winusb_local', 'exposure_range_ms': [10, 1000],
+            'counts': [0] * 512}
+    assert exposure_retry(dark, 300, 0) == 1000
+    assert exposure_retry(dark, 1000, 1) is None
+    clipped = dict(dark, counts=[65000] * 512, winspec_datatype=3)
+    assert exposure_retry(clipped, 250, 1) == 62
+    assert exposure_retry(clipped, 25, 2) == 10
+    assert exposure_retry(clipped, 10, 3) is None
+    assert exposure_retry(clipped, 250, 4) is None
+    assert exposure_retry(dict(clipped, exposure_range_ms=[100, 100]), 100, 0) is None
+    high_but_not_adc = dict(clipped, winspec_datatype=None)
+    assert exposure_retry(high_but_not_adc, 250, 0) == 1000
+    with pytest.raises(ValueError, match='outside the Local WinUSB recipe'):
+        exposure_retry(clipped, 62.5, 0)

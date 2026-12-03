@@ -1252,8 +1252,10 @@ class ExperimentMetadataService:
         policy = metadata.get("recording_policy", {})
         file_mode = isinstance(policy, Mapping) and policy.get("mode") == "file"
         if file_mode:
-            sections.append("Capture attempts: not recorded (file mode). "
-                            "Completed point counts represent successful CSV writes.")
+            capture_summary = ("Capture attempts: recorded in Events for local WinUSB. "
+                               if policy.get("capture_event_scope") == "local WinUSB only"
+                               else "Capture attempts: not recorded (file mode). ")
+            sections.append(capture_summary + "Completed point counts represent successful CSV writes.")
         if metadata.get("status") == RUNNING and metadata.get("event_log"):
             if file_mode:
                 sections.append("File summaries are saved at file boundaries and are available in Events. "

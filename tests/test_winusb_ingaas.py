@@ -40,9 +40,13 @@ class Bridge:
 @pytest.fixture
 def setup(monkeypatch):
     module = backend()
-    monkeypatch.setattr(module, 'ensure_output_route', lambda *a, **k: {'output_port': 'SideExit'})
-    monkeypatch.setattr(module, 'read_optics', lambda *a: {'wavelength_nm': 1300, 'output_port': 'SideExit'})
-    return module.LocalWinUSBSetup(Optics(), bridge=Bridge())
+    optics = Optics()
+    def readback(*_args, **_kwargs):
+        return {'wavelength_nm': (optics.centers or [1300])[-1],
+                'output_port': 'SideExit', 'grating': '300'}
+    monkeypatch.setattr(module, 'ensure_output_route', readback)
+    monkeypatch.setattr(module, 'read_optics', readback)
+    return module.LocalWinUSBSetup(optics, bridge=Bridge())
 
 
 def test_manual_apply_arms_exactly_one_raw_pixel_frame(setup):
@@ -67,6 +71,147 @@ def test_disconnect_closes_owned_native_session(setup):
     setup.close()
     assert getattr(setup.bridge, 'closed', False), 'Persistent helper was not closed'
     assert setup.lightfield.is_ready
+
+
+@pytest.mark.parametrize('state,label,estimate', [
+    ('unlocked', 'Unlocked', -95.5), ('locked', 'Locked', None),
+    ('range_endpoint', 'Range endpoint', None),
+])
+def test_local_temperature_snapshot_keeps_actual_unverified(setup, state, label, estimate):
+    bridge = Bridge()
+    bridge.supports_temperature_readout = True
+    reads = []
+
+    def read_temperature(**kwargs):
+        reads.append(kwargs)
+        return {'temperature_protocol': 1, 'state': state, 'temperature_c': estimate}
+
+    bridge.read_temperature = read_temperature
+    detector = backend().LocalWinUSBSetup(setup.lightfield, bridge=bridge)
+    assert detector.identity['supports_temperature_readout']
+    with detector._operation:
+        assert detector.get_temperature_snapshot() is None
+        assert not reads
+    snapshot = detector.get_temperature_snapshot()
+    assert snapshot['temperature_status'] == label
+    assert snapshot['temperature_c'] is None and snapshot['temperature_verified'] is False
+    assert snapshot['cooling_controlled'] is False
+    assert snapshot.get('temperature_estimate_c') == estimate
+    assert detector.get_temperature_snapshot(start_session=True) == snapshot
+    assert reads == [{}, {'start_session': True}]
+    assert setup.get_temperature_snapshot()['temperature_status'] == 'Unverified'
+    assert 'supports_temperature_readout' not in setup.identity
+
+
+def test_v9_explicit_temperature_uses_prepared_gain_or_saved_preference(setup, monkeypatch):
+    from utils.config import cfg
+
+    calls = []
+    bridge = Bridge()
+    bridge.recipe_capabilities = {'long_exposure_protocol': 2, 'exposure_min_us': 20, 'exposure_max_us': 2**32-1}
+    bridge.supports_temperature_readout = True
+
+    def read_temperature(**options):
+        calls.append(options)
+        return {'temperature_protocol': 1, 'state': 'locked', 'temperature_c': None}
+
+    bridge.read_temperature = read_temperature
+    monkeypatch.setattr(cfg.lf6, 'local_winusb_controller_gain', 1)
+    detector = backend().LocalWinUSBSetup(setup.lightfield, bridge=bridge)
+    detector.get_temperature_snapshot()
+    detector.get_temperature_snapshot(start_session=True)
+    detector.configure_for_acquisition(center_nm=1300, exposure_ms=101.010, frames=1, controller_gain=3)
+    detector.get_temperature_snapshot(start_session=True)
+    assert calls == [{}, {'start_session': True, 'controller_gain': 1},
+                     {'start_session': True, 'controller_gain': 3}]
+
+
+@pytest.mark.parametrize('state,value,reported', [
+    ('locked', -100., -100.),
+    ('locked', None, None),
+    ('locked', True, None),
+    ('locked', float('nan'), None),
+    ('unlocked', -100., None),
+    ('range_endpoint', -100., None),
+])
+def test_local_temperature_snapshot_keeps_factory_default_separate_from_reading(setup, state, value, reported):
+    bridge = Bridge()
+    bridge.supports_temperature_readout = True
+    bridge.read_temperature = lambda: {
+        'temperature_protocol': 1, 'state': state,
+        'temperature_c': -105.5 if state == 'unlocked' else None,
+        'factory_default_c': value,
+    }
+    detector = backend().LocalWinUSBSetup(setup.lightfield, bridge=bridge)
+    snapshot = detector.get_temperature_snapshot()
+    assert snapshot['temperature_c'] is None and snapshot['temperature_verified'] is False
+    assert not snapshot['cooling_controlled']
+    if reported is None:
+        assert 'factory_default_c' not in snapshot
+    else:
+        assert snapshot['factory_default_c'] == reported
+        assert 'temperature_estimate_c' not in snapshot
+
+
+def test_local_temperature_display_is_capability_aware_and_does_not_enable_guard(monkeypatch):
+    from datetime import timedelta
+    from unittest.mock import Mock
+    from PySide6.QtWidgets import QApplication
+    from controllers.lf6_controller import LF6Controller, LightFieldLifecycleState
+    from ui.instrument_panel import _LF6Section
+    from utils.config import AppConfig, cfg
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(cfg, 'lf6', AppConfig().lf6)
+    controller = LF6Controller()
+    panel = _LF6Section(controller)
+    try:
+        controller._worker._backend = 'winspec_ingaas'
+        identity = {'backend': 'winspec_ingaas', 'acquisition_backend': 'winusb_local'}
+        controller._worker._identity = identity
+        controller._worker._adapter = Mock()
+        controller._worker._state = LightFieldLifecycleState.READY
+        panel._backend.setCurrentIndex(panel._backend.findData('winspec_ingaas'))
+        panel._update_winspec_temperature()
+        assert not panel._temperature_refresh.isEnabled()
+        identity['supports_temperature_readout'] = True
+        panel._update_winspec_temperature()
+        assert panel._temperature_refresh.isEnabled()
+        assert '100 ms' in panel._temperature_refresh.toolTip()
+        controller.poll_temperature = Mock()
+        panel._request_temperature()
+        controller.poll_temperature.assert_called_once_with(start_local_session=True)
+        snapshot = {'acquisition_backend': 'winusb_local', 'temperature_protocol': 1,
+                    'temperature_c': None, 'temperature_verified': False}
+        panel._on_temperature_snapshot(dict(snapshot, temperature_status='Unlocked', temperature_estimate_c=-105.5))
+        assert 'estimate -105.5 °C' in panel._temperature.text()
+        assert 'unverified' in panel._acquisition_condition.text()
+        panel._winspec_readback_time -= timedelta(seconds=16)
+        panel._update_winspec_temperature()
+        assert '-105.5' not in panel._temperature.text()
+        panel._on_temperature_snapshot(dict(snapshot, temperature_status='Locked'))
+        assert 'reports locked' in panel._temperature.text() and '°C' not in panel._temperature.text()
+        locked = dict(snapshot, temperature_status='Locked', factory_default_c=-100.)
+        panel._on_temperature_snapshot(locked)
+        assert 'Locked · factory default -100.0 °C' in panel._temperature.text()
+        assert 'Current target and measured temperature unavailable' in panel._temperature_detail.text()
+        assert 'unverified' in panel._acquisition_condition.text()
+        panel._on_temperature_snapshot({'error': 'Reply lost'})
+        assert '-100.0' not in panel._temperature.text()
+        assert 'Current target and measured temperature unavailable' not in panel._temperature_detail.text()
+        assert 'Reply lost' == panel._temperature_monitor.toolTip()
+        panel._on_temperature_snapshot(locked)
+        panel._winspec_readback_time -= timedelta(seconds=16)
+        panel._update_winspec_temperature()
+        assert '-100.0' not in panel._temperature.text()
+        panel._on_temperature_snapshot(dict(locked, factory_default_c=None))
+        assert 'reports locked' in panel._temperature.text() and '°C' not in panel._temperature.text()
+        panel._on_temperature_snapshot(dict(snapshot, temperature_status='Range endpoint'))
+        assert 'range endpoint' in panel._temperature.text() and '°C' not in panel._temperature.text()
+        assert not panel._cooler.isEnabled()
+    finally:
+        panel.close()
+        controller.shutdown()
 
 
 @pytest.mark.parametrize('dependent,all_backends', [(False, False), (True, False), (False, True)])
@@ -119,14 +264,148 @@ def test_cancelled_frame_is_never_published_and_requires_new_apply(setup):
         setup.acquire()
 
 
-def test_scan_wrapper_refuses_local_backend_before_optics(setup, monkeypatch):
+def test_scan_can_repeat_independent_pixel_requests_without_enabling_manual_repeat(setup):
     from app.devices.winspec_scan_adapter import WinSpecScanAdapter
-    monkeypatch.setattr('app.devices.winspec_adapter.read_optics', lambda *a: pytest.fail('scan touched optics'))
     adapter = WinSpecScanAdapter(setup)
-    with pytest.raises(RuntimeError, match='single.frame'):
-        adapter.validate_scan_centers([1300])
-    with pytest.raises(RuntimeError, match='single.frame'):
-        adapter.configure_for_acquisition(center_nm=1300, exposure_ms=100, frames=1)
+    assert adapter.axis_unit == 'pixel'
+    adapter.validate_scan_centers([1300, 1350])
+    with pytest.raises(ValueError, match='finite'):
+        adapter.validate_scan_centers([1300, float('nan')])
+    assert not setup.lightfield.centers
+    assert adapter.configure_for_acquisition(center_nm=1300, exposure_ms=100, frames=1)['axis_unit'] == 'pixel'
+    assert setup.bridge.calls == 0
+    ids = []
+    for _ in range(2):
+        axis, counts = adapter.acquire()
+        np.testing.assert_array_equal(axis, np.arange(1, 513))
+        np.testing.assert_array_equal(counts, np.arange(512))
+        frame = adapter.read_metadata_snapshot()['observed']['last_frame']
+        ids.append(frame['native_capture']['request_id'])
+        assert frame['axis_unit'] == 'pixel'
+        assert frame['hardware_frame_freshness_verified'] is False
+    assert len(set(ids)) == 2
+    assert setup.lightfield.centers == [1300]
+    assert adapter.read_metadata_snapshot()['calibration'] == {'axis_unit': 'pixel', 'status': 'uncalibrated'}
+    with pytest.raises(RuntimeError, match='Apply'):
+        setup.acquire()
+    with pytest.raises(RuntimeError, match='one-dimensional'):
+        setup.acquire_2d()
+
+
+@pytest.mark.parametrize('during_frame', [False, True])
+def test_scan_rejects_optics_drift_before_publishing(setup, monkeypatch, during_frame):
+    from app.devices.winspec_scan_adapter import WinSpecScanAdapter
+    module = backend()
+    current = {'wavelength_nm': 1300, 'output_port': 'SideExit', 'grating': '300'}
+    monkeypatch.setattr(module, 'ensure_output_route', lambda *a, **k: current.copy())
+    adapter = WinSpecScanAdapter(setup)
+    adapter.configure_for_acquisition(center_nm=1300, exposure_ms=100, frames=1)
+    if during_frame:
+        capture = setup.bridge.capture
+        def move_during_capture(*args, **kwargs):
+            result = capture(*args, **kwargs)
+            current['grating'] = '600'
+            return result
+        monkeypatch.setattr(setup.bridge, 'capture', move_during_capture)
+    else:
+        current['grating'] = '600'
+    with pytest.raises(RuntimeError, match='optics changed'):
+        adapter.acquire()
+    assert setup.bridge.calls == int(during_frame)
+    assert not adapter.read_metadata_snapshot()['observed']['last_frame']
+
+
+def test_scan_stop_discards_frame_and_requires_reconfiguration(setup, monkeypatch):
+    from app.devices.winspec_scan_adapter import WinSpecScanAdapter
+    adapter = WinSpecScanAdapter(setup)
+    stop = threading.Event()
+    adapter.configure_for_acquisition(center_nm=1300, exposure_ms=100, frames=1, stop_event=stop)
+    capture = setup.bridge.capture
+    def cancel_during_capture(cancelled, **kwargs):
+        result = capture(cancelled, **kwargs)
+        stop.set()
+        assert cancelled.is_set()
+        return result
+    monkeypatch.setattr(setup.bridge, 'capture', cancel_during_capture)
+    with pytest.raises(RuntimeError, match='cancelled'):
+        adapter.acquire()
+    assert not adapter.read_metadata_snapshot()['observed']['last_frame']
+    assert not setup.is_busy
+    stop.clear()
+    with pytest.raises(RuntimeError, match='Prepare'):
+        adapter.acquire()
+
+
+def test_scan_uses_explicit_fixed_exit_and_verifies_center_readback(setup, monkeypatch):
+    module = backend()
+    setup.output_route = 'fixed_side'
+    current = {'wavelength_nm': 1300, 'grating': '300', 'route_verification': 'explicit_fixed_profile'}
+    monkeypatch.setattr(module, 'ensure_output_route', lambda *a, **k: current.copy())
+    readback = setup.configure_for_scan(center_nm=1300, exposure_ms=100, frames=1)
+    assert readback['optics']['route_verification'] == 'explicit_fixed_profile'
+    setup.acquire_scan_point()
+    current['wavelength_nm'] = 1301
+    with pytest.raises(RuntimeError, match='center wavelength readback'):
+        setup.acquire_scan_point()
+    assert setup.bridge.calls == 1
+
+
+def test_scan_prepare_timeout_does_not_arm_detector(setup, monkeypatch):
+    module = backend()
+    clock = [0.0]
+    monkeypatch.setattr(module.time, 'monotonic', lambda: clock[0])
+    def slow_center(_center, **_kwargs):
+        clock[0] = 2.0
+    monkeypatch.setattr(setup, 'set_center_wavelength_when_ready', slow_center)
+    with pytest.raises(TimeoutError, match='preparation timed out'):
+        setup.configure_for_scan(center_nm=1300, exposure_ms=100, frames=1, timeout_s=1.0)
+    with pytest.raises(RuntimeError, match='Prepare'):
+        setup.acquire_scan_point()
+    with pytest.raises(RuntimeError, match='Apply'):
+        setup.acquire()
+    assert setup.bridge.calls == 0
+
+
+def test_scan_retry_uses_its_stop_event_and_rejects_old_preparations(setup):
+    from app.devices.winspec_scan_adapter import WinSpecScanAdapter
+    from app.devices.winusb_ingaas import LocalWinUSBScanCancelled
+    first, second = WinSpecScanAdapter(setup), WinSpecScanAdapter(setup)
+    stop = threading.Event()
+    recipe = dict(center_nm=1300, exposure_ms=100, frames=1)
+    first.configure_for_acquisition(**recipe, stop_event=stop)
+    first.configure_for_acquisition(**recipe)
+    stop.set()
+    with pytest.raises(LocalWinUSBScanCancelled):
+        first.acquire()
+    with pytest.raises(LocalWinUSBScanCancelled):
+        first.configure_for_acquisition(**recipe)
+    new_stop = threading.Event()
+    first.configure_for_acquisition(**recipe, stop_event=new_stop)
+    second.configure_for_acquisition(**{**recipe, 'center_nm': 1305})
+    with pytest.raises(RuntimeError, match='Prepare'):
+        first.acquire()
+    assert not setup.bridge.calls
+    second.acquire()
+    assert setup.bridge.calls == 1
+
+
+def test_bound_manual_frames_preserve_pixels_and_report_clean_calibration_context(setup, monkeypatch):
+    from types import SimpleNamespace
+    module = backend()
+    setup.lightfield.experiment = SimpleNamespace(ExperimentDevices=[
+        SimpleNamespace(Type='Spectrometer', Model='SP', SerialNumber='123')])
+    monkeypatch.setattr(setup.bridge, 'preflight', lambda: {'device': {'instance': 'USB\\ST133\\TEST'}})
+    bound = module.LocalWinUSBSetup(setup.lightfield, bridge=setup.bridge)
+    assert bound.identity['supports_wavelength_calibration']
+    bound.configure_for_acquisition(center_nm=1300, exposure_ms=100, frames=1)
+    pixels, counts = bound.acquire()
+    np.testing.assert_array_equal(pixels, np.arange(1, 513))
+    np.testing.assert_array_equal(counts, np.arange(512))
+    context = bound.last_calibration_context
+    assert context['detector']['acquisition_backend'] == 'winusb_local'
+    assert context['detector']['device_instance'] == bound.identity['device_instance']
+    assert context['spectrometer'][0]['serial'] == '123'
+    assert context['geometry'] == [512, 1]
 
 
 def test_ui_offers_local_backend_and_disables_xp_address(monkeypatch):

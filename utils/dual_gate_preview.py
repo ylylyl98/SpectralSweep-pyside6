@@ -32,6 +32,10 @@ def load_last_dual_gate_acquisition(path: str | Path) -> dict[str, Any]:
         except StopIteration as exc:
             raise ValueError("CSV is empty.") from exc
         wl_indices, wavelengths = _numeric_wavelength_columns(header)
+        pixel_columns = sum(header[i].startswith("pixel_") for i in wl_indices)
+        if pixel_columns and pixel_columns != len(wl_indices):
+            raise ValueError("CSV mixes detector pixel and wavelength columns.")
+        axis_unit = "pixel" if pixel_columns else "nm"
         point_col = header.index("point_index") if "point_index" in header else None
         y_col = header.index("y_pixel") if "y_pixel" in header else None
 
@@ -43,7 +47,7 @@ def load_last_dual_gate_acquisition(path: str | Path) -> dict[str, Any]:
             if last_row is None:
                 raise ValueError("CSV contains no completed acquisitions.")
             values = np.asarray([float(last_row[i]) for i in wl_indices], dtype=float)
-            return {"mode": "spectrum", "wavelengths": wavelengths, "data": values}
+            return {"mode": "spectrum", "wavelengths": wavelengths, "axis_unit": axis_unit, "data": values}
 
         last_point: Optional[int] = None
         group: list[tuple[float, np.ndarray]] = []
@@ -64,6 +68,7 @@ def load_last_dual_gate_acquisition(path: str | Path) -> dict[str, Any]:
             "mode": "full_sensor",
             "point_index": last_point,
             "wavelengths": wavelengths,
+            "axis_unit": axis_unit,
             "y_pixels": np.asarray([item[0] for item in group], dtype=float),
             "data": np.vstack([item[1] for item in group]),
         }

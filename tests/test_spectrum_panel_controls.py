@@ -56,6 +56,30 @@ class _FakeSpectrumController(QObject):
         return True
 
 
+class _LocalPreviewController(_FakeSpectrumController):
+    switching_lock_changed = Signal(bool)
+
+    def __init__(self):
+        super().__init__()
+        self.backend = 'winspec_ingaas'
+        self.identity = {'backend': 'winspec_ingaas', 'acquisition_backend': 'winusb_local', 'camera_role': 'ingaas',
+                         'exposure_min_ms': 10, 'exposure_max_ms': 5000, 'max_accumulations': 100}
+        self.local_preview_supported = True
+        self.local_preview_draining = False
+        self.preview_events = []
+        self.preview_settings = []
+
+    def prepare_local_preview(self, *, stop_event, **settings):
+        self.preview_settings.append((stop_event, settings))
+
+    def acquire_local_preview_frame(self, stop_event):
+        assert not stop_event.is_set()
+        self.preview_events.append(stop_event)
+
+    def finish_local_preview(self, stop_event):
+        stop_event.set()
+
+
 class SpectrumPanelControlTests(unittest.TestCase):
     def setUp(self):
         from unittest.mock import patch
@@ -92,6 +116,68 @@ class SpectrumPanelControlTests(unittest.TestCase):
             assert controller.acquire_1d_calls == 3
         panel.close()
 
+    def test_local_preview_applies_once_sequences_frames_and_ignores_queued_callback_after_stop(self):
+        controller = _LocalPreviewController()
+        panel = SpectrumPanel(controller)
+        controller.connected.emit([])
+        assert panel._run_1d_btn.isEnabled() and not panel._run_2d_btn.isEnabled()
+        panel._run_1d_btn.click()
+        active, settings = controller.preview_settings[-1]
+        assert settings['exposure_ms'] == panel._exposure.value()
+        assert controller.preview_events == []
+        controller.settings_applied.emit()
+        assert controller.preview_events == [active]
+        controller.spectrum_ready.emit(np.arange(1, 513.), np.full(512, 23.))
+        assert controller.preview_events == [active]
+        QApplication.processEvents()
+        assert controller.preview_events == [active, active]
+        controller.spectrum_ready.emit(np.arange(1, 513.), np.full(512, 24.))
+        controller.local_preview_draining = True
+        panel._stop_btn.click()
+        assert active.is_set() and not panel._run_1d_btn.isEnabled()
+        QApplication.processEvents()
+        assert controller.preview_events == [active, active]
+        assert panel._last_data[0] == 24.
+        controller.local_preview_draining = False
+        controller.switching_lock_changed.emit(False)
+        assert panel._run_1d_btn.isEnabled() and panel._status_lbl.text() == 'Stopped'
+
+        panel._acquire_btn.click()
+        controller.settings_applied.emit()
+        assert controller.acquire_1d_calls == 1
+        panel.close()
+
+    def test_local_preview_stop_during_apply_cannot_start_a_frame(self):
+        controller = _LocalPreviewController()
+        panel = SpectrumPanel(controller)
+        controller.connected.emit([])
+        panel._run_1d_btn.click()
+        active, _ = controller.preview_settings[-1]
+        panel._stop_btn.click()
+        assert active.is_set() and not panel._run_1d_btn.isEnabled()
+        controller.settings_applied.emit()
+        assert not controller.preview_events and not controller.acquire_1d_calls
+        assert panel._run_1d_btn.isEnabled()
+        panel.close()
+
+    def test_local_preview_stops_on_cache_backpressure_without_discarding_last_frame(self):
+        controller = _LocalPreviewController()
+        panel = SpectrumPanel(controller)
+        controller.connected.emit([])
+        panel._run_1d_btn.click()
+        active, _ = controller.preview_settings[-1]
+        controller.settings_applied.emit()
+        controller.spectrum_ready.emit(np.arange(1, 513.), np.full(512, 52.))
+        controller.error.emit('Spectrometer acquire failed: Capture cache limit reached; save pending data')
+        QApplication.processEvents()
+        assert active.is_set() and len(controller.preview_events) == 1
+        assert 'capture cache limit' in panel._status_lbl.text()
+        assert panel._last_data[0] == 52. and panel._save_btn.isEnabled()
+        controller.local_preview_supported = False
+        controller.connected.emit([])
+        assert not panel._run_1d_btn.isEnabled() and panel._acquire_btn.isEnabled()
+        panel.close()
+
     def test_winspec_average_provenance_stays_with_spectrum(self):
         controller = _FakeSpectrumController()
         controller.identity = {'backend': 'winspec_ingaas'}
@@ -126,6 +212,62 @@ class SpectrumPanelControlTests(unittest.TestCase):
             controller.connected.emit([])
             self.assertTrue(panel._use_winspec_nm.isChecked())
             panel.close()
+
+    def test_bound_local_calibration_updates_plot_and_csv_and_keeps_raw_pixels(self):
+        import csv
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from app.experiment_metadata import ExperimentMetadataService
+        from app.wavelength_calibration import fit_calibration
+        from utils.config import cfg
+
+        controller = _FakeSpectrumController()
+        controller.backend = 'winspec_ingaas'
+        detector = {'acquisition_backend': 'winusb_local', 'device_instance': 'test-device'}
+        controller.identity = dict(detector, backend='winspec_ingaas', camera_role='ingaas',
+                                   supports_wavelength_calibration=True, axis_unit='pixel',
+                                   fixed_exposure_ms=100)
+        context = {'profile': cfg.lf6.optical_profile, 'grating': '300', 'center_nm': 1200.,
+                   'output_port': 'SideExit', 'spectrometer': ['test-spectrometer'],
+                   'geometry': [512, 1], 'detector': detector}
+        model = fit_calibration([10, 150, 490], [1151., 1165., 1199.], [260], [1176.], context)
+        legacy = {'context': {**context, 'detector': 'legacy'}}
+        pixels = np.arange(1, 513)
+        counts = pixels * 3
+        with patch.object(cfg.lf6, 'winspec_wavelength_calibrations', [legacy, model]), tempfile.TemporaryDirectory() as folder:
+            panel = SpectrumPanel(controller)
+            self.addCleanup(panel.close)
+            controller.connected.emit([])
+            self.assertTrue(panel._use_winspec_nm.isChecked())
+            self.assertTrue(panel._wavelength_calibration_btn.isEnabled())
+            for center, expected_unit in ((1200.005, 'nm'), (1250., 'pixel'), (0., 'pixel')):
+                with self.subTest(center=center):
+                    panel._pending_acquisition_snapshot = {'center_nm': center, 'instrument_identity': controller.identity.copy()}
+                    panel._on_acquisition_readback({'winspec_frame_context': {**context, 'center_nm': center},
+                                                    'winspec_temperature_verification': {'verified': False},
+                                                    'winspec_frame_datatype': 3})
+                    controller.spectrum_ready.emit(pixels, counts)
+                    snapshot = panel._last_acquisition_snapshot
+                    self.assertEqual(snapshot['instrument_identity']['axis_unit'], expected_unit)
+                    frame = snapshot['raw_detector']
+                    self.assertEqual(frame['counts'], counts.tolist())
+                    self.assertEqual(frame['exposure_range_ms'], [100, 100])
+                    self.assertEqual(frame['temperature_verification'], {'verified': False})
+                    output = panel.save_current(Path(folder) / f'spectrum-{center:g}.csv')
+                    with output.open(newline='', encoding='utf-8') as stream:
+                        rows = csv.reader(stream)
+                        header = next(rows)
+                        saved = np.array(list(rows), dtype=float)
+                    measured_pixels = pixels[9:490] if expected_unit == 'nm' else pixels
+                    self.assertEqual(header[0], 'wavelength_nm' if expected_unit == 'nm' else 'pixel')
+                    np.testing.assert_allclose(saved[:, 0], 1150 + measured_pixels * .1 if expected_unit == 'nm' else pixels)
+                    np.testing.assert_allclose(panel._last_wavelength, saved[:, 0])
+                    np.testing.assert_array_equal(saved[:, 1], measured_pixels * 3)
+                    sidecar = next(Path(folder).glob(output.stem + '*.experiment.metadata.json'))
+                    settings = ExperimentMetadataService.load_metadata(sidecar)['settings']['requested']
+                    self.assertEqual(settings['calibration']['axis_unit'], expected_unit)
+                    self.assertEqual(settings['raw_detector']['counts'], counts.tolist())
 
     def test_energy_input_tracks_wavelength_and_applies_nm(self):
         controller = _FakeSpectrumController()
@@ -213,6 +355,32 @@ class SpectrumPanelControlTests(unittest.TestCase):
         self.assertEqual(panel._exposure.value(), 150)
         saved = panel.capture_session_state()
         self.assertIn("backend_profiles", saved)
+
+    def test_local_fractional_exposure_applies_and_leaves_remote_winspec_profile_intact(self):
+        controller = _FakeSpectrumController()
+        controller.backend = 'winspec_ingaas'
+        remote = {'backend': 'winspec_ingaas'}
+        controller.identity = remote
+        panel = SpectrumPanel(controller)
+        controller.connected.emit([])
+        panel._exposure.setValue(124.5)
+        local = {**remote, 'acquisition_backend': 'winusb_local', 'device_instance': 'local-detector',
+                 'exposure_min_ms': .025, 'exposure_max_ms': 5000., 'exposure_decimals': 3,
+                 'exposure_step_ms': .001, 'max_accumulations': 100}
+        controller.identity = local
+        controller.connected.emit([])
+        self.assertEqual(panel._exposure.decimals(), 3)
+        panel._exposure.setValue(.127)
+        panel._on_apply()
+        self.assertEqual(controller.apply_calls[-1][0], .127)
+        controller.settings_applied.emit()
+        controller.identity = remote
+        controller.connected.emit([])
+        self.assertEqual(panel._exposure.value(), 124.5)
+        controller.identity = local
+        controller.connected.emit([])
+        self.assertEqual(panel._exposure.value(), .127)
+        panel.close()
         panel.close()
 
     def test_english_device_status_full_error_and_frozen_source(self):

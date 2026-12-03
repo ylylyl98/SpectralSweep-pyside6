@@ -1,4 +1,4 @@
-"""Synchronous file-boundary provenance for Dual Gate; no queued point records."""
+"""Synchronous file-boundary provenance and local WinUSB capture receipts for Dual Gate."""
 from contextlib import nullcontext
 from pathlib import Path
 import uuid
@@ -57,7 +57,13 @@ class DualGateFileMetadata:
         state = self._files.get(portable)
         if state is not None and state["revision"] == revision:
             return
-        bind_lightfield_metadata(controller, self.run, capture_policy="file")
+        local_winusb = getattr(controller, "local_winusb_active", False)
+        policy = self.run.metadata["recording_policy"]
+        if local_winusb and not policy["per_capture_events"]:
+            policy.update(per_capture_events=True, capture_event_scope="local WinUSB only",
+                          acquisition_attempt_counts="local WinUSB only")
+            self.run._files_dirty = True
+        bind_lightfield_metadata(controller, self.run, capture_policy="capture" if local_winusb else "file")
         reader = getattr(adapter, "read_metadata_snapshot", None)
         if not callable(reader):
             reader = getattr(setup, "read_metadata_snapshot", None)

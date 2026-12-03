@@ -204,9 +204,17 @@ def interp_image_to_grid(
     return img_out
 
 
-def save_binned_csv(path: str | Path, wl: np.ndarray, intensity: np.ndarray) -> None:
+def binned_axis_unit(path: str | Path) -> str:
+    """Older BFP spectra are headerless wavelength/intensity pairs."""
+    with Path(path).open(encoding="utf-8-sig") as stream:
+        first_column = stream.readline().split(",", 1)[0].strip().lower()
+    return "pixel" if first_column == "pixel" else "nm"
+
+
+def save_binned_csv(path: str | Path, wl: np.ndarray, intensity: np.ndarray, axis_unit="nm") -> None:
     data = np.column_stack([wl, intensity])
-    np.savetxt(path, data, delimiter=",", fmt="%.8f")
+    header = "pixel,intensity" if axis_unit == "pixel" else ""
+    np.savetxt(path, data, delimiter=",", fmt="%.8f", header=header, comments="")
 
 
 def save_full_image_csv(path: str | Path, wl: np.ndarray, y: np.ndarray, image: np.ndarray) -> None:

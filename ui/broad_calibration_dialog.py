@@ -1,9 +1,11 @@
 """WinSpec broad calibration collection and validation; explicit center acquisitions."""
 import copy
+import math
 import threading
 from PySide6.QtCore import Signal, QTimer, QObject
 from PySide6.QtWidgets import QDialog,QVBoxLayout,QLabel,QComboBox,QPushButton,QTableWidget,QCheckBox,QDoubleSpinBox,QHBoxLayout
 from app.wavelength_calibration import fit_broad_calibration
+from app.devices.lightfield_optics import LIGHTFIELD_CENTER_TOLERANCE_NM
 from utils.config import cfg
 from ui.table_layout import batch_table_updates, fit_table_columns
 
@@ -30,7 +32,7 @@ class BroadCalibrationDialog(QDialog):
                     'A broad model is enabled only in independently checked intervals, within the shared fitted pixel range.\n'
                     'Center coverage is not the same as complete wavelength coverage. No extrapolation.')
         note.setWordWrap(True);layout.addWidget(note)
-        self.confirm=QCheckBox('Ne/Ar lamp is on; WinSpec and current grating are selected');layout.addWidget(self.confirm)
+        self.confirm=QCheckBox('Ne/Ar lamp is on and the InGaAs detector and grating are selected');layout.addWidget(self.confirm)
         row=QHBoxLayout();self.center=QDoubleSpinBox();self.center.setRange(900,1700);self.center.setValue(900);self.center.setSuffix(' nm')
         row.addWidget(QLabel('Center to acquire:'));row.addWidget(self.center)
         capture=QPushButton('Acquire this center');capture.clicked.connect(self.capture);row.addWidget(capture)
@@ -155,7 +157,7 @@ class BroadCalibrationDialog(QDialog):
             self.result.setText('Validation passed, but save failed. Previous calibration retained.')
             self._finish_automatic(False);return
         ranges=', '.join('%g–%g'%tuple(s['center_range']) for s in self.record['segments'])
-        self.result.setText('Validation passed. Center intervals: '+ranges+' nm\n'
+        self.result.setText('Calibration saved for center intervals '+ranges+' nm\n'
                             'Independent RMS: %.5f nm. Only validated pixels/intervals are enabled.'%self.record['rms_nm'])
         self._finish_automatic(True)
 
@@ -165,13 +167,13 @@ class BroadCalibrationDialog(QDialog):
     def capture(self):
         if self.batch_active:return
         if self.sweep_active or self.analysis_running:return
-        if not self.confirm.isChecked():self.result.setText('Confirm Ne/Ar source and WinSpec first.');return
+        if not self.confirm.isChecked():self.result.setText('Confirm the Ne/Ar lamp and InGaAs detector first.');return
         self.result.setText('Requesting center; wait for capture in the local calibration window. Center remains at the selected value.')
         self.capture_center_requested.emit(self.center.value())
 
     def start_collection(self):
         if self.batch_active and not self.automatic:return
-        if not self.confirm.isChecked():self.result.setText('Confirm Ne/Ar source and WinSpec first.');return
+        if not self.confirm.isChecked():self.result.setText('Confirm the Ne/Ar lamp and InGaAs detector first.');return
         if self.sweep_active or self.analysis_running:return
         self.sweep_active=True;self.sweep_generation+=1
         self.sweep_centers=list(range(900,1701,50));self.sweep_identity=None
@@ -187,18 +189,28 @@ class BroadCalibrationDialog(QDialog):
 
     def frame_collected(self,frame):
         if self.sweep_expected is None:return
+        from app.auto_wavelength_calibration import exposure_retry, is_local_winusb
         from app.wavelength_calibration import valid_context, _fixed_identity
         context=frame.get('context')
-        if not valid_context(context) or abs(context['center_nm']-self.sweep_expected)>.001:
+        center_tolerance = LIGHTFIELD_CENTER_TOLERANCE_NM if is_local_winusb(frame) else .001
+        if not valid_context(context) or not math.isclose(float(context['center_nm']), self.sweep_expected,
+                                                          rel_tol=0, abs_tol=center_tolerance):
             self.stop_collection('Stopped: missing or unexpected center readback');return
         if self.batch_active and str(context['grating'])!=self.batch_expected:
             self.stop_collection('Stopped: unexpected grating readback');return
         identity=_fixed_identity(context)
         if self.sweep_identity is not None and identity!=self.sweep_identity:
             self.stop_collection('Stopped: grating, detector or exit changed');return
+        if self.sweep_identity is None and is_local_winusb(frame):
+            from app.physical_wavelength_calibration import sp500i_grating_density
+            try:
+                grooves = sp500i_grating_density(context)
+            except ValueError:
+                grooves = None
+            if grooves == 1200:
+                self.sweep_centers = [nm for nm in self.sweep_centers if nm <= 1400]
         self.sweep_identity=identity
         if self.automatic:
-            from app.auto_wavelength_calibration import exposure_retry
             try:retry=exposure_retry(frame,self.auto_exposure,self.auto_attempt)
             except ValueError as exc:self.stop_collection(str(exc));return
             if retry is not None:
@@ -207,7 +219,7 @@ class BroadCalibrationDialog(QDialog):
                 generation=self.sweep_generation
                 QTimer.singleShot(100,lambda:self._request_current() if generation==self.sweep_generation else None)
                 return
-            self.auto_frames.append(copy.deepcopy(frame))
+            self.auto_frames.append(copy.deepcopy(dict(frame, requested_center_nm=self.sweep_expected)))
         self.sweep_expected=None
         if self.sweep_centers:
             generation=self.sweep_generation
@@ -215,7 +227,9 @@ class BroadCalibrationDialog(QDialog):
         else:
             self.sweep_active=False
             if self.automatic:self._start_analysis()
-            else:self.result.setText('17 center positions captured. Center remains at 1700 nm. Reference-line matching and independent validation are still required.')
+            else:
+                self.result.setText(f"Collection finished at {float(context['center_nm']):g} nm. "
+                                    "Reference-line matching and independent validation are still required.")
 
     def stop_collection(self, message='Collection stopped; current exposure may finish. Center is not restored automatically.'):
         automatic=getattr(self,'automatic',False) or self.batch_active
@@ -238,7 +252,7 @@ class BroadCalibrationDialog(QDialog):
 
     def refresh(self):
         self.invalidate()
-        self.records=[r for r in cfg.lf6.winspec_wavelength_calibrations if r.get('kind')!='broad_piecewise']
+        self.records=[r for r in cfg.lf6.winspec_wavelength_calibrations if isinstance(r, dict) and r.get('kind') is None]
         with batch_table_updates(self.table):
             self.table.setRowCount(0)
             self.table.setRowCount(len(self.records))

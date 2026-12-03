@@ -5,7 +5,7 @@ signals, configuration callbacks and session-state ownership remain unchanged.
 """
 from PySide6.QtCore import QEvent, QObject, QTimer, Qt
 from PySide6.QtWidgets import (
-    QApplication, QBoxLayout, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
+    QApplication, QBoxLayout, QFormLayout, QGroupBox, QHBoxLayout,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
@@ -105,8 +105,7 @@ def configure_quick_settings(panel):
     # visible hierarchy. Original controls are moved below, never cloned.
     old_defaults.setParent(panel)
     old_defaults.hide()
-    note = next(label for label in old_defaults.findChildren(QLabel)
-                if label.text().startswith("These are shared settings"))
+    note = panel._acquisition_defaults_note
 
     acquisition, form = _group("Acquisition defaults", "QuickSettingsAcquisition")
     for label, name, width in (
@@ -114,6 +113,7 @@ def configure_quick_settings(panel):
         ("Accumulations:", "_accum", 145),
     ):
         _field(form, label, getattr(panel, name), width=width)
+    _field(form, panel._local_gain_label, panel._local_gain, width=145)
     form.addRow(panel._apply_btn)
     form.addRow(panel._lf6_status)
     form.addRow(note)

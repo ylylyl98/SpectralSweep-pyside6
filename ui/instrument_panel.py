@@ -566,9 +566,14 @@ class _LF6Section(QWidget):
         self._winspec_acquisition_backend = QComboBox()
         self._winspec_acquisition_backend.addItem('WinSpec', 'winspec')
         self._winspec_acquisition_backend.addItem('PVCAM (experimental)', 'pvcam')
-        self._winspec_acquisition_backend.addItem('Local WinUSB — manual acquisition (experimental)', 'winusb_local')
+        self._winspec_acquisition_backend.addItem('Local WinUSB — 1D acquisition (experimental)', 'winusb_local')
         self._winspec_acquisition_backend.setCurrentIndex(max(0, self._winspec_acquisition_backend.findData(cfg.lf6.winspec_acquisition_backend)))
-        self._winspec_acquisition_backend.setToolTip('Disconnect InGaAs before changing. WinSpec/PVCAM use the XP service. Local WinUSB uses this PC. Set exposure and accumulations in Spectrum after connecting. Temperature is unverified; no cooling control or scans.')
+        self._winspec_acquisition_backend.setToolTip(
+            'Disconnect InGaAs before changing. WinSpec and PVCAM use the XP service. '
+            'Local WinUSB acquires 1D spectra on this PC while LightField controls the spectrograph. '
+            'Spectra use nm within the range of a matching saved calibration, or detector pixels 1–512 '
+            'when no calibration applies. Temperature is unverified.'
+        )
         acquisition_row.addWidget(self._winspec_acquisition_backend)
         advanced_layout.addLayout(acquisition_row)
         self._winspec_start_acceleration = QCheckBox('Enable WinSpec Start acceleration (experimental)')
@@ -854,9 +859,12 @@ class _LF6Section(QWidget):
         if selected in ('lightfield', 'winspec_ingaas'):
             route = self._winspec_route.currentText() if selected == 'winspec_ingaas' else self._lf_route.currentText()
             self._setup_help.setText(('Simulation mode — no hardware.\n' if simulation else '') +
-                f'Configured exit: {route}\nPIXIS and WinSpec share one LightField window.')
+                f'Shared spectrograph · PIXIS: {self._lf_route.currentText()} · InGaAs: {self._winspec_route.currentText()}')
             requirements = [('LightField spectrograph', 'lightfield')]
-            requirements.append(('XP WinSpec InGaAs', 'winspec_ingaas') if selected == 'winspec_ingaas' else ('PIXIS / CCD via LightField', 'lightfield'))
+            if selected == 'winspec_ingaas':
+                requirements.append(('Local USB InGaAs' if local_winusb else 'XP WinSpec InGaAs', 'winspec_ingaas'))
+            else:
+                requirements.append(('PIXIS / CCD via LightField', 'lightfield'))
         else:
             self._setup_help.setText(('Simulation mode — no hardware.\n' if simulation else '') + 'Shamrock spectrograph and the selected Andor detector.')
             requirements = [('Andor Shamrock', selected), ('Andor detector', selected)]
@@ -894,14 +902,7 @@ class _LF6Section(QWidget):
         if (identity.get('acquisition_backend') == 'winusb_local'
                 or not getattr(self._ctrl, 'is_connected', False)
                 and self._winspec_acquisition_backend.currentData() == 'winusb_local'):
-            self._temperature.setText('InGaAs temperature: unverified')
-            self._temperature_detail.setText('Cooling is not controlled by the local backend')
-            self._temperature_monitor.setText('Local WinUSB · experimental')
-            self._temperature_refresh.setEnabled(False)
-            recipe = ('manual exposure and accumulation' if identity.get('max_accumulations')
-                      else '100 ms single frame' if getattr(self._ctrl, 'is_connected', False)
-                      else 'manual acquisition')
-            self._acquisition_condition.setText(f'Acquisition: {recipe} · temperature unverified')
+            self._update_local_winusb_temperature(identity)
             return
         import math
         connected = bool(getattr(self._ctrl, 'is_connected', False)) and self._ctrl.backend == 'winspec_ingaas'
@@ -938,6 +939,53 @@ class _LF6Section(QWidget):
                 label.setText(text)
         if self._temperature_monitor.toolTip() != tooltip:
             self._temperature_monitor.setToolTip(tooltip)
+
+    def _update_local_winusb_temperature(self, identity):
+        import math
+        connected = bool(getattr(self._ctrl, 'is_connected', False))
+        supported = connected and identity.get('supports_temperature_readout') is True
+        paused = bool(getattr(self._ctrl, 'temperature_monitor_paused', False)
+                      or getattr(self._ctrl, 'is_busy', False))
+        switching = self._pending_configuration is not None or bool(getattr(self._ctrl, 'switching_locked', False))
+        self._temperature_refresh.setEnabled(supported and not paused and not switching)
+        self._temperature_refresh.setToolTip(
+            'Read controller temperature status. If needed, initialize the idle detector at 100 ms.'
+            if supported else '')
+        temperature = 'InGaAs temperature: unverified'
+        detail = 'Cooling is not controlled by the local backend'
+        monitor = 'Local WinUSB · experimental'
+        tooltip = ''
+        if supported:
+            data = self._winspec_readback or {}
+            monitor = 'Measurement in progress · Refresh paused' if paused else 'Idle refresh: 10 s'
+            if 'error' in data:
+                tooltip = str(data['error'])
+                if not paused:
+                    monitor = 'Controller temperature read failed'
+            elif (data.get('acquisition_backend') == 'winusb_local' and data.get('temperature_protocol') == 1
+                    and self._winspec_readback_time is not None
+                    and (datetime.now(timezone.utc) - self._winspec_readback_time).total_seconds() <= 15):
+                status = data.get('temperature_status')
+                estimate = data.get('temperature_estimate_c')
+                if status == 'Locked':
+                    temperature = 'InGaAs controller reports locked'
+                    factory_default = data.get('factory_default_c')
+                    if type(factory_default) in (int, float) and math.isfinite(factory_default):
+                        temperature = f'InGaAs Locked · factory default {factory_default:.1f} °C'
+                        detail = 'Current target and measured temperature unavailable · ' + detail
+                elif status == 'Range endpoint':
+                    temperature = 'InGaAs controller reading at range endpoint'
+                elif status == 'Unlocked' and type(estimate) in (int, float) and math.isfinite(estimate):
+                    temperature = f'InGaAs controller estimate {estimate:.1f} °C · Unverified'
+            elif not paused:
+                monitor = 'Waiting for an idle native session and fresh controller readback'
+        self._temperature.setText(temperature)
+        self._temperature_detail.setText(detail)
+        self._temperature_monitor.setText(monitor)
+        self._temperature_monitor.setToolTip(tooltip)
+        recipe = ('manual exposure and accumulation' if identity.get('max_accumulations')
+                  else '100 ms single frame' if connected else '1D acquisition')
+        self._acquisition_condition.setText(f'Acquisition: {recipe} · temperature unverified')
 
     @Slot()
     def _on_connect(self):
@@ -1148,7 +1196,11 @@ class _LF6Section(QWidget):
     @Slot()
     def _request_temperature(self):
         poll = getattr(self._ctrl, "poll_temperature", None)
-        if (self._real_andor or (getattr(self._ctrl, 'identity', {}) or {}).get('backend') == 'winspec_ingaas') and callable(poll):
+        identity = getattr(self._ctrl, 'identity', {}) or {}
+        if (callable(poll) and identity.get('acquisition_backend') == 'winusb_local'
+                and identity.get('supports_temperature_readout') is True):
+            poll(start_local_session=True)
+        elif (self._real_andor or identity.get('backend') == 'winspec_ingaas') and callable(poll):
             poll()
         else:
             self._ctrl.read_temperature()

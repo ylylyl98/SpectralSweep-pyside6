@@ -145,10 +145,7 @@ def format_exposure_token(
     exp_ms = _coerce_float(exposure_ms)
     if exp_ms is None:
         return ""
-    seconds = exp_ms / 1000.0
-    exp_txt = f"{seconds:g}"
-    if str(decimal_style).strip().lower() != "dot":
-        exp_txt = exp_txt.replace(".", "p")
+    exp_txt = format_decimal_token(exp_ms / 1000., decimals=6, decimal_style=decimal_style)
     acc = _coerce_float(accumulations)
     acc_txt = str(int(acc)) if acc is not None else "1"
     return f"{exp_txt}sx{acc_txt}"

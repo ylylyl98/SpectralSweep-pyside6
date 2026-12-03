@@ -68,9 +68,15 @@ from app.lightfield_metadata import bind_lightfield_metadata, set_lightfield_con
 from copy import deepcopy
 from ui.sensor_readout_preflight import ensure_sensor_readout
 from ui.station_pair_controls import PAIR_LABELS, StationPairControls
+from ui.local_exposure import ExposureEditor, local_detector_identity
+from utils.local_exposure import local_exposure
 from app.experiment_metadata import ExperimentMetadataService, instrument_inventory
 from app.paired_spectrum_files import PairedSpectrumFiles
 from app.paired_spectra import PAIRED_STATION_ID, validate_pair_recipes
+from app.devices.scan_average import AveragedScanAdapter, AveragedScanCancelled
+from app.devices.spectrum_alignment import validate_local_pixel_axis
+from app.devices.winusb_ingaas import LocalWinUSBScanCancelled
+from utils.spectral_axis import spectrum_column_headers, validate_pixel_spectrum
 from utils.filename_builder import format_compact_number, format_decimal_token, format_power_uw_decimal, sample_folder_name, sanitize_token
 from utils.mcd_common import (
     mcd_coordinates as _mcd_coordinates,
@@ -162,8 +168,9 @@ class _OpticalSequenceWidget(QWidget):
     changed = Signal()
     rowStructureChanged = Signal(object)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, controller=None):
         super().__init__(parent)
+        self._controller = controller
         layout = QVBoxLayout(self)
         layout.setContentsMargins(7, 5, 7, 6)
         layout.setSpacing(5)
@@ -248,6 +255,11 @@ class _OpticalSequenceWidget(QWidget):
                 frames=int(cfg.lf6.accumulations),
             )
         ])
+        if controller is not None:
+            for name in ('connected', 'disconnected'):
+                signal = getattr(controller, name, None)
+                if signal is not None:
+                    signal.connect(self._refresh_exposure_editors)
 
     @Slot(float)
     def follow_actual_center(self, center_nm: float) -> None:
@@ -291,7 +303,8 @@ class _OpticalSequenceWidget(QWidget):
         spin.valueChanged.connect(self.changed)
         return spin
 
-    def _append_row(self, condition: OpticalCondition, row: int | None = None, *, insert: bool = True) -> None:
+    def _append_row(self, condition: OpticalCondition, row: int | None = None, *, insert: bool = True,
+                    exposure_draft=None) -> None:
         if row is None:
             row = self._table.rowCount()
         if insert:
@@ -310,7 +323,8 @@ class _OpticalSequenceWidget(QWidget):
         self._table.setItem(row, 0, enabled_item)
         self._table.setItem(row, 1, QTableWidgetItem(condition.name))
         self._table.setCellWidget(row, 2, self._make_center_spin(condition.center_nm))
-        self._table.setCellWidget(row, 3, self._make_exposure_spin(condition.exposure_ms))
+        exposure = self._make_exposure_spin(condition.exposure_ms if condition.backend else cfg.lf6.exposure_ms)
+        self._table.setCellWidget(row, 3, exposure)
         self._table.setCellWidget(row, 4, self._make_frames_spin(condition.frames))
         setup = _NoWheelComboBox()
         for label, backend in [
@@ -324,8 +338,36 @@ class _OpticalSequenceWidget(QWidget):
             "At measurement execution, MFF101 routes and verifies this setup's light path "
             "when automatic routing is enabled. Configure positions in Settings > MFF101 light paths."
         )
-        setup.currentIndexChanged.connect(self.changed)
         self._table.setCellWidget(row, 5, setup)
+        exposure.recipe_editor = ExposureEditor(exposure, follow=False)
+        tagged_exposure = (exposure_draft or {}).get('local_winusb_exposure_ms')
+        has_local_draft = (not condition.backend and type(tagged_exposure) in (int, float)
+                           and math.isfinite(tagged_exposure) and tagged_exposure > 0)
+        decimals, minimum, maximum, _ = exposure.recipe_editor.normal_range
+        fits_normal = (minimum <= condition.exposure_ms <= maximum
+                       and round(condition.exposure_ms, decimals) == condition.exposure_ms)
+        local_configured = cfg.lf6.winspec_acquisition_backend == 'winusb_local'
+        legacy_local_only = not condition.backend and local_configured and not fits_normal
+        if not condition.backend and not has_local_draft and not legacy_local_only:
+            with QSignalBlocker(exposure):
+                exposure.setValue(condition.exposure_ms)
+        identity = local_detector_identity(self._controller, setup.currentData())
+        exposure.recipe_editor.select(identity)
+        if has_local_draft:
+            exposure.recipe_editor.restore_session_fields(exposure_draft)
+            if identity is None or not local_exposure(identity).accepts(tagged_exposure):
+                self._pending_exposure(exposure, tagged_exposure)
+        elif identity is not None and local_exposure(identity).accepts(condition.exposure_ms):
+            with QSignalBlocker(exposure):
+                exposure.setValue(condition.exposure_ms)
+        # A saved recipe can be restored before its WinUSB device is connected.
+        # Preserve its exact exposure until the device can validate it.
+        planned_setup = setup.currentData() or self._current_setup_for_restore()
+        if (not has_local_draft and local_configured and (planned_setup == 'winspec_ingaas' or legacy_local_only)
+                and exposure.value() != condition.exposure_ms):
+            self._pending_exposure(exposure, condition.exposure_ms)
+        exposure.valueChanged.connect(lambda _value: self._exposure_edited(setup, exposure))
+        setup.currentIndexChanged.connect(lambda _index: self._setup_changed(setup, exposure))
         combine = _NoWheelComboBox()
         combine.addItem('Device EPF', 'device')
         combine.addItem('Average', 'average')
@@ -335,6 +377,51 @@ class _OpticalSequenceWidget(QWidget):
         self._table.setCellWidget(row, 6, combine)
         self._set_row_enabled(row, condition.enabled)
         self._table.setRowHeight(row, max(32, self._table.cellWidget(row, 2).sizeHint().height() + 2))
+
+    def _setup_changed(self, setup, exposure):
+        self._pending_exposure(exposure, None)
+        exposure.recipe_editor.select(local_detector_identity(self._controller, setup.currentData()))
+        self.changed.emit()
+
+    def _exposure_edited(self, setup, exposure):
+        if setup.currentData() or exposure.recipe_editor.capability is not None:
+            self._pending_exposure(exposure, None)
+
+    def _current_setup_for_restore(self):
+        if getattr(self._controller, 'is_connected', False):
+            return self._controller.backend
+        return cfg.lf6.backend
+
+    @staticmethod
+    def _pending_exposure(exposure, value):
+        exposure.setProperty('pendingLocalExposureMs', value)
+        if value is None:
+            exposure.recipe_editor.restore_tooltip()
+        else:
+            exposure.setToolTip(f'Saved Local WinUSB exposure: {value:g} ms. '
+                                'Connect the detector to verify, or enter a new exposure.')
+
+    def _refresh_exposure_editors(self):
+        for row in range(self._table.rowCount()):
+            setup = self._table.cellWidget(row, 5)
+            exposure = self._table.cellWidget(row, 3)
+            identity = local_detector_identity(self._controller, setup.currentData())
+            previous = exposure.recipe_editor.capability
+            value = exposure.property('pendingLocalExposureMs')
+            if setup.currentData() and cfg.lf6.winspec_acquisition_backend != 'winusb_local' and identity is None:
+                value = None
+                self._pending_exposure(exposure, None)
+            elif previous is not None and identity is None and setup.currentData() == 'winspec_ingaas':
+                value = exposure.value() if value is None else value
+                self._pending_exposure(exposure, value)
+            exposure.recipe_editor.select(identity)
+            if value is not None and identity is not None and local_exposure(identity).accepts(value):
+                with QSignalBlocker(exposure):
+                    exposure.setValue(value)
+                    self._pending_exposure(exposure, None)
+            elif value is not None:
+                self._pending_exposure(exposure, value)
+        self.changed.emit()
 
     def _set_row_enabled(self, row: int, enabled: bool) -> None:
         for column in (1, 2, 3, 4, 5, 6):
@@ -379,31 +466,45 @@ class _OpticalSequenceWidget(QWidget):
                 or not isinstance(frames, QSpinBox)):
             return None
         name = name_item.text() if name_item is not None else ""
+        backend = str(self._table.cellWidget(row, 5).currentData())
+        pending_exposure = (exposure.property('pendingLocalExposureMs')
+                            if backend == 'winspec_ingaas' or exposure.recipe_editor.capability is not None else None)
         return OpticalCondition(
             enabled=bool(enabled and enabled.checkState() == Qt.CheckState.Checked),
             name=name if raw else name.strip() or f"C{row + 1}",
             center_nm=float(center.value()),
-            exposure_ms=float(exposure.value()),
+            exposure_ms=float(exposure.value() if pending_exposure is None else pending_exposure),
             frames=int(frames.value()),
-            backend=str(self._table.cellWidget(row, 5).currentData()),
+            backend=backend,
             reduction=str(self._table.cellWidget(row, 6).currentData()),
         )
 
     def raw_conditions(self) -> list[dict]:
         """Capture table text exactly, including blank/partial names."""
-        return [condition.as_dict() for row in range(self._table.rowCount())
+        return [{**condition.as_dict(), **self._current_exposure_draft(row, condition)}
+                for row in range(self._table.rowCount())
                 if (condition := self._read_condition(row, raw=True)) is not None]
 
+    def _current_exposure_draft(self, row, condition):
+        if condition.backend:
+            return {}
+        exposure = self._table.cellWidget(row, 3)
+        fields = exposure.recipe_editor.capture_session_fields()
+        pending = exposure.property('pendingLocalExposureMs')
+        if pending is not None:
+            fields['local_winusb_exposure_ms'] = pending
+        return fields
+
     def set_conditions(self, conditions: list[OpticalCondition | dict]) -> None:
-        parsed: list[OpticalCondition] = []
+        parsed = []
         for index, condition in enumerate(conditions):
             if isinstance(condition, OpticalCondition):
-                parsed.append(condition)
+                parsed.append((condition, None))
                 continue
             if not isinstance(condition, dict):
                 continue
             try:
-                parsed.append(OpticalCondition(
+                recipe = OpticalCondition(
                     enabled=bool(condition.get("enabled", True)),
                     name=str(condition.get("name", f"C{index + 1}")),
                     center_nm=float(condition["center_nm"]),
@@ -413,16 +514,17 @@ class _OpticalSequenceWidget(QWidget):
                     frames=int(condition["frames"]),
                     backend=str(condition.get('backend', '')),
                     reduction=str(condition.get('reduction', 'device')),
-                ))
+                )
+                parsed.append((recipe, condition if not recipe.backend else None))
             except (KeyError, TypeError, ValueError):
                 continue
         if not parsed:
-            parsed = [OpticalCondition(True, "C1", 720.0, 30.0, 1)]
+            parsed = [(OpticalCondition(True, "C1", 720.0, 30.0, 1), None)]
         with batch_table_updates(self._table), QSignalBlocker(self._table):
             self._table.setRowCount(0)
             self._table.setRowCount(len(parsed))
-            for row, condition in enumerate(parsed):
-                self._append_row(condition, row, insert=False)
+            for row, (condition, exposure_draft) in enumerate(parsed):
+                self._append_row(condition, row, insert=False, exposure_draft=exposure_draft)
         self._resize_table_height()
         self._table.selectRow(0)
         self.rowStructureChanged.emit(range(len(parsed)))
@@ -457,7 +559,7 @@ class _OpticalSequenceWidget(QWidget):
                                      previous.exposure_ms, previous.frames,
                                      previous.backend, previous.reduction)
         with QSignalBlocker(self._table):
-            self._append_row(condition)
+            self._append_row(condition, exposure_draft=self._current_exposure_draft(row - 1, previous))
             self._table.selectRow(self._table.rowCount() - 1)
         self._resize_table_height()
         self.rowStructureChanged.emit((row,))
@@ -471,7 +573,7 @@ class _OpticalSequenceWidget(QWidget):
         duplicate = OpticalCondition(source.enabled, f"{source.name}_copy", source.center_nm,
                                      source.exposure_ms, source.frames, source.backend, source.reduction)
         with QSignalBlocker(self._table):
-            self._append_row(duplicate, row + 1)
+            self._append_row(duplicate, row + 1, exposure_draft=self._current_exposure_draft(row, source))
             self._table.selectRow(row + 1)
         self._resize_table_height()
         self.rowStructureChanged.emit((row + 1,))
@@ -497,9 +599,11 @@ class _OpticalSequenceWidget(QWidget):
         destination = self._read_condition(target, raw=True)
         if source is None or destination is None:
             return
+        source_exposure = self._current_exposure_draft(row, source)
+        destination_exposure = self._current_exposure_draft(target, destination)
         with QSignalBlocker(self._table):
-            self._append_row(destination, row, insert=False)
-            self._append_row(source, target, insert=False)
+            self._append_row(destination, row, insert=False, exposure_draft=destination_exposure)
+            self._append_row(source, target, insert=False, exposure_draft=source_exposure)
             self._table.selectRow(target)
         self.rowStructureChanged.emit((row, target))
         self.changed.emit()
@@ -776,7 +880,6 @@ def _wait_lambda(lf6, target_nm: float, tol_nm: float = 1.0,
 
 def _get_wavelengths(spec, lf6, center_nm: float, tol_nm: float) -> np.ndarray:
     from app.devices.winspec_scan_adapter import WinSpecScanAdapter
-    from app.devices.scan_average import AveragedScanAdapter
     if isinstance(spec, (WinSpecScanAdapter, AveragedScanAdapter)):
         # The raw setup exposes pixels; never fall back to it for scan headers.
         return spec.calibration_wavelengths()
@@ -812,24 +915,27 @@ def _get_wavelengths(spec, lf6, center_nm: float, tol_nm: float) -> np.ndarray:
     return np.array([])
 
 
-def _read_intensity(spec, expected_len: int, *, expected_wavelengths=None) -> np.ndarray:
+def _read_intensity(spec, expected_len: int, *, expected_wavelengths=None, axis_unit="nm") -> np.ndarray:
     from app.devices.winspec_scan_adapter import WinSpecScanAdapter
-    from app.devices.scan_average import AveragedScanAdapter
     if expected_wavelengths is not None:
         # A map has fixed CSV headers. Never discard an adapter's validation
-        # failure or attach its counts to a different wavelength axis.
+        # failure or attach its counts to a different spectral axis.
         spectrum = spec.acquire()
+        label = "detector pixel" if axis_unit == "pixel" else "wavelength"
         if not isinstance(spectrum, tuple) or len(spectrum) < 2:
-            raise RuntimeError('No wavelength axis returned for the scan frame')
+            raise RuntimeError(f'No {label} axis returned for the scan frame')
+        counts = np.asarray(spectrum[1], dtype=float)
+        if axis_unit == "pixel":
+            validate_pixel_spectrum(expected_wavelengths, spectrum[0], counts)
+            return counts
         axis = np.asarray(spectrum[0], dtype=float).ravel()
         expected = np.asarray(expected_wavelengths, dtype=float).ravel()
         if (axis.shape != expected.shape or axis.size != expected_len
                 or not np.all(np.isfinite(axis)) or not np.all(np.isfinite(expected))
                 or not np.allclose(axis, expected, rtol=0., atol=0.00005)):
             raise RuntimeError('Wavelength calibration changed within the scan CSV; frame discarded')
-        counts = np.asarray(spectrum[1], dtype=float)
         if counts.shape != (expected_len,):
-            raise RuntimeError('Acquired frame shape differs from scan wavelength headers')
+            raise RuntimeError(f'Acquired frame shape differs from scan {label} headers')
         return counts
     if isinstance(spec, (WinSpecScanAdapter, AveragedScanAdapter)):
         _, counts = spec.acquire()
@@ -867,8 +973,7 @@ def _is_in_bounds(vtg: float, vbg: float, vbias: float, safety: dict) -> bool:
 
 
 def _format_exposure_seconds_token(exp_ms: float) -> str:
-    return f"{int(exp_ms // 1000)}" if exp_ms % 1000 == 0 else format_decimal_token(
-        exp_ms / 1000.0, decimals=3, decimal_style="dot")
+    return format_decimal_token(exp_ms / 1000., decimals=6, decimal_style='dot')
 
 
 def _format_axis_range_token(axis_name: str, desc: dict) -> str:
@@ -1027,6 +1132,23 @@ def _build_csv_metadata_text(
     # their exact counts. Both produce the same human-readable export.
     all_count = int(params["all_point_count"]) if "all_point_count" in params else len(params["all_points"])
     valid_count = int(params["valid_point_count"]) if "valid_point_count" in params else len(params["valid_points"])
+    pixel_axis = params.get("axis_unit") == "pixel"
+    if pixel_axis:
+        spectral_metadata = [
+            "# Spectral_axis_unit: pixel",
+            "# Wavelength_calibration: uncalibrated",
+            f"# Detector_pixel_start: {int(wls[0])}",
+            f"# Detector_pixel_end: {int(wls[-1])}",
+            f"# Detector_pixel_count: {int(wls.size)}",
+        ]
+    elif wls.size:
+        spectral_metadata = [
+            f"# Wavelength_start_nm: {float(wls[0]):.2f}",
+            f"# Wavelength_end_nm: {float(wls[-1]):.2f}",
+            f"# Wavelength_pixels: {int(wls.size)}",
+        ]
+    else:
+        spectral_metadata = ["# Detector-specific wavelengths are stored in the paired spectrum CSVs."]
 
     lines = [
         "# MegaSweep Data File",
@@ -1096,10 +1218,7 @@ def _build_csv_metadata_text(
         f"# Center_nm: {params['center_nm']:.2f}",
         f"# Exposure_ms: {params['exp_ms']}",
         f"# Frames_EPF: {1 if params.get('reduction') == 'average' else params['frames']}",
-        *([f"# Wavelength_start_nm: {float(wls[0]):.2f}",
-           f"# Wavelength_end_nm: {float(wls[-1]):.2f}",
-           f"# Wavelength_pixels: {int(wls.size)}"] if wls.size else
-          ["# Detector-specific wavelengths are stored in the paired spectrum CSVs."]),
+        *spectral_metadata,
         "#",
         "# === Hardware ===",
         f"# SMU_Connected: {smu_connected}",
@@ -1128,7 +1247,8 @@ def _build_csv_metadata_text(
         "# Ibg_A: Back-gate current (A)",
         "# Itg_A: Top-gate current (A)",
         "# Ibias_A: Bias current (A)",
-        "# [wavelength columns follow: values in nm]",
+        ("# [detector pixel columns follow: pixel_1 through pixel_512]" if pixel_axis
+         else "# [wavelength columns follow: values in nm]"),
     ])
     return "\n".join(lines) + "\n"
 
@@ -2256,12 +2376,19 @@ class _MegaSweepWorker(QObject):
     def _emit_log(self, msg: str):
         self.log.emit(f"[{self._ts()}] {msg}")
 
+    def _stopped_by_user(self, exc: Exception) -> bool:
+        if isinstance(exc, (LocalWinUSBScanCancelled, AveragedScanCancelled)):
+            return True
+        if getattr(self._lf6, "local_winusb_active", False):
+            return False
+        return self._stop.is_set() and not isinstance(exc, _MegaSweepPairError)
+
     @Slot()
     def run(self):
         try:
             self._run_sweep(self._p)
         except Exception as exc:
-            if self._stop.is_set() and not isinstance(exc, _MegaSweepPairError):
+            if self._stopped_by_user(exc):
                 self._emit_log('Optical sequence stopped.')
             else:
                 self.error.emit(str(exc))
@@ -2335,6 +2462,9 @@ class _MegaSweepWorker(QObject):
                 if self._metadata_run is not None:
                     bind_lightfield_metadata(self._lf6, self._metadata_run)
                     set_lightfield_context(self._lf6, purpose='validation', optical_condition=condition['name'])
+                if getattr(self._lf6, "scan_axis_unit", "nm") == "pixel":
+                    validate_local_pixel_axis(prepared.calibration_wavelengths())
+                    continue
                 if condition.get('reduction') == 'average':
                     self._emit_log(f"Validating {condition['name']}: one single-exposure spectrum before gate writes (not part of the map).")
                     axis = prepared.validate_spectrum()
@@ -2399,7 +2529,7 @@ class _MegaSweepWorker(QObject):
             except _MegaSweepStopRequested:
                 break
             except Exception as exc:
-                if self._stop.is_set() and not isinstance(exc, _MegaSweepPairError):
+                if self._stopped_by_user(exc):
                     break
                 map_failed = True
                 raise
@@ -2441,8 +2571,12 @@ class _MegaSweepWorker(QObject):
             prepare = getattr(self._lf6, "configure_for_acquisition", None)
             if not callable(prepare):
                 raise AttributeError("LF6 acquisition preparation surface is unavailable")
-            prepare(center_nm=float(p["center_nm"]), exposure_ms=float(p["exp_ms"]), frames=int(p["frames"]))
+            options = {"stop_event": self._stop} if getattr(self._lf6, "local_winusb_active", False) else {}
+            prepare(center_nm=float(p["center_nm"]), exposure_ms=float(p["exp_ms"]),
+                    frames=int(p["frames"]), **options)
 
+        except LocalWinUSBScanCancelled:
+            raise
         except Exception as exc:
             raise RuntimeError(
                 f"Could not apply optical condition "
@@ -2471,11 +2605,18 @@ class _MegaSweepWorker(QObject):
             fp = pair_files.manifest_path
             meta_fp = fp.with_suffix(".meta.txt")
             wls = np.array([])
+            axis_unit = None
         else:
             pair_files = None
             self._apply_optical_settings(p, spec, lf6)
-            self._emit_log("Acquiring wavelength calibration...")
-            wls = _get_wavelengths(spec, lf6, float(p["center_nm"]), tol_nm=1.0)
+            axis_unit = getattr(self._lf6, "scan_axis_unit", "nm")
+            if axis_unit == "pixel":
+                self._emit_log("Using native detector pixels 1 through 512.")
+                wls = validate_local_pixel_axis(spec.calibration_wavelengths())
+                p["axis_unit"] = axis_unit
+            else:
+                self._emit_log("Acquiring wavelength calibration...")
+                wls = _get_wavelengths(spec, lf6, float(p["center_nm"]), tol_nm=1.0)
             if wls.size <= 2:
                 raise RuntimeError(
                     f"Could not obtain wavelength calibration for "
@@ -2498,11 +2639,13 @@ class _MegaSweepWorker(QObject):
             cols.extend(["Vbias2_set", "Vbias2_meas", "Ibias2_A"])
         completed_points = 0
         status = "Running"
+        pixel_axis = axis_unit == "pixel"
+        axis_key = "detector_pixels" if pixel_axis else "wavelengths"
         if self._metadata_run is not None:
             projection_params = _metadata_projection_params(p)
             initial_shared_state = self._metadata_run.record_compatibility_state(
                 meta_fp.name,
-                {"params": projection_params, "wavelengths": wls.tolist(),
+                {"params": projection_params, axis_key: wls.tolist(),
                  "status": status, "completed_points": completed_points},
             )
             if initial_shared_state is None:
@@ -2520,8 +2663,7 @@ class _MegaSweepWorker(QObject):
                           "optical_condition": p.get("condition_name")},
             )
         if pair_files is None:
-            # Wavelength columns use four decimals on every page.
-            wl_str = np.array([f"{float(x):.4f}" for x in wls], dtype="U")
+            wl_str = np.array(spectrum_column_headers(wls, axis_unit), dtype="U")
             header = np.concatenate((np.array(cols, dtype="U"), wl_str)).reshape(1, -1)
             with open(fp, "w", newline="") as fh:
                 np.savetxt(fh, header, fmt="%s", delimiter=",")
@@ -2594,7 +2736,10 @@ class _MegaSweepWorker(QObject):
                             raise _MegaSweepStopRequested()
 
                     vbg_m, vtg_m, vbias_m, Ibg, Itg, Ib = _read_point_electrical(iv)
-                    set_lightfield_context(self._lf6, output_file=fp, point_index=done, Vtg_set=float(vtg), Vbg_set=float(vbg), Vbias_set=float(vbias))
+                    set_lightfield_context(
+                        self._lf6, output_file=fp, point_index=done, Vtg_set=float(vtg),
+                        Vbg_set=float(vbg), Vbias_set=float(vbias), axis_unit=axis_unit,
+                    )
                     second_readings = []
                     if bias2_active:
                         second_target = point["Vbias2_set"]
@@ -2632,7 +2777,8 @@ class _MegaSweepWorker(QObject):
                                         for backend in pair_files.backends if backend not in paths]
                             raise _MegaSweepPairError("Incomplete detector pair. " + ". ".join(failures))
                     else:
-                        y = _read_intensity(spec, int(wls.size), expected_wavelengths=wls) if spec is not None else np.full(wls.size, NAN, dtype=float)
+                        y = (_read_intensity(spec, int(wls.size), expected_wavelengths=wls, axis_unit=axis_unit)
+                             if spec is not None else np.full(wls.size, NAN, dtype=float))
                         row = np.concatenate((prefix, y)).reshape(1, -1)
                         np.savetxt(fh, row, fmt="%.6e", delimiter=",")
                     completed_points = done
@@ -2656,7 +2802,7 @@ class _MegaSweepWorker(QObject):
             self._emit_log("Stopped by user.")
             raise
         except Exception as exc:
-            if self._stop.is_set() and not isinstance(exc, _MegaSweepPairError):
+            if self._stopped_by_user(exc):
                 status = 'Stopped'
                 raise _MegaSweepStopRequested()
             status = "Failed"
@@ -2670,13 +2816,13 @@ class _MegaSweepWorker(QObject):
                 try:
                     shared_state = self._metadata_run.record_compatibility_state(
                         meta_fp.name,
-                        {"params": projection_params, "wavelengths": wls.tolist(),
+                        {"params": projection_params, axis_key: wls.tolist(),
                          "status": status, "completed_points": completed_points},
                     )
                     if shared_state is None:
                         raise RuntimeError("shared compatibility metadata could not be recorded")
                     legacy_params = dict(shared_state.get("params", {}))
-                    legacy_wls = np.asarray(shared_state.get("wavelengths", wls.tolist()), dtype=float)
+                    legacy_wls = np.asarray(shared_state.get(axis_key, wls.tolist()), dtype=float)
                 except Exception as exc:
                     self._metadata_run.mark_metadata_failure(exc, event="compatibility_state")
                     if original_error is None:
@@ -2691,7 +2837,9 @@ class _MegaSweepWorker(QObject):
                             "rows": int(completed_points)},
                     scientific_metadata={
                         "axis_a": p.get("axis_a"), "axis_b": p.get("axis_b"),
-                        "wavelength_count": int(wls.size),
+                        **({"axis_unit": "pixel", "detector_pixel_count": int(wls.size),
+                            "calibration_status": "uncalibrated"} if pixel_axis
+                           else {"wavelength_count": int(wls.size)}),
                         "completed_points": int(completed_points),
                         "status": status,
                     },
@@ -2833,7 +2981,7 @@ class MegaSweepPanel(QWidget):
             expanded=False,
         )
 
-        self._optical_widget = _OpticalSequenceWidget()
+        self._optical_widget = _OpticalSequenceWidget(controller=self._lf6)
         center_signal = getattr(self._lf6, "center_wavelength_actual", None)
         if center_signal is not None:
             center_signal.connect(self._optical_widget.follow_actual_center)
@@ -3986,6 +4134,13 @@ class MegaSweepPanel(QWidget):
                 "Enable at least one optical condition before running.",
             )
             return False
+        if not pair_backend:
+            for condition in enabled_conditions:
+                identity = local_detector_identity(self._lf6, condition.get('backend'))
+                if identity is not None and not local_exposure(identity).accepts(condition['exposure_ms']):
+                    QMessageBox.critical(self, 'Invalid Local WinUSB exposure',
+                                         f"Check the exposure for optical condition {condition['name']}.")
+                    return False
         if any(c.get('backend') or c.get('reduction') == 'average' for c in enabled_conditions):
             active = getattr(self._lf6, 'backend', '')
             connected = set(getattr(self._lf6, 'connected_backends', ()))

@@ -37,6 +37,7 @@ from app.engine.magnet_preparation import (
 from app.lightfield_metadata import bind_lightfield_metadata, set_lightfield_context
 from app.engine.mcd_paired_spectra import MCDPairedSpectra
 from ui.station_pair_controls import StationPairControls
+from ui.local_exposure import ExposureEditor
 from copy import deepcopy
 from ui.sensor_readout_preflight import ensure_sensor_readout
 from app.experiment_metadata import ExperimentMetadataService, instrument_inventory
@@ -70,6 +71,14 @@ class _LightFieldRotationService:
         self.wavelengths = None
         self.station_pair = None
 
+    @property
+    def axis_unit(self):
+        return "nm" if self.station_pair else getattr(self._lf6, "scan_axis_unit", "nm")
+
+    @property
+    def local_winusb_active(self):
+        return not self.station_pair and bool(getattr(self._lf6, "local_winusb_active", False))
+
     def prepare(self, _stop_event):
         if self._lf6 is None or not getattr(self._lf6, "is_connected", False):
             raise RuntimeError("LightField is not connected")
@@ -95,7 +104,7 @@ class _LightFieldRotationService:
         if ready is not None and not bool(ready() if callable(ready) else ready):
             raise RuntimeError("LightField is not ready; shared controller did not publish READY")
 
-    def configure(self, *, center_nm=None, exposure_ms=None, frames=None):
+    def configure(self, *, center_nm=None, exposure_ms=None, frames=None, stop_event=None):
         """Use only the established LightField controller surface."""
         if self.station_pair:
             return {"dual_detector_recipes": self.station_pair.recipes}
@@ -109,7 +118,9 @@ class _LightFieldRotationService:
             # evidence-backed readiness/writeability surface before writing.
             prepare = getattr(self._lf6, "configure_for_acquisition", None)
             if callable(prepare) and exposure_ms is not None and frames is not None:
-                return prepare(center_nm=float(center_nm), exposure_ms=float(exposure_ms), frames=int(frames))
+                options = {"stop_event": stop_event} if self.local_winusb_active else {}
+                return prepare(center_nm=float(center_nm), exposure_ms=float(exposure_ms),
+                               frames=int(frames), **options)
             prepare = getattr(spectrometer, "configure_for_acquisition", None)
             if not callable(prepare):
                 raise RuntimeError("LightField acquisition preparation surface is unavailable")
@@ -194,6 +205,7 @@ class _LightFieldRotationService:
             raise RuntimeError("LightField spectrometer is unavailable")
         result = {}
         completed = threading.Event()
+        local_winusb = self.local_winusb_active
 
         def capture() -> None:
             try:
@@ -212,7 +224,9 @@ class _LightFieldRotationService:
         )
         capture_thread.start()
         while not completed.wait(0.05):
-            if not stop_event.is_set():
+            if local_winusb or not stop_event.is_set():
+                # Local capture observes the shared stop event. Keep this worker
+                # in the run until the native request returns from draining.
                 continue
             abort = getattr(spectrometer, "abort_acquisition", None)
             try:
@@ -232,6 +246,12 @@ class _LightFieldRotationService:
         raw = result.get("value")
         if not isinstance(raw, tuple) or len(raw) < 2:
             raise RuntimeError("LightField returned an invalid spectrum")
+        if local_winusb:
+            wavelengths = np.asarray(raw[0], dtype=float)
+            counts = np.asarray(raw[1], dtype=float)
+            if wavelengths.ndim != 1 or counts.ndim != 1:
+                raise RuntimeError("Local InGaAs returned a non-1D spectrum")
+            return wavelengths.tolist(), counts.tolist(), self._last_position
         wavelengths = np.asarray(raw[0], dtype=float).ravel()
         counts = np.asarray(raw[1], dtype=float)
         while counts.ndim > 1:
@@ -470,6 +490,7 @@ class MCD2100Panel(QWidget):
         self._legacy_table_api = False
         self._wire_controller()
         self._load_config()
+        self._local_exposure = ExposureEditor(self.lf_exposure, self._lf6)
         if self._detached_after_completion:
             self._show_completed_detach()
         self._refresh_controls()
@@ -1027,6 +1048,7 @@ class MCD2100Panel(QWidget):
         self._plot = create_plot()
         self._plot.setMinimumHeight(180)
         self._plot.setLabel("bottom", "Wavelength", units="nm")
+        self._plot_axis_unit = "nm"
         self._plot.setLabel("left", "Intensity", units="counts")
         self._plot_overlay = pg.TextItem("No spectrum yet", color="#4b5563", anchor=(0, 0))
         self._plot_overlay.setPos(0, 0)
@@ -2085,7 +2107,8 @@ class MCD2100Panel(QWidget):
         settings.angles_deg = self._finite_list(self.angles.text(), "Angles")
         settings.rotator = self.rotator.currentText()
         settings.lf_center_nm = self.lf_center.value()
-        settings.lf_exposure_ms = self.lf_exposure.value()
+        if self._local_exposure.capability is None:
+            settings.lf_exposure_ms = self.lf_exposure.value()
         settings.lf_frames = self.lf_frames.value()
         settings.vtg_v = self.vtg.value(); settings.vbg_v = self.vbg.value(); settings.vbias_v = self.vbias.value()
         settings.gate_ratio = self._gate_ratio()
@@ -2113,7 +2136,8 @@ class MCD2100Panel(QWidget):
             "start_field_t": lambda v: self.start_field.setText(str(v)),
             "stop_field_t": lambda v: self.stop_field.setText(str(v)),
             "lf_center_nm": lambda v: self.lf_center.setValue(float(v)),
-            "lf_exposure_ms": lambda v: self.lf_exposure.setValue(float(v)),
+            "lf_exposure_ms": lambda v: self._local_exposure.restore_session_fields(
+                {"lf_exposure_ms": float(v)}, "lf_exposure_ms"),
             "lf_frames": lambda v: self.lf_frames.setValue(int(v)),
             "vtg_v": lambda v: self.vtg.setValue(float(v)),
             "vbg_v": lambda v: self.vbg.setValue(float(v)),
@@ -2188,7 +2212,7 @@ class MCD2100Panel(QWidget):
             "voltage_settle_s": self.voltage_settle.value(),
             "vtg_v": self.vtg.value(), "vbg_v": self.vbg.value(), "vbias_v": self.vbias.value(),
             "lf_center_nm": self.lf_center.value(),
-            "lf_exposure_ms": self.lf_exposure.value(),
+            **self._local_exposure.capture_session_fields("lf_exposure_ms"),
             "lf_frames": self.lf_frames.value(),
             "temperature_control_enabled": self.temperature_control_enabled.isChecked(),
             "sample_target_k": self.sample_target.value(),
@@ -2288,8 +2312,7 @@ class MCD2100Panel(QWidget):
         self._on_gate_factors_changed()
         if state.get("gate_mode") in {"voltage", "coordinates"}:
             self._gate_mode.setCurrentIndex(self._gate_mode.findData(state["gate_mode"]))
-        for widget, key in ((self.lf_center, "lf_center_nm"), (self.lf_exposure, "lf_exposure_ms"),
-                            (self.lf_frames, "lf_frames")):
+        for widget, key in ((self.lf_center, "lf_center_nm"), (self.lf_frames, "lf_frames")):
             try:
                 if key in state:
                     widget.setValue(float(state[key]))
@@ -2321,6 +2344,7 @@ class MCD2100Panel(QWidget):
         self._show_log_chk.setChecked(bool(state.get("log_visible", False)))
         if self._show_log_chk.isChecked() and self._plot_log_splitter.sizes()[1] < 80:
             self._plot_log_splitter.setSizes([520, 140])
+        self._local_exposure.restore_session_fields(state, "lf_exposure_ms")
 
     def set_externally_busy(self, busy: bool):
         self._externally_busy = bool(busy)
@@ -3585,9 +3609,18 @@ class MCD2100Panel(QWidget):
         curve.setData(np.asarray(wavelengths), np.asarray(counts))
         self.polarization_value.setText(f"{label} at {field_t:+.6g} T")
 
+    def _set_plot_axis_unit(self, axis_unit: str) -> None:
+        if axis_unit != self._plot_axis_unit:
+            self._curve_a.clear()
+            self._curve_b.clear()
+            self._plot.setLabel("bottom", "Pixel" if axis_unit == "pixel" else "Wavelength",
+                                units="" if axis_unit == "pixel" else "nm")
+            self._plot_axis_unit = axis_unit
+
     @Slot(object)
     def _on_spectrum_event(self, event: dict[str, Any]) -> None:
         """Consume only the structured, post-durable observer event."""
+        self._set_plot_axis_unit(event.get("axis_unit", self._plot_axis_unit))
         wavelengths = event.get("wavelengths", [])
         counts = event.get("counts", [])
         label = str(event.get("label", "A"))

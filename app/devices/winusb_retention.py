@@ -70,13 +70,13 @@ def _identity(meta):
 
 def _saved_snapshot(output, sidecar, *, members=False, expected_snapshot=None):
     """Validate the durable export and reconstruct the exact detector bytes."""
-    record = _json(sidecar)
+    from app.experiment_metadata import ExperimentMetadataService, _portable_settings
+    record = ExperimentMetadataService.load_metadata(sidecar, migrate=False)
     if record.get('status') != 'completed' or record.get('metadata_status') == 'degraded':
         raise ValueError('Experiment save is incomplete')
     snapshot = record['settings']['requested']['acquisition_time_snapshot']
     native = snapshot['native_capture']
     if expected_snapshot is not None:
-        from app.experiment_metadata import _portable_settings
         expected = _portable_settings(expected_snapshot, Path(output).parent)
         if (native != expected['native_capture']
                 or snapshot['raw_accumulated_counts'] != expected['raw_accumulated_counts']):

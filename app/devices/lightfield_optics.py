@@ -6,6 +6,9 @@ from app.lightfield_capture_guard import (
     LightFieldAcquisitionStalled, LightFieldCaptureOwnershipError, get_capture_guard,
 )
 
+# Acceptance tolerance for SDK setting readback, not wavelength calibration accuracy.
+LIGHTFIELD_CENTER_TOLERANCE_NM = 0.01
+
 
 def _checked(setup, call):
     """Reject a late SDK reply before dispatching another optics operation."""

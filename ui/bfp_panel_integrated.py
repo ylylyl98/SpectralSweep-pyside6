@@ -58,6 +58,7 @@ from utils.bfp_analysis import (
 )
 from utils.bfp_io import (
     FullImageData,
+    binned_axis_unit,
     detect_csv_mode,
     interpolate_1d_to_reference,
     interp_image_to_grid,
@@ -68,6 +69,7 @@ from utils.bfp_io import (
     save_full_image_csv,
 )
 from utils.config import cfg
+from utils.spectral_axis import validate_pixel_spectrum
 from utils.filename_builder import sample_folder_name
 from app.lightfield_metadata import bind_lightfield_metadata, set_lightfield_context
 from copy import deepcopy
@@ -75,6 +77,7 @@ from ui.sensor_readout_preflight import ensure_sensor_readout
 from ui.spectrum_pair import SpectrumPairCapture, SpectrumPairDisplay
 from ui.station_pair_controls import PAIR_LABELS, StationPairControls
 from ui.center_follow import follow_actual_center
+from ui.local_exposure import ExposureEditor
 from app.experiment_metadata import ExperimentMetadataService, instrument_inventory
 
 
@@ -328,7 +331,7 @@ def _save_figure_atomic(path: Path, fig: Figure, dpi: int = 300) -> None:
     tmp.replace(path)
 
 
-def _save_png(path: Path, data: np.ndarray, wls: np.ndarray, y_axis: Optional[np.ndarray] = None, scale: str = "Linear", cmap: str = "gray") -> None:
+def _save_png(path: Path, data: np.ndarray, wls: np.ndarray, y_axis: Optional[np.ndarray] = None, scale: str = "Linear", cmap: str = "gray", axis_unit: str = "nm") -> None:
     from matplotlib.figure import Figure
 
     arr = np.asarray(data, dtype=float)
@@ -349,7 +352,7 @@ def _save_png(path: Path, data: np.ndarray, wls: np.ndarray, y_axis: Optional[np
         if x.size != y.size:
             x = np.arange(y.size, dtype=float)
         ax.plot(x, y, linewidth=1.1)
-        ax.set_xlabel("Wavelength (nm)" if np.asarray(wls).size == y.size else "Pixel")
+        ax.set_xlabel("Wavelength (nm)" if axis_unit == "nm" and np.asarray(wls).size == y.size else "Pixel")
         ax.set_ylabel("Intensity")
         ax.grid(True, alpha=0.2)
     fig.tight_layout()
@@ -414,6 +417,7 @@ class _AcquiredRecord:
     y_axis: Optional[np.ndarray] = None
     csv_path: Optional[Path] = None
     acquisition_ids: tuple[str, ...] = ()
+    axis_unit: str = "nm"
 
 
 class _AcquireWorker(QObject):
@@ -440,10 +444,13 @@ class _AcquireWorker(QObject):
             if spec is None:
                 raise RuntimeError("LF6 not connected.")
             setup = getattr(spec, "setup", spec)
+            local_usb = getattr(self._ctrl, "local_winusb_active", False)
+            if local_usb and self._roi_mode.lower().startswith("full"):
+                raise ValueError("Local InGaAs provides a 512 × 1 spectrum. Select Bin all.")
             ensure_path = getattr(self._ctrl, "ensure_light_path", None)
             if callable(ensure_path):
                 ensure_path()
-            if self._auto_apply:
+            if self._auto_apply or local_usb:
                 self.status.emit("Applying settings...")
                 prepare = getattr(self._ctrl, "configure_for_acquisition", None)
                 if callable(prepare):
@@ -463,13 +470,30 @@ class _AcquireWorker(QObject):
             if callable(sensor_prepare):
                 mode = "2d" if (self._roi_mode or "").strip().lower().startswith("full") else "1d"
                 sensor_prepare(mode=mode)
+            axis_unit = getattr(self._ctrl, "scan_axis_unit", "nm")
+            if local_usb:
+                wls = np.array(spec.calibration_wavelengths(), dtype=float, copy=True)
+
+            def capture():
+                if local_usb:
+                    axis, counts = spec.acquire()
+                    if axis_unit == "pixel":
+                        validate_pixel_spectrum(wls, axis, counts)
+                    elif not np.array_equal(wls, axis) or np.shape(counts) != wls.shape:
+                        raise RuntimeError("BFP capture differs from the prepared wavelength axis")
+                    return counts
+                return _do_raw_acquire(setup, self._roi_mode)
+
             if self._warmup:
                 self.status.emit("Warm-up acquisition...")
-                try:
-                    set_lightfield_context(self._ctrl, purpose="warmup")
-                    _do_raw_acquire(setup, self._roi_mode)
-                except Exception:
-                    pass
+                set_lightfield_context(self._ctrl, purpose="warmup")
+                if local_usb:
+                    capture()
+                else:
+                    try:
+                        capture()
+                    except Exception:
+                        pass
             stack = []
             acquisition_ids = []
             for idx in range(self._repeat):
@@ -478,14 +502,15 @@ class _AcquireWorker(QObject):
                 acquisition_ids.append(acquisition_id)
                 set_lightfield_context(self._ctrl, purpose="measurement", repeat_index=idx + 1,
                                        acquisition_id=acquisition_id)
-                stack.append(np.asarray(_do_raw_acquire(setup, self._roi_mode), dtype=float))
+                stack.append(np.asarray(capture(), dtype=float))
             raw = np.mean(np.stack(stack, axis=0), axis=0)
-            wls = _get_wls(spec)
+            if not local_usb:
+                wls = _get_wls(spec)
             mode, payload = _normalize_acquired_data(raw, wls, self._roi_mode.lower())
             if mode == "binned":
                 wl_plot, spectrum = payload
                 record = _AcquiredRecord(np.asarray(spectrum, dtype=float), np.asarray(wl_plot, dtype=float), mode="binned",
-                                         acquisition_ids=tuple(acquisition_ids))
+                                         acquisition_ids=tuple(acquisition_ids), axis_unit=axis_unit)
             else:
                 wl_plot, y_axis, image = payload
                 record = _AcquiredRecord(np.asarray(image, dtype=float), np.asarray(wl_plot, dtype=float), mode="full",
@@ -549,7 +574,7 @@ class _DisplayWidget(QWidget):
         except Exception:
             pass
 
-    def update_data(self, data: np.ndarray, wls: np.ndarray, y_axis: Optional[np.ndarray] = None):
+    def update_data(self, data: np.ndarray, wls: np.ndarray, y_axis: Optional[np.ndarray] = None, axis_unit: str = "nm"):
         self._data = np.asarray(data, dtype=float)
         self._wls = np.asarray(wls, dtype=float).ravel()
         self._y_axis = None if y_axis is None else np.asarray(y_axis, dtype=float).ravel()
@@ -563,6 +588,8 @@ class _DisplayWidget(QWidget):
             self._tabs.setCurrentIndex(0)
         else:
             y = self._data.ravel()
+            self._pw.setLabel("bottom", "Pixel" if axis_unit == "pixel" else "Wavelength",
+                              units=None if axis_unit == "pixel" else "nm")
             x = self._wls if self._wls.size == y.size else np.arange(y.size, dtype=float)
             self._curve.setData(x, y)
             self._shape_lbl.setText(f"Points: {y.size}")
@@ -607,6 +634,7 @@ class _BgPanel(QGroupBox):
         lay.addRow("", self._status_lbl)
         self._bg_data: Optional[np.ndarray] = None
         self._bg_wls = np.array([])
+        self._axis_unit = "nm"
         self._browse_btn.clicked.connect(self._on_browse)
 
     @Slot()
@@ -623,10 +651,12 @@ class _BgPanel(QGroupBox):
                 wl, y = load_binned_csv(path)
                 self._bg_data = y
                 self._bg_wls = wl
+                self._axis_unit = binned_axis_unit(path)
             else:
                 full = load_full_image_csv(path)
                 self._bg_data = full.image
                 self._bg_wls = full.wl
+                self._axis_unit = "nm"
             self._status_lbl.setText(f"Loaded: {Path(path).name}")
             set_style_role(self._status_lbl, 'text', tone='success', size='caption')
         except Exception as exc:
@@ -635,16 +665,21 @@ class _BgPanel(QGroupBox):
             self._status_lbl.setText(f"Error: {exc}")
             set_style_role(self._status_lbl, 'text', tone='danger', size='caption')
 
-    def apply_to(self, data: np.ndarray, wls: np.ndarray) -> tuple[bool, np.ndarray, str]:
+    def apply_to(self, data: np.ndarray, wls: np.ndarray, axis_unit="nm") -> tuple[bool, np.ndarray, str]:
         if not self._enable_chk.isChecked() or self._bg_data is None:
             return False, np.asarray(data, dtype=float), "Background not applied."
         meas = np.asarray(data, dtype=float)
+        if axis_unit != self._axis_unit:
+            return False, meas, "Sample and background use different spectral axis units."
         bg = np.asarray(self._bg_data, dtype=float)
         if meas.shape != bg.shape or meas.ndim != bg.ndim:
             return False, meas, f"shape mismatch {meas.shape} vs {bg.shape}"
         mw = np.asarray(wls, dtype=float).ravel()
         bw = np.asarray(self._bg_wls, dtype=float).ravel()
-        if mw.size and bw.size and mw.size == bw.size:
+        if axis_unit == "pixel":
+            if not np.array_equal(mw, bw):
+                return False, meas, "Background detector pixels differ from the sample."
+        elif mw.size and bw.size and mw.size == bw.size:
             delta = float(np.nanmax(np.abs(mw - bw)))
             if delta > self._tol_spin.value():
                 return False, meas, f"lambda mismatch: max |dLambda|={delta:.4g} nm"
@@ -810,8 +845,15 @@ class _BRCWidget(QWidget):
                 raise ValueError("Binned RC tab only accepts binned CSV files.")
             wl_s, s = load_binned_csv(sample_path)
             wl_b, b = load_binned_csv(bg_path)
-            wl_common, b_i = interpolate_1d_to_reference(wl_s, wl_b, b)
-            s_i = np.interp(wl_common, wl_s, s)
+            axis_unit = binned_axis_unit(sample_path)
+            if axis_unit != binned_axis_unit(bg_path):
+                raise ValueError("Sample and background use different spectral axis units.")
+            if axis_unit == "pixel":
+                validate_pixel_spectrum(wl_s, wl_b, b)
+                wl_common, b_i, s_i = wl_s, b, s
+            else:
+                wl_common, b_i = interpolate_1d_to_reference(wl_s, wl_b, b)
+                s_i = np.interp(wl_common, wl_s, s)
             scale = self._scale_spin.value()
             b_scaled = scale * b_i
             mode = self._mode_combo.currentText()
@@ -841,11 +883,15 @@ class _BRCWidget(QWidget):
             self._sample_curve.setData(wl_show, sample_show)
             self._bg_curve.setData(wl_show, bg_show)
             self._result_curve.setData(wl_show, result_show)
+            for plot in (self._left_plot, self._right_plot):
+                plot.setLabel("bottom", "Pixel" if axis_unit == "pixel" else "Wavelength",
+                              units=None if axis_unit == "pixel" else "nm")
             if y0 is not None or y1 is not None:
                 y_lo = float(np.nanmin(result_show)) if y0 is None else y0
                 y_hi = float(np.nanmax(result_show)) if y1 is None else y1
                 self._right_plot.setYRange(y_lo, y_hi, padding=0.0)
             self._wl = wl_show
+            self._axis_unit = axis_unit
             self._sample = sample_show
             self._bg_scaled = bg_show
             self._result = result_show
@@ -860,13 +906,14 @@ class _BRCWidget(QWidget):
                 "processing": {"mode": mode, "scale": float(scale),
                                "smoothing_window": smooth_window,
                                "gradient_order": int(self._order_combo.currentText()),
-                               "interpolation": "linear_to_sample_axis",
+                               "interpolation": "none" if axis_unit == "pixel" else "linear_to_sample_axis",
                                "crop": {"x_min": x0, "x_max": x1, "y_min": y0, "y_max": y1}},
-                "result": {"rows": int(wl_show.size), "wavelength_nm": wl_show.tolist()},
+                "result": {"rows": int(wl_show.size), "axis_unit": axis_unit,
+                           ("pixel" if axis_unit == "pixel" else "wavelength_nm"): wl_show.tolist()},
             }
             self._save_csv_btn.setEnabled(True)
             self._save_png_btn.setEnabled(True)
-            self._info_lbl.setText(f"Binned result ready | x = {wl_show.min():.3f} to {wl_show.max():.3f} nm")
+            self._info_lbl.setText(f"Binned result ready | x = {wl_show.min():.3f} to {wl_show.max():.3f} {axis_unit}")
         except Exception as exc:
             self._rc_run = None
             self._rc_context_key = None
@@ -911,7 +958,7 @@ class _BRCWidget(QWidget):
             suffix = rc_suffix_brc(self._mode_combo.currentText(), int(self._order_combo.currentText()))
             out = sample_path.with_name(f"{sample_path.stem}_{suffix}_c-{self._scale_spin.value():.2f}.csv")
             run = self._ensure_rc_run()
-            save_csv_atomic(out, save_binned_csv, self._wl, self._result)
+            save_csv_atomic(out, save_binned_csv, self._wl, self._result, self._axis_unit)
             self._finish_rc_export(out, "processed")
             self._info_lbl.setText(f"Saved {out.name}")
         except Exception as exc:
@@ -980,12 +1027,13 @@ class _BRCWidget(QWidget):
             ax_right = fig.add_subplot(122)
             ax_left.plot(self._wl, self._bg_scaled, linewidth=1.5, label=f"Background x {self._scale_spin.value():.2f}")
             ax_left.plot(self._wl, self._sample, linewidth=1.5, label="Sample")
-            ax_left.set_xlabel("Wavelength (nm)")
+            axis_label = "Pixel" if self._axis_unit == "pixel" else "Wavelength (nm)"
+            ax_left.set_xlabel(axis_label)
             ax_left.set_ylabel("Intensity")
             ax_left.grid(True, alpha=0.25)
             ax_left.legend(loc="best")
             ax_right.plot(self._wl, self._result, linewidth=1.5)
-            ax_right.set_xlabel("Wavelength (nm)")
+            ax_right.set_xlabel(axis_label)
             ax_right.grid(True, alpha=0.25)
             fig.tight_layout()
             _save_figure_atomic(out, fig, dpi=300)
@@ -1356,10 +1404,15 @@ class BFPPanel(QWidget):
         self._record: Optional[_AcquiredRecord] = None
         self._pair_display = None
         self._pair_result = None
+        self._pre_local_readout = None
         self._build()
         self._wire()
         self._sync_from_config()
+        self._local_exposure = ExposureEditor(self._exp_spin, self._ctrl)
+        self._local_exposure.adjusted.connect(self._update_est)
+        self._update_est()
         self._pair_controls.bind_controller(self._ctrl)
+        self._refresh_pair_controls()
 
     def _build(self):
         root = QVBoxLayout(self)
@@ -1657,7 +1710,7 @@ class BFPPanel(QWidget):
             "acquisition": {
                 "roi_mode": self._roi_combo.currentText(),
                 "center_nm": float(self._center_spin.value()),
-                "exposure_ms": float(self._exp_spin.value()),
+                **self._local_exposure.capture_session_fields(),
                 "frames": int(self._epf_spin.value()),
                 "repeat": int(self._repeat_spin.value()),
                 "auto_save_csv": bool(self._auto_save_csv_chk.isChecked()),
@@ -1688,7 +1741,7 @@ class BFPPanel(QWidget):
             return self._frc.apply_saved_experiment_settings(settings, keys_only=keys_only)
         allowed = {
             "center_nm": lambda v: self._center_spin.setValue(float(v)),
-            "exposure_ms": lambda v: self._exp_spin.setValue(float(v)),
+            "exposure_ms": lambda v: self._local_exposure.restore_session_fields({"exposure_ms": float(v)}),
             "frames": lambda v: self._epf_spin.setValue(int(v)),
             "repeat": lambda v: self._repeat_spin.setValue(int(v)),
             "roi_mode": lambda v: self._roi_combo.setCurrentText(str(v)),
@@ -1705,6 +1758,7 @@ class BFPPanel(QWidget):
                 setter(value)
             except Exception:
                 skipped.append(key)
+        self._refresh_pair_controls()
         return {"applied": [k for k in settings if k not in skipped], "skipped": skipped}
 
     def restore_session_state(self, state: dict) -> None:
@@ -1738,14 +1792,10 @@ class BFPPanel(QWidget):
             roi = acquisition.get("roi_mode")
             if isinstance(roi, str) and self._roi_combo.findText(roi) >= 0:
                 self._roi_combo.setCurrentText(roi)
-            for key, spin in (
-                ("center_nm", self._center_spin),
-                ("exposure_ms", self._exp_spin),
-            ):
-                try:
-                    spin.setValue(float(acquisition[key]))
-                except (KeyError, TypeError, ValueError):
-                    pass
+            try:
+                self._center_spin.setValue(float(acquisition["center_nm"]))
+            except (KeyError, TypeError, ValueError):
+                pass
             for key, spin in (
                 ("frames", self._epf_spin),
                 ("repeat", self._repeat_spin),
@@ -1818,8 +1868,11 @@ class BFPPanel(QWidget):
                 self._splitter.setSizes(widths if all(v > 0 for v in widths) else [390, 700])
             except (TypeError, ValueError):
                 pass
+        if isinstance(acquisition, dict):
+            self._local_exposure.restore_session_fields(acquisition)
         self._refresh_preview()
         self._update_est()
+        self._refresh_pair_controls()
 
     @Slot(list)
     def _on_lf6_connected(self, _experiments):
@@ -1869,7 +1922,9 @@ class BFPPanel(QWidget):
                           "exposure_ms": self._exp_spin.value(), "frames": self._epf_spin.value(),
                           "repeat": self._repeat_spin.value(), "auto_save_csv": self._auto_save_csv_chk.isChecked(),
                           "power_correction_factor": power_correction_factor(),
-                          "calibration": {"source": "lightfield_capture_axis"}},
+                          "calibration": {"source": "local_detector_capture_axis"}
+                          if getattr(self._ctrl, "local_winusb_active", False)
+                          else {"source": "lightfield_capture_axis"}},
             )
             bind_lightfield_metadata(self._ctrl, self._experiment_run)
         except Exception as exc:
@@ -1906,7 +1961,7 @@ class BFPPanel(QWidget):
     def _on_result(self, record: _AcquiredRecord):
         self._acquire_result_received = True
         self._record = record
-        self._display.update_data(record.data, record.wls, y_axis=record.y_axis)
+        self._display.update_data(record.data, record.wls, y_axis=record.y_axis, axis_unit=record.axis_unit)
         for btn in (self._save_csv_btn, self._save_png_btn, self._apply_bg_btn, self._use_sample_btn, self._use_bg_btn):
             btn.setEnabled(True)
         csv_path = None
@@ -1931,7 +1986,7 @@ class BFPPanel(QWidget):
             # become contributors, and the relationship does not depend on a
             # bounded scan of the event journal.
             capture_ids = list(record.acquisition_ids)
-            run.record_processing({"mode": record.mode, "aggregation": {
+            run.record_processing({"mode": record.mode, "axis_unit": record.axis_unit, "aggregation": {
                 "method": "mean_over_repeats", "repeat_count": len(capture_ids),
                 "acquisition_ids": capture_ids}},
                 output={"kind": "bfp_acquisition_result",
@@ -2016,6 +2071,19 @@ class BFPPanel(QWidget):
         idle = self._thread is None and not locked
         self._pair_controls.set_editing_enabled(idle)
         backend = self._pair_controls.andor_backend
+        local_usb = not backend and getattr(self._ctrl, "local_winusb_active", False)
+        if local_usb:
+            if self._pre_local_readout is None:
+                self._pre_local_readout = self._roi_combo.currentIndex(), self._auto_apply_chk.isChecked()
+            self._roi_combo.setCurrentText("Bin all")
+            self._auto_apply_chk.setChecked(True)
+        elif self._pre_local_readout is not None:
+            roi_index, auto_apply = self._pre_local_readout
+            self._pre_local_readout = None
+            self._roi_combo.setCurrentIndex(roi_index)
+            self._auto_apply_chk.setChecked(auto_apply)
+        self._roi_combo.setEnabled(not backend and not local_usb)
+        self._auto_apply_chk.setEnabled(not backend and not local_usb)
         if not backend:
             return
         missing = {"lightfield", backend}.difference(getattr(self._ctrl, "connected_backends", ()))
@@ -2123,12 +2191,12 @@ class BFPPanel(QWidget):
     def _on_apply_bg(self):
         if self._record is None:
             return
-        ok, out, msg = self._bg_panel.apply_to(self._record.data, self._record.wls)
+        ok, out, msg = self._bg_panel.apply_to(self._record.data, self._record.wls, self._record.axis_unit)
         if ok:
-            self._display.update_data(out, self._record.wls, y_axis=self._record.y_axis)
+            self._display.update_data(out, self._record.wls, y_axis=self._record.y_axis, axis_unit=self._record.axis_unit)
             set_style_role(self._status_lbl, 'text', tone='success')
         else:
-            self._display.update_data(self._record.data, self._record.wls, y_axis=self._record.y_axis)
+            self._display.update_data(self._record.data, self._record.wls, y_axis=self._record.y_axis, axis_unit=self._record.axis_unit)
             set_style_role(self._status_lbl, 'text', tone='warning')
         self._status_lbl.setText(msg)
 
@@ -2143,7 +2211,7 @@ class BFPPanel(QWidget):
         base = self._next_base_path()
         csv_path = base.with_suffix(".csv")
         if record.mode == "binned":
-            save_csv_atomic(csv_path, save_binned_csv, record.wls, record.data)
+            save_csv_atomic(csv_path, save_binned_csv, record.wls, record.data, record.axis_unit)
         else:
             save_csv_atomic(csv_path, save_full_image_csv, record.wls, record.y_axis, record.data)
         run = getattr(self, "_experiment_run", None)
@@ -2175,7 +2243,9 @@ class BFPPanel(QWidget):
         try:
             base = self._record.csv_path.with_suffix("") if self._record.csv_path else self._next_base_path()
             png_path = base.with_suffix(".png")
-            _save_png(png_path, self._record.data, self._record.wls, y_axis=self._record.y_axis, scale=self._display._scale_combo.currentText(), cmap=self._display._cmap_combo.currentText())
+            _save_png(png_path, self._record.data, self._record.wls, y_axis=self._record.y_axis,
+                      scale=self._display._scale_combo.currentText(), cmap=self._display._cmap_combo.currentText(),
+                      axis_unit=self._record.axis_unit)
             run = getattr(self, "_experiment_run", None)
             if run is None:
                 raise RuntimeError("Acquisition metadata record is missing")

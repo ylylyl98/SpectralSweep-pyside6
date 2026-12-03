@@ -194,6 +194,9 @@ class SpectrumPanel(QWidget):
         self._pair_result_point = None
         self._pair_previous_tab = 0
         self._continuous_mode: Optional[str] = None
+        self._local_preview_stop = None
+        self._local_preview_waiting = False
+        self._local_preview_cancelled_apply = False
         self._continuous_frames = 0
         self._continuous_started_at = 0.0
         self._last_data_kind: Optional[str] = None
@@ -881,7 +884,7 @@ class SpectrumPanel(QWidget):
                 self._controller_connections.connect(optics_signal, self._on_optics_status)
             lock_signal = getattr(self._ctrl, "switching_lock_changed", None)
             if lock_signal is not None:
-                self._controller_connections.connect(lock_signal, lambda _locked: self._refresh_action_controls())
+                self._controller_connections.connect(lock_signal, self._on_spectrum_lock_changed)
             shamrock_signal = getattr(self._ctrl, "shamrock_connection_changed", None)
             if shamrock_signal is not None:
                 self._controller_connections.connect(shamrock_signal, self._update_device_status)
@@ -1202,6 +1205,16 @@ class SpectrumPanel(QWidget):
             f"Displayed data: {name}\n\nSample ID: {sample}\n"
             f"Exposure: {exposure} ms/frame\nFrames: {frames}\nAcquired: {stamp}"
         )
+        processing = snapshot.get('intensity_processing') or {}
+        timer_ms = processing.get('exposure_programmed_ms')
+        readback_us = processing.get('exposure_readback_us')
+        if identity.get('acquisition_backend') == 'winusb_local' and timer_ms is not None:
+            exposure_detail = f'Local WinUSB controller timer: {timer_ms:g} ms/frame.'
+            if readback_us is not None:
+                exposure_detail += f' Exposure register readback: {readback_us / 1000:g} ms.'
+            self._source_label.setToolTip(exposure_detail)
+        else:
+            self._source_label.setToolTip('')
 
     def _capture_device_controls(self):
         return {
@@ -2127,15 +2140,23 @@ class SpectrumPanel(QWidget):
         }
         self._set_action_controls_enabled(False)
         self._status_lbl.setText("Applying settings…")
-        self._ctrl.apply_settings(
+        settings = dict(
             exposure_ms=self._pending_acquisition_snapshot["exposure_ms"],
             center_nm=self._pending_acquisition_snapshot["center_nm"],
             accumulations=self._pending_acquisition_snapshot["accumulations"],
         )
+        if acquisition == 'run_1d' and self._local_preview_stop is not None:
+            self._ctrl.prepare_local_preview(stop_event=self._local_preview_stop, **settings)
+        else:
+            self._ctrl.apply_settings(**settings)
 
     @Slot()
     def _on_settings_applied(self) -> None:
         if self.paired_acquisition_pending:
+            return
+        if self._local_preview_cancelled_apply:
+            self._local_preview_cancelled_apply = False
+            self._on_spectrum_lock_changed(False)
             return
         stats = getattr(self._ctrl, "center_wavelength_write_stats", {}) or {}
         if stats.get("result") == "succeeded" and stats.get("readback") is not None:
@@ -2159,7 +2180,10 @@ class SpectrumPanel(QWidget):
                 self._continuous_mode = "1d"
             self._status_lbl.setText("Acquiring…")
             self._abort_btn.setEnabled(True)
-            self._ctrl.acquire_single()
+            if pending == 'run_1d' and self._local_preview_stop is not None:
+                self._acquire_next_continuous(self._local_preview_stop)
+            else:
+                self._ctrl.acquire_single()
         elif pending in {"2d", "run_2d"}:
             if pending == "run_2d":
                 self._continuous_mode = "2d"
@@ -2179,6 +2203,9 @@ class SpectrumPanel(QWidget):
             self._wavelength_dialog.broad_dialog.stop_collection(f'Collection stopped: {message}')
         self._pending_acquisition = None
         self._pending_acquisition_snapshot = None
+        local_preview_failed = self._local_preview_stop is not None
+        self._end_local_preview()
+        self._local_preview_cancelled_apply = self._local_preview_waiting = False
         self._continuous_mode = None
         self._add_pending = False
         full = str(message)
@@ -2189,7 +2216,9 @@ class SpectrumPanel(QWidget):
             self._wavelength_dialog.steps.setCurrentIndex(2)
         if 'temperature interlock' in full:
             self._winspec_temperature_label.setText('InGaAs measurement BLOCKED — see error details')
-        self._status_lbl.setText("Error - see details above")
+        self._status_lbl.setText('Run 1D stopped — capture cache limit' if local_preview_failed
+                                 and 'cache' in full.casefold() and 'limit reached' in full.casefold()
+                                 else 'Error - see details above')
         set_style_role(self._status_lbl, 'text', tone='danger')
         self._status_lbl.setToolTip(full)
         self._error_details.setPlainText(full)
@@ -2201,6 +2230,9 @@ class SpectrumPanel(QWidget):
 
     @Slot()
     def _on_abort(self) -> None:
+        if self._local_preview_stop is not None:
+            self._stop_continuous()
+            return
         if self._pending_acquisition == "pair_apply":
             self._pair_thread.stop.set()
             self._abort_btn.setEnabled(False)
@@ -2232,6 +2264,20 @@ class SpectrumPanel(QWidget):
         # its existing signal, then release Spectrum ownership and controls.
         self._finish_one_shot()
 
+    def _end_local_preview(self):
+        stop_event = self._local_preview_stop
+        self._local_preview_stop = None
+        if stop_event is not None:
+            self._ctrl.finish_local_preview(stop_event)
+
+    def _on_spectrum_lock_changed(self, _locked):
+        if (self._local_preview_waiting and not self._local_preview_cancelled_apply
+                and not getattr(self._ctrl, 'local_preview_draining', False)):
+            self._local_preview_waiting = False
+            self._status_lbl.setText('Stopped')
+            self._status_lbl.setToolTip('')
+        self._refresh_action_controls()
+
     def _show_stop_result(self, diagnostic=None) -> None:
         if self._is_local_winusb() and not diagnostic:
             self._status_lbl.setText('Frame cancelled; waiting for native cleanup')
@@ -2247,10 +2293,13 @@ class SpectrumPanel(QWidget):
             if mode == "1d":
                 self._acquire_pair(backend, continuous=True)
             return
-        if self._is_local_winusb():
-            return
         if not self._connected or self._continuous_mode is not None:
             return
+        if self._is_local_winusb():
+            if mode != '1d' or not self._run_1d_btn.isEnabled() or not getattr(self._ctrl, 'local_preview_supported', False):
+                return
+            from threading import Event
+            self._local_preview_stop = Event()
         if mode == "2d" and not self._supports_2d:
             return
         self._continuous_mode = mode
@@ -2260,6 +2309,8 @@ class SpectrumPanel(QWidget):
         self._stop_btn.setEnabled(True)
         self._andor_controls.set_controls_locked(True)
         self._apply_settings_then(f"run_{mode}")
+        if self._continuous_mode is None:
+            self._end_local_preview()
 
     @Slot()
     def _stop_continuous(self) -> None:
@@ -2269,6 +2320,12 @@ class SpectrumPanel(QWidget):
         if getattr(self, '_sensor_preflight_pending', False):
             self._sensor_preflight_cancelled = True
         was_running = self._continuous_mode is not None
+        local_preview = self._local_preview_stop is not None
+        if local_preview:
+            self._local_preview_cancelled_apply = self._pending_acquisition == 'run_1d'
+            self._end_local_preview()
+            self._local_preview_waiting = bool(self._local_preview_cancelled_apply
+                                               or getattr(self._ctrl, 'local_preview_draining', False))
         self._continuous_mode = None
         self._pending_acquisition = None
         method = getattr(self._ctrl, "abort_acquisition", None)
@@ -2280,7 +2337,10 @@ class SpectrumPanel(QWidget):
         except Exception as exc:
             diagnostic = str(exc)
         self._finish_cancelled_acquisition()
-        if was_running:
+        if local_preview and not self._local_preview_waiting and not diagnostic:
+            self._status_lbl.setText('Stopped')
+            self._status_lbl.setToolTip('')
+        elif was_running:
             self._show_stop_result(diagnostic)
         else:
             self._status_lbl.setText("Ready")
@@ -2304,11 +2364,24 @@ class SpectrumPanel(QWidget):
         self._status_lbl.setText(
             f"Running {'2D' if completed_mode == '2d' else '1D'}…"
         )
-        QTimer.singleShot(0, self._acquire_next_continuous)
+        if self._local_preview_stop is not None:
+            stop_event = self._local_preview_stop
+            QTimer.singleShot(0, self, lambda: self._acquire_next_continuous(stop_event))
+        else:
+            QTimer.singleShot(0, self._acquire_next_continuous)
 
     @Slot()
-    def _acquire_next_continuous(self) -> None:
+    def _acquire_next_continuous(self, stop_event=None) -> None:
+        if stop_event is not None:
+            if self._continuous_mode == '1d' and self._local_preview_stop is stop_event and not stop_event.is_set():
+                self._pending_acquisition_snapshot = {**(self._acquisition_settings_snapshot or {}),
+                    'preview_frame': self._continuous_frames + 1,
+                    'preview_frame_requested_utc': datetime.now(timezone.utc).isoformat()}
+                self._ctrl.acquire_local_preview_frame(stop_event)
+            return
         if self._continuous_mode == "1d":
+            if self._local_preview_stop is not None:
+                return
             self._ctrl.acquire_single()
         elif self._continuous_mode == "2d":
             self._ctrl.acquire_2d()
@@ -2355,14 +2428,18 @@ class SpectrumPanel(QWidget):
             paired and self._connected and self._action_controls_requested and not (busy or blocked or switching_locked)
             and {"lightfield", paired}.issubset(getattr(self._ctrl, "connected_backends", ()))
             and callable(getattr(self._ctrl, "apply_station_pair_centers", None))))
-        enabled = self._connected and self._action_controls_requested and not blocked and not paired and not busy
+        enabled = self._connected and self._action_controls_requested and not (
+            blocked or paired or busy or self._local_preview_waiting)
         local_winusb = self._is_local_winusb()
         variable_local = local_winusb and bool((getattr(self._ctrl, 'identity', {}) or {}).get('max_accumulations'))
-        winspec = (getattr(self._ctrl, 'identity', {}) or {}).get('backend') == 'winspec_ingaas' and not local_winusb
+        identity = getattr(self._ctrl, 'identity', {}) or {}
+        winspec = identity.get('backend') == 'winspec_ingaas' and (
+            not local_winusb or identity.get('supports_wavelength_calibration', False))
         self._wavelength_calibration_btn.setEnabled(bool(enabled and winspec))
         self._use_winspec_nm.setEnabled(bool(enabled and winspec))
         if self._wavelength_dialog is not None:
-            self._wavelength_dialog.setEnabled(not local_winusb)
+            self._wavelength_dialog.set_detector_identity(identity if self._connected else {})
+            self._wavelength_dialog.setEnabled(not local_winusb or winspec)
             self._wavelength_dialog.capture_button.setEnabled(bool(enabled and winspec))
             for editor in getattr(self._wavelength_dialog, 'capture_editors', []):
                 editor.setEnabled(bool(enabled and winspec))
@@ -2370,7 +2447,15 @@ class SpectrumPanel(QWidget):
         pair_enabled = pair_ready and self._action_controls_requested and not (busy or blocked or switching_locked)
         self._acquire_btn.setEnabled(enabled or pair_enabled)
         self._acquire_2d_btn.setEnabled(enabled and self._supports_2d)
-        self._run_1d_btn.setEnabled((enabled and not local_winusb) or pair_enabled)
+        local_run_available = bool(getattr(self._ctrl, 'local_preview_supported', False))
+        self._run_1d_btn.setEnabled((enabled and (not local_winusb or local_run_available)) or pair_enabled)
+        if local_winusb:
+            self._run_1d_btn.setToolTip(
+                'Preview one verified spectrum at a time. Stop to keep the last displayed frame. '
+                'Unsaved native evidence is retained and acquisition pauses at the cache limit.' if local_run_available
+                else 'This Local WinUSB runtime supports single captures only.')
+        else:
+            self._run_1d_btn.setToolTip('')
         self._run_2d_btn.setEnabled(enabled and self._supports_2d)
         self._center.setEnabled(enabled)
         self._energy.setEnabled(enabled and self._center.value() > 0)
@@ -2390,26 +2475,44 @@ class SpectrumPanel(QWidget):
 
     @Slot(list)
     def _on_lf6_connected(self, _experiments):
-        if not self._is_local_winusb() and hasattr(self, '_pre_local_ranges'):
-            low,high,decimals,amin,amax=self._pre_local_ranges
-            self._exposure.setDecimals(decimals);self._exposure.setRange(low,high)
-            self._accumulations.setRange(amin,amax)
-            del self._pre_local_ranges
+        from ui.local_exposure import ExposureEditor
+        from utils.local_exposure import local_exposure
+
+        local = self._is_local_winusb()
+        identity = getattr(self._ctrl, 'identity', {}) or {}
+        backend = str(getattr(self._ctrl, 'backend', 'lightfield'))
+        profile = 'winspec_ingaas@winusb_local' if local else backend
+        if self._display_backend and self._display_backend != profile:
+            self._backend_profiles[self._display_backend] = self._capture_device_controls()
+        changed = self._display_backend != profile
+        self._display_backend = profile
+        if not hasattr(self, '_local_exposure_editor'):
+            self._local_exposure_editor = ExposureEditor(self._exposure, follow=False, local_default=100.)
+        self._local_exposure_editor.select(identity if local else None)
+        if local:
+            if not hasattr(self, '_normal_accumulation_editor'):
+                self._normal_accumulation_editor = (self._accumulations.minimum(), self._accumulations.maximum(),
+                                                    self._accumulations.value())
+            with QSignalBlocker(self._accumulations):
+                self._accumulations.setRange(1, identity.get('max_accumulations') or 1)
+                if changed:
+                    self._accumulations.setValue(1)
+        elif hasattr(self, '_normal_accumulation_editor'):
+            minimum, maximum, value = self._normal_accumulation_editor
+            with QSignalBlocker(self._accumulations):
+                self._accumulations.setRange(minimum, maximum)
+                self._accumulations.setValue(value)
+            del self._normal_accumulation_editor
         self._switch_display_setup(self._current_setup_key())
         if (getattr(self._ctrl, 'identity', {}) or {}).get('backend') == 'winspec_ingaas':
             self._use_winspec_nm.setChecked(any(
-                r.get('kind') == 'physical_grating_model' and
+                r.get('kind') in ('physical_grating_model', 'sp500i_physical_grating_model') and
                 r.get('context', {}).get('profile') == cfg.lf6.optical_profile
                 for r in cfg.lf6.winspec_wavelength_calibrations))
         if (getattr(self._ctrl, 'identity', {}) or {}).get('backend') != 'winspec_ingaas' and self._wavelength_dialog is not None:
             if not self._wavelength_dialog.embedded:
                 self._wavelength_dialog.hide()
         self._on_optics_status({})
-        backend = str(getattr(self._ctrl, "backend", "lightfield"))
-        if self._display_backend and self._display_backend != backend:
-            self._backend_profiles[self._display_backend] = self._capture_device_controls()
-        changed = self._display_backend != backend
-        self._display_backend = backend
         self._connected = True
         self._update_device_status()
         identity = getattr(self._ctrl, "identity", {}) or {}
@@ -2429,32 +2532,31 @@ class SpectrumPanel(QWidget):
         )
         self._set_action_controls_enabled(True)
         self._andor_controls.set_backend_identity(identity)
-        if changed and isinstance(self._backend_profiles.get(backend), dict):
-            self.restore_session_state(self._backend_profiles[backend])
-        if self._is_local_winusb():
-            if not hasattr(self, '_pre_local_recipe'):
-                self._pre_local_recipe = (self._exposure.value(), self._accumulations.value())
-            if identity.get('max_accumulations'):
-                if not hasattr(self, '_pre_local_ranges'):
-                    self._pre_local_ranges = (self._exposure.minimum(),self._exposure.maximum(),
-                        self._exposure.decimals(),self._accumulations.minimum(),self._accumulations.maximum())
-                self._exposure.setRange(identity['exposure_min_ms'],identity['exposure_max_ms'])
-                self._exposure.setDecimals(0)
-                self._accumulations.setRange(1,identity['max_accumulations'])
-            for control, value in ((self._exposure, 100.0), (self._accumulations, 1)):
-                old = control.blockSignals(True); control.setValue(value); control.blockSignals(old)
-            self._use_winspec_nm.setChecked(False)
+        state = self._backend_profiles.get(profile)
+        if changed and isinstance(state, dict):
+            if local and not local_exposure(identity).accepts(state.get('exposure_ms')):
+                state = {**state, 'exposure_ms': self._exposure.value()}
+            self.restore_session_state(state)
+        if local:
+            device = identity.get('device_instance')
+            local_records = False
+            for record in cfg.lf6.winspec_wavelength_calibrations:
+                context = record.get('context') if isinstance(record, dict) else None
+                detector = context.get('detector') if isinstance(context, dict) else None
+                if (device and isinstance(detector, dict) and detector.get('acquisition_backend') == 'winusb_local'
+                        and detector.get('device_instance') == device):
+                    local_records = True
+                    break
+            self._use_winspec_nm.setChecked(local_records)
             self._frames_label.setText('Local WinUSB accumulations:')
+            spec = local_exposure(identity)
             self._frame_help.setText(
-                '10–1000 ms, 1–100 exposures averaged. Exports retain all raw subframes. Changing exposure adds initialization time. Pixel axis; scans unavailable.'
+                f"{spec.minimum_ms:g}–{spec.maximum_ms:g} ms in {spec.step_ms:g} ms steps, "
+                f"1–{identity['max_accumulations']} exposures averaged. A matching detector calibration supplies wavelengths. Uncalibrated spectra use pixels 1–512."
                 if identity.get('max_accumulations') else
-                'Experimental: 100 ms, one raw frame, pixel axis. Continuous acquisition and scans are unavailable.')
+                'Experimental: 100 ms per frame. A matching detector calibration supplies wavelengths. Uncalibrated spectra use pixels 1–512.')
             from app.devices.winusb_ingaas import LOCAL_TEMPERATURE_NOTICE
             self._winspec_temperature_label.setText(LOCAL_TEMPERATURE_NOTICE)
-        elif backend == 'winspec_ingaas' and hasattr(self, '_pre_local_recipe'):
-            for control, value in zip((self._exposure, self._accumulations), self._pre_local_recipe):
-                old = control.blockSignals(True); control.setValue(value); control.blockSignals(old)
-            del self._pre_local_recipe
         if identity.get('backend') == 'winspec_ingaas' and not self._is_local_winusb():
             self._winspec_temperature_label.setText('InGaAs interlock: requires fresh temperature and (Locked or <= -100 C); checked at acquisition')
         self._refresh_andor_disclosure()
@@ -2468,6 +2570,8 @@ class SpectrumPanel(QWidget):
 
     @Slot()
     def _on_lf6_disconnected(self):
+        self._end_local_preview()
+        self._local_preview_cancelled_apply = self._local_preview_waiting = False
         self._calibration_previous_nm = None
         self._calibration_capture_pending = False
         self._use_winspec_nm.setChecked(False)
@@ -2544,6 +2648,14 @@ class SpectrumPanel(QWidget):
                      'captured_utc': frame_time.isoformat(), 'winspec_datatype':self._winspec_frame_datatype,
                      'exposure_ms':self._last_acquisition_snapshot.get('exposure_ms'),
                      'temperature_guard':copy.deepcopy(self._last_acquisition_snapshot.get('temperature_guard'))}
+            identity = self._last_acquisition_snapshot['instrument_identity']
+            if identity.get('acquisition_backend') == 'winusb_local':
+                from utils.local_exposure import local_exposure
+                spec = local_exposure(identity)
+                frame.update(acquisition_backend='winusb_local',
+                             exposure_range_ms=[spec.minimum_ms, spec.maximum_ms],
+                             exposure_step_ms=spec.step_ms, exposure_decimals=spec.decimals,
+                             temperature_verification=copy.deepcopy(temperature))
             self._winspec_frame_context = None  # Never reuse another frame's optics readback.
             frame['intensity_processing'] = self._last_acquisition_snapshot['intensity_processing']
             frame['raw_accumulated_counts'] = self._last_acquisition_snapshot['raw_accumulated_counts']
@@ -2551,11 +2663,12 @@ class SpectrumPanel(QWidget):
             self._latest_winspec_frame = copy.deepcopy(frame)
             requested_calibration = self._calibration_capture_pending
             self._calibration_capture_pending = False
-            if self._wavelength_dialog is not None and (requested_calibration or self._wavelength_dialog.isVisible()):
+            if self._wavelength_dialog is not None and (requested_calibration or
+                    (self._local_preview_stop is None and self._wavelength_dialog.isVisible())):
                 self._wavelength_dialog.set_frame(frame)
                 try:
                     self._wavelength_dialog.save_raw_frame()
-                    if self._wavelength_dialog.broad_dialog is not None:
+                    if requested_calibration and self._wavelength_dialog.broad_dialog is not None:
                         self._wavelength_dialog.broad_dialog.frame_collected(frame)
                 except Exception as exc:
                     if self._wavelength_dialog.broad_dialog is not None:
@@ -2637,6 +2750,7 @@ class SpectrumPanel(QWidget):
         """Rebind the existing calibration editor without discarding its work."""
         self._calibration_connections.clear()
         self._wavelength_dialog = page
+        page.set_detector_identity((getattr(self._ctrl, 'identity', {}) or {}) if self._connected else {})
         for signal, slot in (
             (page.capture_requested, self._capture_calibration_lamp),
             (page.broad_capture_requested, self._capture_broad_center),
@@ -2669,7 +2783,8 @@ class SpectrumPanel(QWidget):
                     editor.setValue(source.value())
                 self._calibration_connections.connect(editor.valueChanged, source.setValue)
                 self._calibration_connections.connect(source.valueChanged, editor.setValue)
-        page.setEnabled(not self._is_local_winusb())
+        page.setEnabled(not self._is_local_winusb() or bool(
+            (getattr(self._ctrl, 'identity', {}) or {}).get('supports_wavelength_calibration')))
         page.capture_button.setEnabled(self._wavelength_calibration_btn.isEnabled())
         for editor in getattr(page, 'capture_editors', []):
             editor.setEnabled(self._wavelength_calibration_btn.isEnabled())
@@ -2678,6 +2793,7 @@ class SpectrumPanel(QWidget):
         page, self._wavelength_dialog = self._wavelength_dialog, None
         self._calibration_connections.clear()
         if page is not None:
+            page.set_detector_identity({})
             if page.embedded:
                 for control in (self._use_winspec_nm, self._reverse_winspec_pixels):
                     page.display_settings_layout.removeWidget(control)
@@ -2699,7 +2815,8 @@ class SpectrumPanel(QWidget):
 
     def _automatic_calibration_finished(self, success):
         previous = getattr(self, "_calibration_previous_capture", None)
-        if previous is not None and not self._is_local_winusb():
+        if previous is not None and (not self._is_local_winusb() or
+                (getattr(self._ctrl, 'identity', {}) or {}).get('supports_wavelength_calibration')):
             self._exposure.setValue(previous[0]); self._accumulations.setValue(previous[1])
         self._calibration_previous_capture = None
         if self._calibration_previous_nm is not None:
@@ -2730,6 +2847,12 @@ class SpectrumPanel(QWidget):
     def _capture_broad_settings(self, center, exposure):
         if self._block_local_calibration():
             return
+        if self._is_local_winusb():
+            from utils.local_exposure import local_exposure
+            if not local_exposure(self._ctrl.identity).accepts(exposure):
+                self._wavelength_dialog.broad_dialog.stop_collection(
+                    'The requested calibration exposure is outside the local detector recipe.')
+                return
         self._exposure.setValue(exposure)
         self._capture_broad_center(center)
 
@@ -2767,10 +2890,11 @@ class SpectrumPanel(QWidget):
         self._on_acquire()
 
     def _block_local_calibration(self):
-        if not self._is_local_winusb():
+        if not self._is_local_winusb() or (getattr(self._ctrl, 'identity', {}) or {}).get(
+                'supports_wavelength_calibration'):
             return False
         if self._wavelength_dialog is not None:
-            message = 'Wavelength calibration is unavailable for Local WinUSB single-frame capture.'
+            message = 'Wavelength calibration is unavailable without a bound local InGaAs detector.'
             self._wavelength_dialog.result.setText(message)
             broad = self._wavelength_dialog.broad_dialog
             if broad is not None and (broad.batch_active or broad.sweep_active):
@@ -2785,9 +2909,8 @@ class SpectrumPanel(QWidget):
             cfg.lf6.winspec_wavelength_calibrations = previous + [copy.deepcopy(record)]
             cfg.save()
             self._use_winspec_nm.setChecked(True)
-            message = ('Saved for WinSpec: full 512-pixel model, center settings 900–1700 nm. PIXIS unchanged.'
-                       if record.get('kind') == 'physical_grating_model' else
-                       'Saved separately for WinSpec. Next matching acquisition uses nm within the fitted interval. PIXIS unchanged.')
+            from ui.wavelength_calibration_dialog import grating_model_details
+            message = grating_model_details(record) or 'Saved wavelength calibration. The next matching spectrum uses nm within the fitted interval.'
             self._wavelength_dialog.result.setText(message)
             if self._wavelength_dialog.broad_dialog is not None:
                 self._wavelength_dialog.broad_dialog.result.setText('Saved WinSpec calibration. Acquire a matching frame to use it; uncovered intervals stay pixels.')

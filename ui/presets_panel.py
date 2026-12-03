@@ -79,6 +79,8 @@ from app.run_time_estimate import RunTimeEstimate
 from ui.workflow_sections import divide_grid_fields, inline_divider
 from ui.table_layout import batch_table_updates, fit_table_columns
 from ui.signal_connections import SignalConnections
+from ui.local_exposure import local_detector_identity
+from utils.local_exposure import local_exposure
 from utils.hardware_incidents import (
     HardwareIncidentRecorder,
     build_hardware_incident,
@@ -89,7 +91,12 @@ from utils.when_condition import (
     validate_when_expression,
 )
 from app.devices.stage_profiles import get_linear_stage_profile
-from app.devices.spectrum_alignment import align_wavelengths_to_image, align_wavelengths_to_intensities
+from app.devices.spectrum_alignment import (
+    align_wavelengths_to_image,
+    align_wavelengths_to_intensities,
+    validate_local_pixel_axis,
+)
+from app.devices.winusb_ingaas import LocalWinUSBScanCancelled
 from utils.filename_builder import (
     sample_folder_name,
     FilenameContext,
@@ -117,6 +124,7 @@ from ui.dual_gate_spectrum_viewer import DualGateSpectrumViewer
 from ui.setup_sequence_editor import SetupSequenceDialog
 from ui.loop_run_selection import LoopRunSelections, RunSelectionCombo, LoopSelectionDialog
 from utils.dual_gate_preview import load_last_dual_gate_acquisition
+from utils.spectral_axis import spectrum_column_headers
 from ui.dual_gate_plan_build import PlanBuildThread
 
 # ── Schema constants ───────────────────────────────────────────────────────────
@@ -490,6 +498,17 @@ def _normalize_batch(df: pd.DataFrame) -> pd.DataFrame:
 
 def _when_ok(when_str: str, ctx: dict) -> bool:
     return evaluate_when_expression(when_str, ctx)
+
+
+def _detector_exposure_ms(meta, ctx):
+    setup = ctx.get(_SETUP_PARAM)
+    if setup is not None:
+        setup = _setup_backend(setup)
+    else:
+        setup = meta.get('active_detector_setup')
+    generic = meta.get('spectrometer_defaults', {}).get(_SPECTROMETER_PARAMS[1], cfg.lf6.exposure_ms)
+    default = meta.get('local_winusb_exposure_ms', generic) if setup == 'winspec_ingaas' else generic
+    return ctx.get(_SPECTROMETER_PARAMS[1], default)
 
 
 def _outer_ctx(ctx: dict) -> dict:
@@ -1670,7 +1689,7 @@ def _filename_context_from_row(
         laser_nm=meta.get("laser_nm", ""),
         nominal_power_uw=meta.get("power_uw"),
         center_nm=ctx.get("Center Wavelength (nm)", meta.get("spectrometer_defaults", {}).get("Center Wavelength (nm)", cfg.lf6.center_nm)),
-        exposure_ms=ctx.get("Exposure Time (ms)", meta.get("spectrometer_defaults", {}).get("Exposure Time (ms)", cfg.lf6.exposure_ms)),
+        exposure_ms=_detector_exposure_ms(meta, ctx),
         accumulations=ctx.get("Accumulations (EPF)", meta.get("spectrometer_defaults", {}).get("Accumulations (EPF)", cfg.lf6.accumulations)),
         rotation1_deg=ctx.get("Rotation1 Angle (deg)"),
         rotation2_deg=ctx.get("Rotation2 Angle (deg)"),
@@ -2885,6 +2904,12 @@ class _RunWorker(QObject):
             "Accumulations (EPF)": int(cfg.lf6.accumulations),
         })
         self._meta["spectrometer_defaults"] = dict(self._spectrometer_defaults)
+        self._meta.setdefault('active_detector_setup', getattr(lf6_ctrl, 'backend', None))
+        identity = local_detector_identity(lf6_ctrl, 'winspec_ingaas')
+        if identity is not None:
+            preferred = getattr(cfg.lf6, 'local_winusb_exposure_ms', None)
+            default_exposure = self._spectrometer_defaults[_SPECTROMETER_PARAMS[1]] if preferred is None else preferred
+            self._meta.setdefault('local_winusb_exposure_ms', local_exposure(identity).default(default_exposure))
         self._parts    = list(filename_parts)
         self._stop     = stop_event
         self._preview_event = preview_event
@@ -3067,7 +3092,7 @@ class _RunWorker(QObject):
         if setup in _PAIRED_SETUPS:
             andor = tuple(ctx.get(param, default) for param, default in zip(_ANDOR_PARAMS, defaults))
             return (setup, *pixis, *andor)
-        return (setup, float(pixis[0]), float(pixis[1]), int(pixis[2]))
+        return (setup, float(pixis[0]), float(_detector_exposure_ms(self._meta, ctx)), int(pixis[2]))
 
     @staticmethod
     def _paired_recipes(recipe):
@@ -3130,14 +3155,39 @@ class _RunWorker(QObject):
         if not callable(prepare):
             raise _RunFlowError('acquisition', 'Multi-setup scan preparation is unavailable.')
         try:
+            identity = local_detector_identity(self._lf6, recipe[0])
+            if identity is not None:
+                local_exposure(identity).require(recipe[2])
             prepare(*recipe, 'device', self._stop)
             self._file_metadata.configuration_changed()
             if self._metadata_run is not None:
                 bind_lightfield_metadata(self._lf6, self._metadata_run, capture_policy="file")
+        except LocalWinUSBScanCancelled as exc:
+            raise _StopRequested() from exc
         except Exception as exc:
-            if self._stop.is_set():
+            if self._stop.is_set() and not getattr(self._lf6, "local_winusb_active", False):
                 raise _StopRequested() from exc
             raise _RunFlowError('acquisition', str(exc)) from exc
+
+    @staticmethod
+    def _same_spectral_headers(stored, current, axis_unit):
+        if len(stored) != len(current):
+            return False
+        if axis_unit == "pixel":
+            return stored == current
+        return np.issubdtype(np.asarray(stored).dtype, np.number) and np.allclose(
+            stored, current, rtol=0.0, atol=0.00005)
+
+    def _configure_single_detector(self, prepare, **settings):
+        if not getattr(self._lf6, "local_winusb_active", False):
+            return prepare(**settings)
+        try:
+            identity = local_detector_identity(self._lf6)
+            if identity is not None:
+                local_exposure(identity).require(settings['exposure_ms'])
+            return prepare(**settings, stop_event=self._stop)
+        except LocalWinUSBScanCancelled as exc:
+            raise _StopRequested() from exc
 
     def _return_smu_to_zero(self, device):
         settings = dict(ramp_step=max(float(cfg.ramp.step_V) * .5, 1e-6),
@@ -3370,13 +3420,15 @@ class _RunWorker(QObject):
                                     raise _RunFlowError("acquisition", "Spectrometer acquisition preparation is unavailable.")
                                 spec_values = {
                                     "Center Wavelength (nm)": float(last_motion_values.get("Center Wavelength (nm)", self._spectrometer_defaults["Center Wavelength (nm)"])),
-                                    "Exposure Time (ms)": float(last_motion_values.get("Exposure Time (ms)", self._spectrometer_defaults["Exposure Time (ms)"])),
+                                    "Exposure Time (ms)": float(last_motion_values.get("Exposure Time (ms)", _detector_exposure_ms(self._meta, {}))),
                                     "Accumulations (EPF)": int(last_motion_values.get("Accumulations (EPF)", self._spectrometer_defaults["Accumulations (EPF)"])),
                                 }
                                 spec_values[param] = value
-                                prepare(center_nm=spec_values["Center Wavelength (nm)"],
-                                        exposure_ms=spec_values["Exposure Time (ms)"],
-                                        frames=spec_values["Accumulations (EPF)"])
+                                self._configure_single_detector(
+                                    prepare, center_nm=spec_values["Center Wavelength (nm)"],
+                                    exposure_ms=spec_values["Exposure Time (ms)"],
+                                    frames=spec_values["Accumulations (EPF)"],
+                                )
                                 self._file_metadata.configuration_changed()
                                 last_motion_values[param] = value
                         elif param == "Rotation1 Angle (deg)" and last_motion_values.get(param) != value:
@@ -3403,7 +3455,7 @@ class _RunWorker(QObject):
                 pair_recipes = self._paired_recipes(self._recipe(ctx)) if pair_backend else None
                 target_row_i = int(task["row_i"])
                 center   = float(ctx.get("Center Wavelength (nm)", self._spectrometer_defaults["Center Wavelength (nm)"]))
-                exp_ms   = float(ctx.get("Exposure Time (ms)",     self._spectrometer_defaults["Exposure Time (ms)"]))
+                exp_ms   = float(_detector_exposure_ms(self._meta, ctx))
                 accum    = int(ctx.get("Accumulations (EPF)",      self._spectrometer_defaults["Accumulations (EPF)"]))
                 val_rot1  = ctx.get("Rotation1 Angle (deg)")
                 val_rot2  = ctx.get("Rotation2 Angle (deg)")
@@ -3430,7 +3482,7 @@ class _RunWorker(QObject):
                         prepare = getattr(self._lf6, "configure_for_acquisition", None)
                         if not callable(prepare):
                             raise _RunFlowError("acquisition", "Spectrometer acquisition preparation is unavailable.")
-                        prepare(center_nm=center, exposure_ms=exp_ms, frames=accum)
+                        self._configure_single_detector(prepare, center_nm=center, exposure_ms=exp_ms, frames=accum)
                         self._file_metadata.configuration_changed()
                         last_motion_values.update({
                             "Center Wavelength (nm)": center,
@@ -3460,7 +3512,8 @@ class _RunWorker(QObject):
                                 "acquisition",
                                 "Spectrometer acquisition preparation is unavailable.",
                             )
-                        prepare(
+                        self._configure_single_detector(
+                            prepare,
                             center_nm=center,
                             exposure_ms=exp_ms,
                             frames=accum,
@@ -3798,6 +3851,7 @@ class _RunWorker(QObject):
 
                                 self._require_smu_ready()
                                 wl = np.array([]); cts = np.array([])
+                                axis_unit = getattr(self._lf6, "scan_axis_unit", "nm")
                                 if not pair_backend and self._lf6 and self._lf6.is_connected:
                                     try:
                                         set_lightfield_context(self._lf6,
@@ -3806,19 +3860,22 @@ class _RunWorker(QObject):
                                             point_index=original_point_number,
                                             Vbg_set=float(vbg_set), Vtg_set=float(vtg_set),
                                             measurement_setup=getattr(self._lf6, 'backend', None),
-                                            center_nm=center, exposure_ms=exp_ms, accumulations=accum)
+                                            center_nm=center, exposure_ms=exp_ms, accumulations=accum,
+                                            axis_unit=axis_unit)
                                         self._file_metadata.before_capture(
                                             self._lf6, csv_path, point_index=original_point_number,
                                             planned_points=original_point_total,
                                             context={**self._active_run_context,
                                                      "measurement_setup": getattr(self._lf6, "backend", None),
                                                      "center_nm": center, "exposure_ms": exp_ms,
-                                                     "accumulations": accum})
+                                                     "accumulations": accum, "axis_unit": axis_unit})
                                         if self._stop.is_set():
                                             raise _StopRequested()
                                         wl, cts = self._lf6.adapter.acquire()
                                     except _StopRequested:
                                         raise
+                                    except LocalWinUSBScanCancelled as exc:
+                                        raise _StopRequested() from exc
                                     except Exception as e:
                                         raise _RunFlowError("acquisition", f"Acquire error: {e}") from e
                                 elif not pair_backend:
@@ -3898,25 +3955,35 @@ class _RunWorker(QObject):
                                     self.frame_progress.emit(done_frames, total_points)
                                     continue
 
-                                if wl.size == 0:
+                                if axis_unit != "pixel" and wl.size == 0:
                                     raise _RunFlowError("acquisition", "No wavelength headers were returned by the spectrometer.")
                                 acquired = np.asarray(cts, dtype=float)
                                 try:
-                                    if acquired.ndim == 2:
+                                    if axis_unit == "pixel":
+                                        wl = validate_local_pixel_axis(wl)
+                                        if acquired.shape != wl.shape or not np.all(np.isfinite(acquired)):
+                                            raise ValueError("Local InGaAs requires one finite intensity value per detector pixel.")
+                                        headers = spectrum_column_headers(wl, axis_unit)
+                                        is_full_sensor = False
+                                    elif acquired.ndim == 2:
                                         wl, acquired = align_wavelengths_to_image(wl, acquired)
+                                        headers = wl.tolist()
                                         is_full_sensor = True
                                     else:
                                         wl, acquired = align_wavelengths_to_intensities(wl, acquired)
+                                        headers = wl.tolist()
                                         is_full_sensor = False
                                 except ValueError as exc:
+                                    detector_label = "Local InGaAs" if axis_unit == "pixel" else "LightField"
                                     raise _RunFlowError(
                                         "acquisition",
-                                        f"LightField data/axis mismatch: {exc}",
+                                        f"{detector_label} data/axis mismatch: {exc}",
                                     ) from exc
                                 if getattr(writer, "_data_rows_written", 0) == 0 and hasattr(writer, "set_wavelength_headers"):
-                                    writer.set_wavelength_headers(wl.tolist())
-                                elif len(writer.wavelength_headers) != len(wl) or not np.allclose(np.asarray(writer.wavelength_headers), wl, rtol=0.0, atol=0.00005):
-                                    raise _RunFlowError("acquisition", "Wavelength calibration changed within a sweep CSV; acquisition stopped before writing mismatched data.")
+                                    writer.set_wavelength_headers(headers)
+                                elif not self._same_spectral_headers(writer.wavelength_headers, headers, axis_unit):
+                                    description = "Detector pixel axis" if axis_unit == "pixel" else "Wavelength calibration"
+                                    raise _RunFlowError("acquisition", f"{description} changed within a sweep CSV; acquisition stopped before writing mismatched data.")
                                 if is_full_sensor:
                                     writer.write_matrix(
                                         row_data,
@@ -3934,6 +4001,7 @@ class _RunWorker(QObject):
                                     "center_nm": center,
                                     "exposure_ms": exp_ms,
                                     "accumulations": accum,
+                                    "axis_unit": axis_unit,
                                     "mode": "full_sensor" if is_full_sensor else "spectrum",
                                     "point_index": original_point_number - 1,
                                     "point_number": original_point_number,
@@ -7505,11 +7573,17 @@ class PresetsPanel(QWidget):
                 "Exposure Time (ms)": float(cfg.lf6.exposure_ms),
                 "Accumulations (EPF)": int(cfg.lf6.accumulations),
             },
+            "active_detector_setup": getattr(self._lf6, 'backend', None),
             "rotation_roles": {
                 "rot1": "RotIn (Excitation)",
                 "rot2": "RotOut (Detection)",
             },
         }
+        identity = local_detector_identity(self._lf6, 'winspec_ingaas')
+        if identity is not None:
+            preferred = getattr(cfg.lf6, 'local_winusb_exposure_ms', None)
+            meta['local_winusb_exposure_ms'] = local_exposure(identity).default(
+                cfg.lf6.exposure_ms if preferred is None else preferred)
         # The worker executes these derived structures, so they are part of
         # the authoritative experiment record rather than UI-only state.
         if include_executed_plan and getattr(self, "_final_seq", None):
@@ -8862,7 +8936,7 @@ class PresetsPanel(QWidget):
         }
         self._experiment_run = None
 
-        self._stop_event.clear()
+        self._stop_event = threading.Event()
         self._done_acq = 0
         self._done_frames = 0
         self._current_seq_i = -1

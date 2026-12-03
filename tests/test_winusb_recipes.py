@@ -82,11 +82,99 @@ def test_bad_recipe_is_rejected_before_optics_or_capture(setup,exposure,frames):
     assert setup.lightfield.centers==[] and setup.bridge.sequence==0
 
 
-def test_new_recipe_capability_keeps_scans_disabled(setup):
+@pytest.mark.parametrize('exposure', [2000, 5000])
+def test_long_exposure_from_advertised_release_is_one_saved_frame(monkeypatch, exposure):
+    caps = {**RecipeBridge.recipe_capabilities, 'exposure_max_ms': 5000}
+    monkeypatch.setattr(RecipeBridge, 'recipe_capabilities', caps)
+    monkeypatch.setattr(target, 'ensure_output_route', lambda *a, **kw: {'output_port':'SideExit'})
+    monkeypatch.setattr(target, 'read_optics', lambda *a: {'output_port':'SideExit'})
+    with_setup = target.LocalWinUSBSetup(Optics(), bridge=RecipeBridge())
+    with_setup.configure_for_acquisition(center_nm=1300, exposure_ms=exposure, frames=1)
+    with_setup.acquire()
+    snap = with_setup.read_metadata_snapshot()['observed']['last_frame']
+    members = target.saved_members(snap)
+    assert len(members) == 1 and members[0]['exposure_ms'] == exposure
+    assert with_setup.bridge.sequence == 1
+    with_setup.close()
+
+
+def test_new_recipe_capability_preserves_native_pixel_scans(setup):
     assert setup.identity['exposure_min_ms']==10
     assert setup.identity['exposure_max_ms']==1000
     assert setup.identity['max_accumulations']==100
-    assert setup.identity['supports_scans'] is False
+    assert setup.identity['supports_scans'] is True
+    assert setup.identity['axis_unit'] == 'pixel'
+
+
+def test_v9_gain_is_frozen_for_scan_and_every_member_of_saved_accumulation(monkeypatch):
+    from utils.config import cfg
+
+    class MicrosecondBridge(RecipeBridge):
+        recipe_capabilities = {**RecipeBridge.recipe_capabilities, 'long_exposure_protocol': 2,
+                               'exposure_min_us': 20, 'exposure_max_us': 2**32-1,
+                               'exposure_min_ms': .020, 'exposure_max_ms': 4294967.295}
+
+        def capture(self, cancelled, *, request_id, context, exposure_ms, controller_gain):
+            native, payload = super().capture(
+                cancelled, request_id=request_id, context=context, exposure_ms=exposure_ms)
+            proof = {'long_exposure_protocol': 2, 'exposure_us': 1234, 'exposure_readback_us': 1234,
+                     'exposure_timer_mode': '100ns', 'exposure_timer_mantissa': 192,
+                     'exposure_timer_exponent': 6, 'exposure_timer_ticks_100ns': 12288,
+                     'gain_protocol': 1, 'controller_gain': controller_gain, 'controller_gain_readback': controller_gain,
+                     'analog_gain_readback': controller_gain,
+                     'smart_head_gain_word': {1: 8, 3: 136}[controller_gain], 'controller_gain_verified': True}
+            native.update(**proof, native_receipt=proof.copy(), exposure_programmed_ms=1.2288)
+            return native, payload
+
+    monkeypatch.setattr(cfg.lf6, 'local_winusb_controller_gain', 1, raising=False)
+    optics = Optics()
+    def read_optics(*args, **kw):
+        return {'wavelength_nm': optics.centers[-1] if optics.centers else 1300,
+                'grating': '300', 'output_port': 'SideExit', 'route_verification': 'sdk'}
+    monkeypatch.setattr(target, 'ensure_output_route', read_optics)
+    setup = target.LocalWinUSBSetup(optics, bridge=MicrosecondBridge())
+    stop, owner = threading.Event(), object()
+    prepare = dict(center_nm=1300, exposure_ms=1.234, frames=2, stop_event=stop, scan_owner=owner)
+    assert setup.configure_for_scan(**prepare)['controller_gain'] == 1
+    monkeypatch.setattr(cfg.lf6, 'local_winusb_controller_gain', 3)
+    assert setup.configure_for_scan(**prepare)['controller_gain'] == 1
+    _, counts = setup.acquire_scan_point(stop, scan_owner=owner)
+    np.testing.assert_array_equal(counts, np.full(512, 50000))
+    snapshot = setup.read_metadata_snapshot()['observed']['last_frame']
+    members = target.saved_members(snapshot)
+    assert [(f['exposure_us'], f['controller_gain']) for f in members] == [(1234, 1), (1234, 1)]
+    members[1]['native_receipt']['exposure_timer_ticks_100ns'] -= 1
+    with pytest.raises(ValueError, match='timer'):
+        target.saved_members(snapshot)
+    assert setup.configure_for_scan(**{**prepare, 'stop_event': threading.Event()})['controller_gain'] == 3
+
+
+def test_local_preview_uses_one_applied_optical_recipe_and_disarms_after_change(monkeypatch):
+    optics = Optics()
+    route_calls = []
+    observed = {'wavelength_nm': 1300., 'grating': '300', 'output_port': 'SideExit', 'route_verification': 'sdk'}
+
+    def read_route(*args, **kw):
+        route_calls.append(kw.get('apply', True))
+        return observed.copy()
+
+    monkeypatch.setattr(target, 'ensure_output_route', read_route)
+    setup = target.LocalWinUSBSetup(optics, bridge=RecipeBridge())
+    stop = threading.Event()
+    with pytest.raises(RuntimeError, match='Apply'):
+        setup.acquire_preview_frame(stop)
+    setup.configure_for_acquisition(center_nm=1300, exposure_ms=300, frames=1)
+    setup.acquire_preview_frame(stop)
+    setup.acquire_preview_frame(stop)
+    assert setup.bridge.sequence == 2 and optics.centers == [1300]
+    assert route_calls.count(True) == 1
+    observed['grating'] = 'different'
+    with pytest.raises(RuntimeError, match='optics changed'):
+        setup.acquire_preview_frame(stop)
+    assert setup.bridge.sequence == 2
+    observed['grating'] = '300'
+    with pytest.raises(RuntimeError, match='Apply'):
+        setup.acquire_preview_frame(stop)
 
 
 def test_manual_ui_allows_bounded_recipes_and_preserves_batch_in_real_export(setup,tmp_path,monkeypatch):

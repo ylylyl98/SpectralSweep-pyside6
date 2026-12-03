@@ -56,12 +56,15 @@ from PySide6.QtWidgets import (
 
 from utils.config import cfg
 from app.devices.aps100_field_policy import APS100FieldLimits
+from app.devices.winusb_ingaas import LocalWinUSBScanCancelled
 from app.lightfield_metadata import bind_lightfield_metadata, set_lightfield_context
 from copy import deepcopy
 from ui.sensor_readout_preflight import ensure_sensor_readout
+from utils.spectral_axis import spectrum_column_headers, validate_pixel_spectrum
 from app.engine.mcd_paired_spectra import MCDPairedSpectra
 from ui.station_pair_controls import StationPairControls
 from ui.center_follow import follow_actual_center
+from ui.local_exposure import ExposureEditor
 from app.experiment_metadata import ExperimentMetadataService, instrument_inventory
 from app.engine.mcd_point_pairing import field_points, FieldStability, validate_pair_fields
 from app.engine.mcd_metadata import condition_metadata_summary, finalize_mcd_metadata
@@ -301,6 +304,7 @@ class _ContinuousMCDWorker(QObject):
     log = Signal(str)
     progress = Signal(float, float, int, int)  # field, percentage, condition_index, count
     spectrum = Signal(object, object, str, float)
+    spectral_axis = Signal(str)
     finished = Signal(object)
     error = Signal(str)
 
@@ -309,6 +313,10 @@ class _ContinuousMCDWorker(QObject):
         self._p = params
         self._magnet_ctrl = magnet_ctrl
         self._lf6_ctrl = lf6_ctrl
+        self._local_winusb = (not params.get("paired_backend")
+                             and bool(getattr(lf6_ctrl, "local_winusb_active", False)))
+        self._axis_unit = "nm"
+        self._output_axis_units: dict[str, str] = {}
         self._rotation_ctrl = rotation_ctrl
         self._smu_ctrl = smu_ctrl
         self._metadata_run = metadata_run
@@ -332,6 +340,8 @@ class _ContinuousMCDWorker(QObject):
 
     def request_stop(self) -> None:
         self._stop.set()
+        if self._local_winusb:
+            return  # The local scan adapter holds this event through the native drain.
         abort = getattr(self._lf6_ctrl, "abort_acquisition", None)
         if callable(abort):
             try:
@@ -533,6 +543,8 @@ class _ContinuousMCDWorker(QObject):
                 list(result.get("csv_paths", [])) + self._output_csv_paths))
             if result["csv_paths"]:
                 result["csv_path"] = result["csv_paths"][-1]
+            result["file_details"] = [dict(path=path, axis_unit=unit)
+                                      for path, unit in self._output_axis_units.items()]
             try:
                 if self._metadata_run is not None:
                     self._emit_log("Saving experiment metadata…")
@@ -778,6 +790,11 @@ class _ContinuousMCDWorker(QObject):
         self._write_metadata()
 
         self._configure_lightfield(p)
+        if not p.get("paired_backend"):
+            self._axis_unit = getattr(self._lf6_ctrl, "scan_axis_unit", "nm")
+            self._metadata["axis_unit"] = self._axis_unit
+        else:
+            self._axis_unit = "nm"
         bias_info = self._apply_voltages(p)
         self._metadata["applied_bias"] = bias_info["applied_bias"]
         self._metadata["bias_skipped_reason"] = bias_info["bias_skipped_reason"]
@@ -830,8 +847,10 @@ class _ContinuousMCDWorker(QObject):
         else:
             wavelengths = np.asarray(spec.calibration_wavelengths(force=True), dtype=float).ravel()
             if wavelengths.size < 2:
-                raise RuntimeError("Could not obtain LightField wavelength calibration")
-            wl_headers = [f"{value:.4f}" for value in wavelengths]  # four decimals on every page
+                raise RuntimeError("Could not obtain the spectrometer axis")
+            wl_headers = spectrum_column_headers(wavelengths, self._axis_unit)
+            self._output_axis_units[str(self._csv_path)] = self._axis_unit
+        self.spectral_axis.emit(self._axis_unit)
         cycle = 0
         self._spectra_written = 0
         timing = {"acquire_s": 0.0, "read_s": 0.0, "acquisitions": 0, "reads": 0}
@@ -982,7 +1001,9 @@ class _ContinuousMCDWorker(QObject):
                                 timing["reads"] += 1
                                 if self._station_pair:
                                     wavelengths = wl
-                                if wl.size != wavelengths.size or not np.allclose(
+                                if self._axis_unit == "pixel":
+                                    validate_pixel_spectrum(wavelengths, wl, counts)
+                                elif wl.size != wavelengths.size or not np.allclose(
                                     wl, wavelengths, rtol=0.0, atol=1e-6
                                 ):
                                     counts = np.interp(wavelengths, wl, counts)
@@ -1160,7 +1181,9 @@ class _ContinuousMCDWorker(QObject):
                         after_error = exc
                     if self._station_pair:
                         wavelengths = wl
-                    if wl.size != wavelengths.size or not np.allclose(wl, wavelengths, rtol=0.0, atol=1e-6):
+                    if self._axis_unit == "pixel":
+                        validate_pixel_spectrum(wavelengths, wl, counts)
+                    elif wl.size != wavelengths.size or not np.allclose(wl, wavelengths, rtol=0.0, atol=1e-6):
                         counts = np.interp(wavelengths, wl, counts)
                         wl = wavelengths
                     mean = (before + after) / 2.0
@@ -1195,13 +1218,17 @@ class _ContinuousMCDWorker(QObject):
         if p.get("paired_backend"):
             self._lf6_ctrl.validate_station_pair(p["paired_backend"], p["paired_recipes"])
             return
-        setup = self._lf6_ctrl.setup
-        if setup is None:
+        if not self._local_winusb and self._lf6_ctrl.setup is None:
             return
         prepare = getattr(self._lf6_ctrl, "configure_for_acquisition", None)
         if callable(prepare):
-            prepare(center_nm=float(p["center_nm"]), exposure_ms=float(p["exposure_ms"]), frames=int(p["frames"]))
-            self._emit_log("LightField settings applied.")
+            options = {"stop_event": self._stop} if self._local_winusb else {}
+            try:
+                prepare(center_nm=float(p["center_nm"]), exposure_ms=float(p["exposure_ms"]),
+                        frames=int(p["frames"]), **options)
+            except LocalWinUSBScanCancelled as exc:
+                raise _MCDStopRequested(str(exc)) from exc
+            self._emit_log("Spectrometer settings applied.")
             return
         raise RuntimeError("LF6 acquisition preparation surface is unavailable")
 
@@ -1340,6 +1367,10 @@ class _ContinuousMCDWorker(QObject):
             scalars.update(field_before_T=field, angle_deg=angle, polarization=label,
                            Vtg=params["vtg_v"], Vbg=params["vbg_v"], Vbias=params["vbias_v"])
             return _spectrum_1d(*self._acquire_spectrum(spec, pair_scalars=scalars))
+        if self._axis_unit == "pixel":
+            self._check_stop()
+            axis, counts = self._acquire_spectrum(spec)
+            return np.asarray(axis, dtype=float), np.asarray(counts, dtype=float)
         return _spectrum_1d(*self._acquire_spectrum(spec))
 
     def _acquire_spectrum(self, spec, *, pair_scalars=None):
@@ -1384,6 +1415,8 @@ class _ContinuousMCDWorker(QObject):
         pair_stop_deadline = None
         while not completed.wait(0.5):
             if self._stop.is_set():
+                if self._local_winusb:
+                    continue  # Keep the run locked until the local adapter drains.
                 if self._station_pair:
                     # The paired controller drains both owners on cancellation,
                     # but a hung detector call must not hold the run (and the
@@ -1419,6 +1452,8 @@ class _ContinuousMCDWorker(QObject):
                 if math.isfinite(field):
                     self._emit_progress(field)
         if "error" in result:
+            if isinstance(result["error"], LocalWinUSBScanCancelled):
+                raise _MCDStopRequested(str(result["error"])) from result["error"]
             raise result["error"]
         value = result.get("value")
         if value is None:
@@ -1552,6 +1587,8 @@ class MCDPanel(QWidget):
         self._voltage_limit = abs(float(cfg.smu.volt_compliance_V))
         self._build_ui()
         self._wire_signals()
+        self._local_exposure = ExposureEditor(self._exposure, self._lf6)
+        self._local_exposure.adjusted.connect(self._update_coordinates_and_filename)
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -2366,6 +2403,7 @@ class MCDPanel(QWidget):
         )
         self._plot.setMinimumHeight(180)
         self._plot.setLabel("bottom", "Wavelength", units="nm")
+        self._plot_axis_unit = "nm"
         self._plot.setLabel("left", "Intensity", units="counts")
         self._curve_a = self._plot.plot(pen=pg.mkPen("#2374c6", width=1.5), name="A")
         self._curve_a.setToolTip("Angle A spectrum (blue).")
@@ -3509,7 +3547,6 @@ class MCDPanel(QWidget):
             self._magnet.release_exclusive("mcd")
             return
         params["sensor_readout_intents"] = deepcopy(getattr(self._lf6, "sensor_readout_intents", {}))
-
         self._save_config_from_ui()
         self._last_run_params = dict(params)
         try:
@@ -3539,6 +3576,7 @@ class MCDPanel(QWidget):
         self._worker.log.connect(self._append_log)
         self._worker.progress.connect(self._on_progress)
         self._worker.spectrum.connect(self._on_spectrum)
+        self._worker.spectral_axis.connect(self._set_plot_axis_unit)
         self._worker.error.connect(self._on_run_error)
         self._worker.finished.connect(self._on_run_finished)
         self._worker.finished.connect(self._thread.quit)
@@ -3586,6 +3624,15 @@ class MCDPanel(QWidget):
         curve.setData(np.asarray(wl), np.asarray(counts))
         self._current_field.setText(f"{field_t:+.6f} T")
         self._run_status.setText(f"Angle {label} acquired at {field_t:+.6f} T")
+
+    @Slot(str)
+    def _set_plot_axis_unit(self, axis_unit: str) -> None:
+        if axis_unit != self._plot_axis_unit:
+            self._curve_a.clear()
+            self._curve_b.clear()
+            self._plot.setLabel("bottom", "Pixel" if axis_unit == "pixel" else "Wavelength",
+                                units="" if axis_unit == "pixel" else "nm")
+            self._plot_axis_unit = axis_unit
 
     @Slot(str)
     def _on_run_error(self, message: str) -> None:
@@ -3674,7 +3721,8 @@ class MCDPanel(QWidget):
         cfg.mcd.gate_vbg_factor = self.gate_vbg_factor.value()
         cfg.mcd.initial_voltage_settle_s = self._initial_voltage_settle.value()
         cfg.mcd.voltage_settle_s = self._voltage_settle.value()
-        cfg.lf6.exposure_ms = self._exposure.value()
+        if self._local_exposure.capability is None:
+            cfg.lf6.exposure_ms = self._exposure.value()
         cfg.lf6.center_nm = self._center.value()
         cfg.lf6.accumulations = self._frames.value()
         try:
@@ -3707,7 +3755,7 @@ class MCDPanel(QWidget):
                 if checkbox.isChecked()
             ],
             "center_nm": self._center.value(),
-            "exposure_ms": self._exposure.value(),
+            **self._local_exposure.capture_session_fields(),
             "frames": self._frames.value(),
             "gate_ratio": self._gate_ratio.value(),
             "gate_vtg_factor": self.gate_vtg_factor.value(),
@@ -3742,7 +3790,7 @@ class MCDPanel(QWidget):
             "start_t": lambda v: self._start_t.setValue(float(v)),
             "stop_t": lambda v: self._stop_t.setValue(float(v)),
             "center_nm": lambda v: self._center.setValue(float(v)),
-            "exposure_ms": lambda v: self._exposure.setValue(float(v)),
+            "exposure_ms": lambda v: self._local_exposure.restore_session_fields({"exposure_ms": float(v)}),
             "frames": lambda v: self._frames.setValue(int(v)),
             "gate_ratio": lambda v: self._gate_ratio.setValue(float(v)),
             "gate_vtg_factor": lambda v: self.gate_vtg_factor.setValue(float(v)),
@@ -3782,7 +3830,7 @@ class MCDPanel(QWidget):
         for key, widget in (("start_t", self._start_t), ("stop_t", self._stop_t),
                             ("power_coefficient", self._power_coefficient),
                             ("angle_a_deg", self._angle_a), ("angle_b_deg", self._angle_b),
-                            ("center_nm", self._center), ("exposure_ms", self._exposure),
+                            ("center_nm", self._center),
                             ("gate_ratio", self._gate_ratio),
                             ("gate_vtg_factor", self.gate_vtg_factor),
                             ("gate_vbg_factor", self.gate_vbg_factor),
@@ -3882,6 +3930,7 @@ class MCDPanel(QWidget):
         self._show_log_chk.setChecked(bool(state.get("log_visible", not self._show_spectrum_chk.isChecked())))
         if self._show_log_chk.isChecked() and self._plot_log_splitter.sizes()[1] < 80:
             self._plot_log_splitter.setSizes([520, 140])
+        self._local_exposure.restore_session_fields(state)
 
     def shutdown(self, timeout_ms: int = 30_000) -> bool:
         """Stop an active run and wait until its worker no longer owns hardware."""

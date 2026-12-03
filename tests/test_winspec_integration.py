@@ -23,7 +23,8 @@ def qapp():
     yield app
 
 
-def test_hybrid_borrows_lightfield_and_can_switch_back_without_closing_it():
+def test_hybrid_borrows_lightfield_and_can_switch_back_without_closing_it(monkeypatch):
+    monkeypatch.setattr(cfg, 'lf6', AppConfig().lf6)
     w = _LF6Worker(); w.connect_instrument(True, 'lightfield')
     w._identity = {'backend': 'lightfield'}  # Fake a real session without creating Automation.
     original = w.setup; original.close = Mock()
@@ -144,7 +145,8 @@ def test_setup_profile_ui_defaults_and_fixed_exit(tmp_path, monkeypatch):
         controller.shutdown()
 
 
-def test_shutdown_with_lightfield_and_hybrid_parked():
+def test_shutdown_with_lightfield_and_hybrid_parked(monkeypatch):
+    monkeypatch.setattr(cfg, 'lf6', AppConfig().lf6)
     w = _LF6Worker(); w.connect_instrument(True, 'lightfield')
     w._identity = {'backend': 'lightfield'}
     hybrid = Mock(is_ready=True, is_busy=False)
@@ -292,7 +294,12 @@ def test_winspec_temperature_report_attached_to_exact_frame():
     panel.close()
 
 
-def test_connection_panel_configuration_and_advanced_hierarchy(monkeypatch):
+@pytest.mark.parametrize(('backend', 'device_label'), [
+    ('winspec', 'XP WinSpec'), ('winusb_local', 'Local USB InGaAs'),
+])
+def test_connection_panel_configuration_and_advanced_hierarchy(monkeypatch, backend, device_label):
+    monkeypatch.setattr(cfg, 'lf6', AppConfig().lf6)
+    cfg.lf6.winspec_acquisition_backend = backend
     monkeypatch.setattr(cfg, 'save', Mock())
     controller = LF6Controller()
     panel = _LF6Section(controller)
@@ -301,7 +308,7 @@ def test_connection_panel_configuration_and_advanced_hierarchy(monkeypatch):
         panel._update_connection_actions()
         assert panel._advanced_content.isHidden()
         assert 'LightField spectrograph' in panel._connections_status.text()
-        assert 'XP WinSpec' in panel._connections_status.text()
+        assert device_label in panel._connections_status.text()
         assert panel._connect_btn.text() == 'Connect'
         assert 'required' in panel._connect_btn.toolTip()
         panel._mock_chk.setChecked(False)

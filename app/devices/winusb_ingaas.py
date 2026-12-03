@@ -1,18 +1,38 @@
-"""Manual local InGaAs acquisition using the existing LightField optics."""
+"""Local InGaAs acquisition using the existing LightField optics."""
 import copy
 import hashlib
 import math
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 
 import numpy as np
 
-from app.devices.lightfield_optics import ensure_output_route, read_optics
+from app.devices.lightfield_optics import (
+    LIGHTFIELD_CENTER_TOLERANCE_NM, ensure_output_route, read_optics,
+)
 from app.devices.winusb_persistent import PersistentCaptureBridge
-from app.devices.winusb_recipe import recipe, saved_members
+from app.devices.winusb_recipe import (
+    DEFAULT_CONTROLLER_GAIN, microsecond_recipe, recipe, saved_members, validate_controller_gain,
+)
+from app.wavelength_calibration import local_calibration_context_matches
+from utils.config import cfg
 
 LOCAL_TEMPERATURE_NOTICE = 'Local WinUSB experimental capture: temperature unverified; cooling is not controlled.'
+
+
+class LocalWinUSBScanCancelled(RuntimeError):
+    """A local scan was stopped before its pending frame could be published."""
+
+
+class _CaptureCancellation:
+    def __init__(self, abort, stop):
+        self.abort = abort
+        self.stop = stop
+
+    def is_set(self):
+        return self.abort.is_set() or (self.stop is not None and self.stop.is_set())
 
 
 class LocalWinUSBSetup:
@@ -22,11 +42,17 @@ class LocalWinUSBSetup:
         self.lightfield = lightfield
         self.output_route = output_route
         self.bridge = bridge or PersistentCaptureBridge()
-        self.bridge.preflight()  # Read-only PnP and file checks; no camera initialization.
+        device = (self.bridge.preflight() or {}).get('device', {})  # Read-only PnP and file checks.
+        self._device_instance = str(device.get('instance') or '').strip().upper()
         self._closed = False
         self._busy = threading.Event()
+        self._operation = threading.Lock()
         self._abort = threading.Event()
         self._prepared = False
+        self._scan_preparation = None
+        self._preview_preparation = None
+        self._scan_gain_event = None
+        self._scan_gain = None
         self._requested_center_nm = None
         self._last_frame = {}
         self._settings = {'exposure_ms': 100.0, 'accumulations': 1, 'sequential_frames': 1,
@@ -36,20 +62,30 @@ class LocalWinUSBSetup:
         self._identity = {'backend': 'winspec_ingaas', 'acquisition_backend': 'winusb_local',
                           'camera_role': 'ingaas', 'camera_model': 'ST133 / OMA V 512 (experimental)',
                           'axis_unit': 'pixel', 'calibration_status': 'uncalibrated',
+                          'supports_wavelength_calibration': bool(self._device_instance),
+                          'device_instance': self._device_instance,
                           'detector_width': 512, 'detector_height': 1, 'pixel_pitch_um': float(pixel_pitch_um),
                           'pixel_pitch_verified': False, 'spectrograph_control': 'lightfield',
-                          'required_output_port': output_route, 'supports_scans': False,
+                          'required_output_port': output_route, 'supports_scans': True,
                           'fixed_exposure_ms': 100.0, 'fixed_accumulations': 1,
                           'connection_warnings': [LOCAL_TEMPERATURE_NOTICE,
-                              '100 ms single frames only; wavelength calibration and automated scans are unavailable.']}
+                              '100 ms per frame; free-running acquisition is unavailable.']}
         self.last_calibration_context = None
         self._recipe_capabilities = getattr(self.bridge, 'recipe_capabilities', None)
         if self._recipe_capabilities:
             self._identity.pop('fixed_exposure_ms', None)
             self._identity.pop('fixed_accumulations', None)
             self._identity.update(self._recipe_capabilities)
+            if self._recipe_capabilities.get('long_exposure_protocol') == 2:
+                self._identity['controller_gain'] = getattr(
+                    cfg.lf6, 'local_winusb_controller_gain', DEFAULT_CONTROLLER_GAIN)
             self._identity['connection_warnings'] = [LOCAL_TEMPERATURE_NOTICE,
-                'Manual software accumulation; pixel axis. Continuous acquisition and scans are unavailable.']
+                'Software accumulation; free-running acquisition is unavailable.']
+        if getattr(self.bridge, 'supports_temperature_readout', False):
+            self._identity['supports_temperature_readout'] = True
+        if self._device_instance:
+            self._identity['connection_warnings'].append(
+                'A matching wavelength calibration enables nanometer output; otherwise data uses detector pixels.')
 
     @property
     def identity(self): return copy.deepcopy(self._identity)
@@ -62,7 +98,26 @@ class LocalWinUSBSetup:
 
     def get_saved_experiments(self): return []
     def invalidate_wavelengths(self): pass
-    def _calibration_context(self, optics): return None
+    def _calibration_context(self, optics):
+        if not self._device_instance:
+            return None
+        try:
+            if any(key in optics.get('readback_errors', {}) for key in ('grating', 'wavelength_nm', 'output_port')):
+                return None
+            spectrometers = [{'type': str(device.Type), 'model': str(device.Model), 'serial': str(device.SerialNumber)}
+                             for device in self.lightfield.experiment.ExperimentDevices
+                             if 'spectrom' in str(device.Type).lower()]
+            if not spectrometers or any(item['serial'] in ('', 'None') for item in spectrometers):
+                return None
+            return {'profile': cfg.lf6.optical_profile, 'grating': str(optics['grating']),
+                    'center_nm': float(optics['wavelength_nm']),
+                    'output_port': optics.get('output_port') or self.output_route,
+                    'spectrometer': spectrometers,
+                    'detector': {'acquisition_backend': 'winusb_local', 'device_instance': self._device_instance,
+                                 'model': self._identity['camera_model']},
+                    'geometry': [512, 1]}
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
     def calibration_wavelengths(self, force=False): return np.arange(1, 513, dtype=float)
     get_wavelength_calibration = calibration_wavelengths
 
@@ -70,10 +125,54 @@ class LocalWinUSBSetup:
         return self.lightfield.set_center_wavelength_when_ready(
             float(center_nm), update_acquisition_recipe=False, **kwargs)
 
-    def configure_for_acquisition(self, *, center_nm, exposure_ms, frames, timeout_s=15.0):
+    @contextmanager
+    def _reserve_operation(self):
+        if not self._operation.acquire(blocking=False):
+            raise RuntimeError('Local InGaAs/LightField is not ready or is busy')
+        try:
+            if not self.is_ready or self.is_busy:
+                raise RuntimeError('Local InGaAs/LightField is not ready or is busy')
+            self._busy.set()
+            yield
+        finally:
+            self._busy.clear()
+            self._operation.release()
+
+    def configure_for_acquisition(self, *, center_nm, exposure_ms, frames, timeout_s=15.0, controller_gain=None):
+        with self._reserve_operation():
+            return self._configure(center_nm, exposure_ms, frames, timeout_s, controller_gain=controller_gain)
+
+    def configure_for_scan(self, *, center_nm, exposure_ms, frames, timeout_s=15.0, stop_event=None, scan_owner=None,
+                           controller_gain=None):
+        with self._reserve_operation():
+            return self._configure(center_nm, exposure_ms, frames, timeout_s, scan=True,
+                                   stop_event=stop_event, scan_owner=scan_owner, controller_gain=controller_gain)
+
+    def _configure(self, center_nm, exposure_ms, frames, timeout_s, *, scan=False, stop_event=None,
+                   scan_owner=None, controller_gain=None):
         self._prepared = False
-        if self._recipe_capabilities:
-            exposure_ms, frames = recipe(exposure_ms, frames)
+        self._scan_preparation = None
+        self._preview_preparation = None
+        microsecond_settings = {}
+        if (self._recipe_capabilities or {}).get('long_exposure_protocol') == 2:
+            if scan and stop_event is not None and stop_event is self._scan_gain_event:
+                gain = self._scan_gain
+                if controller_gain is not None and validate_controller_gain(controller_gain) != gain:
+                    raise ValueError('Local WinUSB controller gain is frozen for the active scan')
+            else:
+                gain = validate_controller_gain(controller_gain if controller_gain is not None else
+                    getattr(cfg.lf6, 'local_winusb_controller_gain', DEFAULT_CONTROLLER_GAIN))
+                if scan and stop_event is not None:
+                    self._scan_gain_event, self._scan_gain = stop_event, gain
+            exposure_us, frames = microsecond_recipe(
+                exposure_ms, frames, minimum_us=self._recipe_capabilities['exposure_min_us'],
+                maximum_us=self._recipe_capabilities['exposure_max_us'])
+            exposure_ms = exposure_us / 1000
+            microsecond_settings = {'long_exposure_protocol': 2, 'exposure_us': exposure_us, 'controller_gain': gain}
+        elif controller_gain is not None:
+            raise ValueError('This installed helper does not support configurable controller gain')
+        elif self._recipe_capabilities:
+            exposure_ms, frames = recipe(exposure_ms, frames, maximum_ms=self._recipe_capabilities['exposure_max_ms'])
         elif (isinstance(exposure_ms, bool) or not math.isfinite(float(exposure_ms))
                 or float(exposure_ms) != 100.0 or isinstance(frames, bool) or frames != 1):
             raise ValueError('Local WinUSB supports only 100 ms and one frame in this release')
@@ -81,49 +180,139 @@ class LocalWinUSBSetup:
             raise ValueError('Center wavelength must be finite and nonnegative')
         if not math.isfinite(float(timeout_s)) or timeout_s <= 0:
             raise ValueError('Optics timeout must be finite and positive')
-        if not self.is_ready or self.is_busy:
-            raise RuntimeError('Local InGaAs/LightField is not ready or is busy')
+        self._abort.clear()
+        cancelled = _CaptureCancellation(self._abort, stop_event)
         deadline = time.monotonic() + timeout_s
-        self.bridge.preflight()
         def remaining():
+            if cancelled.is_set():
+                error = LocalWinUSBScanCancelled if scan else RuntimeError
+                raise error('Local acquisition cancelled')
             duration = deadline-time.monotonic()
             if duration <= 0: raise TimeoutError('Local InGaAs optical preparation timed out')
             return duration
+        remaining()
+        self.bridge.preflight()
         optics = ensure_output_route(self.lightfield, self.output_route, timeout_s=remaining())
         self.set_center_wavelength_when_ready(center_nm, timeout_s=remaining())
+        if scan:
+            optics = ensure_output_route(self.lightfield, self.output_route, apply=False)
+            scan_optics = self._scan_context(optics, center_nm)
         remaining()
-        self._abort.clear()
         self._requested_center_nm = float(center_nm)
-        self._settings.update(exposure_ms=float(exposure_ms), accumulations=int(frames),
+        self._settings.update(exposure_ms=float(exposure_ms), accumulations=int(frames), **microsecond_settings,
                               verification='bounded_native_recipe' if self._recipe_capabilities else 'fixed_reviewed_native_recipe')
-        self._prepared = True
-        return {'center_nm': float(center_nm), 'exposure_ms': float(exposure_ms), 'frames': int(frames),
+        if microsecond_settings:
+            self._identity['controller_gain'] = microsecond_settings['controller_gain']
+        if scan:
+            self._scan_preparation = (scan_owner, scan_optics)
+        else:
+            self._prepared = True
+        result = {'center_nm': float(center_nm), 'exposure_ms': float(exposure_ms), 'frames': int(frames),
                 'axis_unit': 'pixel', 'calibration_status': 'uncalibrated',
-                'winspec': dict(self._settings), 'optics': optics}
+                'winspec': dict(self._settings), 'optics': optics, **microsecond_settings}
+        if scan:
+            result['calibration_context'] = self._calibration_context(optics)
+        return result
 
     def acquire(self):
-        if not self._prepared or self._abort.is_set():
-            raise RuntimeError('Apply acquisition settings before each local capture')
-        if not self.is_ready or self.is_busy:
-            raise RuntimeError('Local InGaAs/LightField is not ready or is busy')
-        self._prepared = False  # Never allow a continuous consumer to repeat Start.
-        self._busy.set()
+        with self._reserve_operation():
+            if not self._prepared or self._abort.is_set():
+                raise RuntimeError('Apply acquisition settings before each local capture')
+            return self._acquire()
+
+    def acquire_preview_frame(self, stop_event):
+        """Repeat independently verified frames without issuing optical writes."""
+        if stop_event is None:
+            raise ValueError('Local WinUSB preview requires a dedicated Stop event')
+        with self._reserve_operation():
+            if self._abort.is_set() or stop_event.is_set():
+                self._prepared = False
+                self._preview_preparation = None
+                raise LocalWinUSBScanCancelled('Local acquisition cancelled')
+            try:
+                preparation = self._preview_preparation
+                if preparation is None or preparation[0] is not stop_event:
+                    if not self._prepared:
+                        raise RuntimeError('Apply acquisition settings before starting local preview')
+                    optics = ensure_output_route(self.lightfield, self.output_route, apply=False)
+                    preparation = (stop_event, self._scan_context(optics, self._requested_center_nm))
+                    self._preview_preparation = preparation
+                return self._acquire(scan_optics=preparation[1], stop_event=stop_event)
+            except Exception:
+                self._prepared = False
+                self._preview_preparation = None
+                raise
+
+    def acquire_scan_point(self, stop_event=None, *, scan_owner=None):
+        with self._reserve_operation():
+            preparation = self._scan_preparation
+            if self._abort.is_set() or (stop_event is not None and stop_event.is_set()):
+                if preparation is not None and preparation[0] is scan_owner:
+                    self._scan_preparation = None
+                raise LocalWinUSBScanCancelled('Local acquisition cancelled')
+            if preparation is None or preparation[0] is not scan_owner:
+                raise RuntimeError('Prepare local WinUSB scan settings before acquisition')
+            return self._acquire(scan_optics=preparation[1], stop_event=stop_event)
+
+    @staticmethod
+    def _scan_context(optics, center_nm):
+        grating = optics.get('grating')
+        center = optics.get('wavelength_nm')
+        if center is None or not math.isclose(
+                center, float(center_nm), rel_tol=0, abs_tol=LIGHTFIELD_CENTER_TOLERANCE_NM):
+            raise RuntimeError('Local WinUSB scan center wavelength readback differs from request')
+        if grating is None or str(grating).strip() == '':
+            raise RuntimeError('Local WinUSB scan grating readback is missing')
+        return float(center), str(grating), optics.get('output_port'), optics.get('route_verification')
+
+    def _require_scan_optics(self, actual, expected, message):
+        center, *route = self._scan_context(actual, self._requested_center_nm)
+        expected_center, *expected_route = expected
+        if route != expected_route or not math.isclose(
+                center, expected_center, rel_tol=0, abs_tol=LIGHTFIELD_CENTER_TOLERANCE_NM):
+            raise RuntimeError(message)
+
+    def _acquire(self, *, scan_optics=None, stop_event=None):
+        self._prepared = False
+        cancelled = self._abort if stop_event is None else _CaptureCancellation(self._abort, stop_event)
+        def check_cancelled():
+            if cancelled.is_set():
+                error = RuntimeError if scan_optics is None else LocalWinUSBScanCancelled
+                raise error('Local acquisition cancelled')
         self._last_frame = {}
+        self.last_calibration_context = None
         started = time.monotonic()
         try:
+            check_cancelled()
             before = ensure_output_route(self.lightfield, self.output_route, apply=False)
+            calibration_before = self._calibration_context(before)
+            if scan_optics is not None:
+                self._require_scan_optics(before, scan_optics, 'Local WinUSB scan optics changed; apply scan settings again')
             exposure, n = self._settings['exposure_ms'], self._settings['accumulations']
+            exposure_us = self._settings.get('exposure_us')
+            microsecond_settings = ({'long_exposure_protocol': 2, 'exposure_us': exposure_us,
+                                     'controller_gain': self._settings['controller_gain']}
+                                    if exposure_us is not None else {})
             batch_id = str(uuid.uuid4()); members, raw_frames = [], []
             total = np.zeros(512, dtype=np.uint64)
             for index in range(1,n+1):
-                if self._abort.is_set(): raise RuntimeError('Local acquisition cancelled')
+                check_cancelled()
                 request_id = str(uuid.uuid4())
                 context = {'requested_center_nm': self._requested_center_nm,
                     'settings': dict(self._settings), 'optics_before': copy.deepcopy(before),
                     'batch_id':batch_id, 'accumulation_index':index, 'accumulations':n}
                 kwargs = {'exposure_ms':exposure} if self._recipe_capabilities else {}
-                native, payload = self.bridge.capture(self._abort, request_id=request_id, context=context, **kwargs)
-                if self._abort.is_set(): raise RuntimeError('Local acquisition cancelled')
+                if microsecond_settings:
+                    kwargs['controller_gain'] = microsecond_settings['controller_gain']
+                try:
+                    native, payload = self.bridge.capture(cancelled, request_id=request_id, context=context, **kwargs)
+                except RuntimeError as exc:
+                    if (scan_optics is not None and cancelled.is_set()
+                            and str(exc).startswith('Local acquisition cancelled')
+                            and 'cleanup/ownership unresolved' not in str(exc)):
+                        raise LocalWinUSBScanCancelled(str(exc)) from exc
+                    raise
+                check_cancelled()
                 if native.get('request_id') != request_id:
                     raise RuntimeError('Local frame belongs to a different acquisition request')
                 if len(payload) != 1024: raise RuntimeError('Expected one 512 x 1 uint16 frame')
@@ -134,49 +323,110 @@ class LocalWinUSBSetup:
                         or (members and (native['bridge_session_id'] != members[0]['bridge_session_id']
                             or native['request_sequence'] != members[-1]['request_sequence']+1))):
                     raise RuntimeError('Local subframe exposure, sequence, session or batch mismatch')
+                if microsecond_settings and any(
+                        type(native.get(key)) is not int or native[key] != value
+                        for key, value in microsecond_settings.items()):
+                    raise RuntimeError('Local subframe native microsecond exposure mismatch')
                 raw = np.frombuffer(payload, dtype='<u2').astype(np.uint64)
                 total += raw; raw_frames.append(raw.tolist()); members.append(native)
             counts = total.astype(float)/n
+            actual_recipe = ({key: members[0][key] for key in
+                              ('exposure_programmed_ms', 'exposure_readback_us', 'exposure_timer_ticks_100ns',
+                               'controller_gain_readback', 'analog_gain_readback', 'smart_head_gain_word',
+                               'controller_gain_verified')}
+                             if microsecond_settings else {})
             if n > 1:
                 native = {'acquisition_backend':'winusb_local', 'connection_mode':'persistent_accumulation',
                     'batch_protocol':1,'batch_id':batch_id,'exposure_ms':exposure,'accumulations':n,
-                    'frames':members,'raw_frames':raw_frames}
+                    'frames':members,'raw_frames':raw_frames, **microsecond_settings, **actual_recipe}
                 saved_members({'native_capture':native,'raw_accumulated_counts':total.tolist()})
-            after = read_optics(self.lightfield)
-            if self._abort.is_set(): raise RuntimeError('Local acquisition cancelled')
+            after = read_optics(self.lightfield) if scan_optics is None else ensure_output_route(
+                self.lightfield, self.output_route, apply=False)
+            check_cancelled()
+            if scan_optics is not None:
+                self._require_scan_optics(after, scan_optics, 'Local WinUSB scan optics changed during acquisition; frame discarded')
+            calibration_after = self._calibration_context(after)
+            if local_calibration_context_matches(calibration_before, calibration_after):
+                self.last_calibration_context = calibration_before
             self._last_frame = {'width': 512, 'height': 1, 'frame_count': 1, 'winspec_datatype': 3,
                 'acquisition_backend': 'winusb_local', 'settings': dict(self._settings),
+                'axis_unit': 'pixel', 'hardware_frame_freshness_verified': False,
+                'calibration_context': copy.deepcopy(self.last_calibration_context),
                 'raw_accumulated_counts': total.tolist(), 'native_capture': native,
                 'temperature_verification': {'verified': False, 'policy': 'experimental_unverified',
                                              'cooling_controlled': False},
                 'intensity_processing': {'input': 'raw_counts', 'output': 'mean_counts_per_exposure',
                     'accumulations': n, 'divisor': n, 'exposure_ms': exposure,
-                    'method': 'host_sum_then_mean' if n > 1 else 'single_raw_frame', 'version': 1},
+                    'method': 'host_sum_then_mean' if n > 1 else 'single_raw_frame', 'version': 1,
+                    **microsecond_settings, **actual_recipe},
                 'optics_before': before, 'optics_after': after,
                 'host_timing_s': {'total': time.monotonic()-started}}
             return self.calibration_wavelengths(), counts
-        finally:
-            self._busy.clear()
+        except Exception:
+            self._scan_preparation = None
+            raise
 
     def abort_acquisition(self):
         self._abort.set()
         self._prepared = False
+        self._scan_preparation = None
         return True  # Cancels publication; the frozen helper performs its own STOP/drain.
 
     def close(self):
-        if self.is_busy:
+        if not self._operation.acquire(blocking=False):
             raise RuntimeError('Local native acquisition ownership is still active; wait for cleanup')
-        self.bridge.close()
-        self._closed = True
+        try:
+            if self.is_busy:
+                raise RuntimeError('Local native acquisition ownership is still active; wait for cleanup')
+            self.bridge.close()
+            self._closed = True
+        finally:
+            self._operation.release()
 
-    def get_temperature_snapshot(self, **kwargs):
-        return {'temperature_c': None, 'temperature_status': 'Unverified',
-                'temperature_verified': False, 'acquisition_backend': 'winusb_local',
-                'policy': 'experimental_unverified'}
+    def get_temperature_snapshot(self, *, start_session=False, **kwargs):
+        snapshot = {'temperature_c': None, 'temperature_status': 'Unverified',
+                    'temperature_verified': False, 'acquisition_backend': 'winusb_local',
+                    'cooling_controlled': False, 'policy': 'experimental_unverified'}
+        if self._closed or not self._identity.get('supports_temperature_readout'):
+            if start_session:
+                raise RuntimeError('Local controller temperature readback is unavailable')
+            return snapshot
+        if not self._operation.acquire(blocking=False):
+            if start_session:
+                raise RuntimeError('Local WinUSB is busy')
+            return None  # Keep the last idle reading while another operation owns the detector.
+        try:
+            if start_session:
+                options = {}
+                if (self._recipe_capabilities or {}).get('long_exposure_protocol') == 2:
+                    prepared = self._prepared or self._scan_preparation is not None or self._preview_preparation is not None
+                    options['controller_gain'] = (
+                        self._settings['controller_gain'] if prepared else
+                        getattr(cfg.lf6, 'local_winusb_controller_gain', DEFAULT_CONTROLLER_GAIN))
+                readback = self.bridge.read_temperature(start_session=True, **options)
+            else:
+                readback = self.bridge.read_temperature()
+            if readback is None:
+                return snapshot  # A cold helper must not be opened by polling.
+            state = readback['state']
+            snapshot.update(temperature_protocol=readback['temperature_protocol'],
+                            temperature_status={'locked': 'Locked', 'unlocked': 'Unlocked',
+                                                'range_endpoint': 'Range endpoint'}[state])
+            if state == 'unlocked':
+                snapshot['temperature_estimate_c'] = readback['temperature_c']
+            elif state == 'locked':
+                factory_default = readback.get('factory_default_c')
+                if type(factory_default) in (int, float) and math.isfinite(factory_default):
+                    snapshot['factory_default_c'] = factory_default
+            return snapshot
+        finally:
+            self._operation.release()
 
-    def read_metadata_snapshot(self):
-        return {'identity': self.identity, 'observed': {'winspec': dict(self._settings),
-                'last_frame': copy.deepcopy(self._last_frame)},
+    def read_metadata_snapshot(self, *, include_last_frame=True):
+        observed = {'winspec': dict(self._settings)}
+        if include_last_frame:
+            observed['last_frame'] = copy.deepcopy(self._last_frame)
+        return {'identity': self.identity, 'observed': observed,
                 'calibration': {'axis_unit': 'pixel', 'status': 'uncalibrated'}}
 
     def acquire_2d(self):

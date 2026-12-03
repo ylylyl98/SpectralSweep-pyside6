@@ -3,6 +3,7 @@ import clr, ctypes
 import builtins
 import time
 from functools import wraps
+from app.devices.lightfield_optics import LIGHTFIELD_CENTER_TOLERANCE_NM
 from app.lightfield_metadata import LightFieldRecorder, managed_capture_dataset, read_snapshot
 from app.lightfield_diagnostics import center_context, diagnostic_path, trace_center_write
 from app.lightfield_capture_guard import LightFieldAcquisitionStalled, capture_operation, get_capture_guard
@@ -43,8 +44,6 @@ from PrincetonInstruments.LightField.AddIns import CameraSettings
 LIGHTFIELD_SETTING_TIMEOUT_S = 15.0
 LIGHTFIELD_POLL_INTERVAL_S = 0.05
 LIGHTFIELD_ACQUISITION_ABORT_TIMEOUT_S = 5.0
-# Acceptance tolerance for SDK setting readback, not wavelength calibration accuracy.
-LIGHTFIELD_CENTER_TOLERANCE_NM = 0.01
 LIGHTFIELD_OPTICS_STABLE_S = 0.3
 LIGHTFIELD_CENTER_MAX_REWRITES = 2
 

@@ -1,16 +1,28 @@
 """Fixed-position wavelength fits. No hardware access; never extrapolate."""
 from datetime import datetime, timezone
 import copy
+import math
 import uuid
 import numpy as np
+from app.devices.lightfield_optics import LIGHTFIELD_CENTER_TOLERANCE_NM
 from app.full_detector_calibration import fit_full_detector_calibration, full_detector_axis
-from app.physical_wavelength_calibration import fit_physical_calibration, physical_axis
+from app.physical_wavelength_calibration import (
+    SP500I_MODEL, fit_physical_calibration, physical_axis, refit_sp500i_calibration, sp500i_axis,
+)
 
 KEYS = ('profile', 'grating', 'center_nm', 'output_port', 'detector', 'geometry', 'spectrometer')
 
 def valid_context(context):
     return (isinstance(context, dict) and all(context.get(k) not in (None, '', []) for k in KEYS)
             and np.isfinite(float(context['center_nm'])))
+
+def local_calibration_context_matches(first, second):
+    return (valid_context(first) and valid_context(second)
+            and isinstance(first['detector'], dict)
+            and first['detector'].get('acquisition_backend') == 'winusb_local'
+            and _fixed_identity(first) == _fixed_identity(second)
+            and math.isclose(float(first['center_nm']), float(second['center_nm']), rel_tol=0,
+                             abs_tol=LIGHTFIELD_CENTER_TOLERANCE_NM))
 
 def fit_calibration(pixels, wavelengths, check_pixels, check_wavelengths, context, degree=1, tolerance_nm=.2):
     if not valid_context(context):
@@ -43,17 +55,20 @@ def fit_calibration(pixels, wavelengths, check_pixels, check_wavelengths, contex
                 tolerance_nm=float(tolerance_nm), source='USB-Hg_NeAr; manually confirmed line assignments')
 
 def calibrated_axis(record, context):
+    if record.get('kind') == SP500I_MODEL:
+        return sp500i_axis(record, context)
     if record.get('kind') == 'physical_grating_model':
         return physical_axis(record, context)
     if record.get('kind') == 'full_detector_surface':
         return full_detector_axis(record, context)
     if record.get('kind') == 'broad_piecewise':
         return broad_axis(record, context)
-    if not valid_context(context) or record.get('context') != context:
+    recorded = record.get('context')
+    if not valid_context(context) or (recorded != context and not local_calibration_context_matches(context, recorded)):
         return None
     # Revalidate saved coefficients from their original evidence, not arbitrary JSON coefficients.
     checked = fit_calibration(record['fit_pixels'],record['fit_nm'],record['check_pixels'],record['check_nm'],
-                              context,record['degree'],record['tolerance_nm'])
+                              recorded,record['degree'],record['tolerance_nm'])
     pixels = np.arange(1,513)
     lo,hi = checked['pixel_range']
     mask=(pixels>=lo)&(pixels<=hi)
@@ -73,7 +88,9 @@ def validate_imported_calibration(record):
     """Recompute evidence; never trust coefficients/errors supplied by a file."""
     if not isinstance(record, dict):
         raise ValueError('Calibration must be a JSON object')
-    if record.get('kind') == 'physical_grating_model':
+    if record.get('kind') == SP500I_MODEL:
+        verified = refit_sp500i_calibration(record)
+    elif record.get('kind') == 'physical_grating_model':
         verified = fit_physical_calibration(record['training'], record['checks'], record['context'], record['tolerance_nm'])
     elif record.get('kind') == 'full_detector_surface':
         verified = fit_full_detector_calibration(record['training'], record['checks'], record['context'], record['tolerance_nm'])

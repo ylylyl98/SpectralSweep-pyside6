@@ -43,6 +43,7 @@ def scan(monkeypatch, request):
 
 def test_scan_prepare_and_acquire_use_matching_nm_calibration(scan):
     controller, setup, camera, live = scan
+    assert controller.scan_axis_unit == controller.adapter.axis_unit == 'nm'
     readback = controller.configure_for_acquisition(center_nm=1050, exposure_ms=500, frames=2)
     assert readback['axis_unit'] == 'nm'
     camera.calls.clear()
@@ -135,6 +136,144 @@ def test_scan_persists_frozen_calibration_metadata(scan, tmp_path):
     observation = completed.get('frame_observation', completed.get('details', {}).get('frame_observation'))
     assert observation['intensity_processing']['accumulations'] == 2
     assert observation['raw_accumulated_counts'][-1] == 511
+
+
+def test_controller_local_scan_records_pixel_provenance(tmp_path, monkeypatch):
+    import json
+    from app.devices import winusb_ingaas
+    from app.experiment_metadata import ExperimentMetadataService
+    from app.lightfield_metadata import bind_lightfield_metadata, set_lightfield_context
+    from tests.test_winusb_ingaas import Bridge, Optics
+    app = QApplication.instance() or QApplication([])
+    optics = Optics()
+    def readback(*_args, **_kwargs):
+        return {'grating': '300', 'wavelength_nm': (optics.centers or [1300])[-1],
+                'output_port': 'SideExit'}
+    monkeypatch.setattr(winusb_ingaas, 'ensure_output_route', readback)
+    setup = winusb_ingaas.LocalWinUSBSetup(optics, bridge=Bridge())
+    controller = LF6Controller()
+    controller._worker._backend = 'winspec_ingaas'
+    controller._worker._setup = setup
+    controller._worker._adapter = setup
+    controller._worker._state = LightFieldLifecycleState.READY
+    try:
+        assert controller.scan_axis_unit == controller.adapter.axis_unit == 'pixel'
+        run = ExperimentMetadataService(tmp_path, tmp_path / 'history.sqlite').begin('scan', 'sample')
+        bind_lightfield_metadata(controller, run)
+        stop = threading.Event()
+        controller.configure_for_acquisition(center_nm=1300, exposure_ms=100, frames=1, stop_event=stop)
+        for point in (1, 2):
+            set_lightfield_context(controller, point_index=point)
+            controller.adapter.acquire()
+        stop.set()
+        with pytest.raises(RuntimeError, match='cancelled'):
+            controller.adapter.acquire()
+        assert setup.bridge.calls == 2
+        events = [json.loads(line) for line in run.event_path.read_text(encoding='utf-8').splitlines()]
+        observations = [(event.get('frame_observation') or event.get('details', {}).get('frame_observation'))
+                        for event in events if event['event'] == 'capture_completed']
+        clearly_started = [event for event in events if event['event'] == 'capture_started']
+        assert not any('previous_frame_observation' in event.get('details', event) for event in clearly_started)
+        assert len(observations) == 2
+        assert len({entry['native_capture']['request_id'] for entry in observations}) == 2
+        assert all(entry['axis_unit'] == 'pixel' for entry in observations)
+        assert all(entry['raw_accumulated_counts'][-1] == 511 for entry in observations)
+        assert controller.adapter.read_metadata_snapshot()['calibration'] == {'axis_unit': 'pixel', 'status': 'uncalibrated'}
+        assert 'wavelength_axis_nm' not in run.path.read_text(encoding='utf-8')
+        run.cancel()
+    finally:
+        controller.shutdown()
+
+
+def test_local_scan_calibration_changes_unit_only_for_bound_matching_record(monkeypatch):
+    from app.devices import winusb_ingaas
+    from app.devices.winspec_scan_adapter import WinSpecScanAdapter
+    from tests.test_winusb_ingaas import Bridge, Optics
+    optics = Optics()
+    optics.experiment = SimpleNamespace(ExperimentDevices=[
+        SimpleNamespace(Type='Spectrometer', Model='SP', SerialNumber='123')])
+    live = {'grating': '300', 'wavelength_nm': 1300.004, 'output_port': 'SideExit'}
+    monkeypatch.setattr(winusb_ingaas, 'ensure_output_route', lambda *_args, **_kw: live.copy())
+    bridge = Bridge()
+    monkeypatch.setattr(bridge, 'preflight', lambda: {'device': {'instance': 'USB\\ST133\\TEST'}})
+    setup = winusb_ingaas.LocalWinUSBSetup(optics, bridge=bridge)
+    adapter = WinSpecScanAdapter(setup)
+    recipe = dict(center_nm=1300, exposure_ms=100, frames=1)
+    context = {**setup._calibration_context(live), 'center_nm': 1300.0}
+    wrong = {**context, 'detector': {**context['detector'], 'acquisition_backend': 'winspec'}}
+    def record(calibration_context):
+        return fit_calibration([20, 200, 490], [1450, 1432, 1403], [300], [1422], calibration_context)
+    monkeypatch.setattr(cfg.lf6, 'winspec_wavelength_calibrations', [record(wrong)])
+    assert adapter.configure_for_acquisition(**recipe)['axis_unit'] == adapter.axis_unit == 'pixel'
+    monkeypatch.setattr(cfg.lf6, 'winspec_wavelength_calibrations', [record(context)])
+    assert adapter.configure_for_acquisition(**recipe)['axis_unit'] == adapter.axis_unit == 'nm'
+    # A started scan keeps its selected calibration even if the config is later changed.
+    monkeypatch.setattr(cfg.lf6, 'winspec_wavelength_calibrations', [])
+    axis, counts = adapter.acquire()
+    assert np.all(np.diff(axis) > 0)
+    assert axis[[0, -1]] == pytest.approx([1403, 1450])
+    np.testing.assert_array_equal(counts, np.arange(489, 18, -1))
+    snapshot = adapter.read_metadata_snapshot()
+    assert snapshot['calibration']['detector_pixels'][::470] == [490, 20]
+    assert snapshot['observed']['last_frame']['axis_unit'] == 'pixel'
+    assert snapshot['observed']['last_frame']['raw_accumulated_counts'] == list(range(512))
+    assert snapshot['calibration']['context']['detector'] == context['detector']
+    live['wavelength_nm'] = 1300.02
+    with pytest.raises(RuntimeError, match='center wavelength readback'):
+        adapter.acquire()
+    assert bridge.calls == 1
+    assert adapter.axis_unit == 'pixel'
+
+
+def test_local_scan_loads_multi_center_interpolation_and_falls_back_outside_coverage(tmp_path, monkeypatch):
+    import json
+    from app.devices import winusb_ingaas
+    from app.devices.winspec_scan_adapter import WinSpecScanAdapter
+    from app.wavelength_calibration import fit_broad_calibration
+    from tests.test_winusb_ingaas import Bridge, Optics
+    optics = Optics()
+    optics.experiment = SimpleNamespace(ExperimentDevices=[
+        SimpleNamespace(Type='Spectrometer', Model='SP', SerialNumber='123')])
+    live = {'grating': '300', 'wavelength_nm': 1175.0, 'output_port': 'SideExit'}
+    monkeypatch.setattr(winusb_ingaas, 'ensure_output_route', lambda *_args, **_kwargs: live.copy())
+    bridge = Bridge()
+    monkeypatch.setattr(bridge, 'preflight', lambda: {'device': {'instance': 'USB\\ST133\\TEST'}})
+    setup = winusb_ingaas.LocalWinUSBSetup(optics, bridge=bridge)
+    adapter = WinSpecScanAdapter(setup)
+    context = setup._calibration_context(live)
+    assert any('nanometer output' in text for text in setup.identity['connection_warnings'])
+
+    def lamp_fit(center):
+        pixels = np.array([20, 200, 490])
+        independent = np.array([300])
+        return fit_calibration(pixels, center + 0.1 * (pixels - 256),
+                               independent, center + 0.1 * (independent - 256),
+                               {**context, 'center_nm': center})
+
+    broad = fit_broad_calibration([lamp_fit(center) for center in (1100, 1200, 1300)],
+                                  [lamp_fit(center) for center in (1150, 1250)])
+    record_path = tmp_path / 'validated-multi-center.json'
+    record_path.write_text(json.dumps(broad), encoding='utf-8')
+    monkeypatch.setattr(cfg.lf6, 'winspec_wavelength_calibrations',
+                        [json.loads(record_path.read_text(encoding='utf-8'))])
+
+    def capture(center, grating):
+        live.update(wavelength_nm=center, grating=grating)
+        status = adapter.configure_for_acquisition(center_nm=center, exposure_ms=100, frames=1)
+        return status, adapter.acquire()
+
+    status, (axis, counts) = capture(1175.0, '300')
+    assert status['calibration_status'] == 'broad_piecewise'
+    assert status['axis_unit'] == adapter.axis_unit == 'nm'
+    np.testing.assert_allclose(axis, 1175.0 + 0.1 * (np.arange(20, 491) - 256))
+    np.testing.assert_array_equal(counts, np.arange(19, 490))
+    assert adapter.read_metadata_snapshot()['calibration']['context']['center_nm'] == 1175.0
+
+    for center, grating in ((1175.0, '600'), (1325.0, '300')):
+        status, (axis, counts) = capture(center, grating)
+        assert status['axis_unit'] == adapter.axis_unit == 'pixel'
+        np.testing.assert_array_equal(axis, np.arange(1, 513))
+        np.testing.assert_array_equal(counts, np.arange(512))
 
 
 def test_scan_records_recipe_drift_as_failed_capture(scan, tmp_path):

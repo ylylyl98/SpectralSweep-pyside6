@@ -85,17 +85,31 @@ $st133Instance = 'USB\VID_0BD7&PID_A010\把这里替换为 devices 的实际后�
 
 **MFF101 翻转镜是可选设备**，新配置默认关闭其自动光路切换。没有 MFF101 的电脑无需连接翻转镜或安装其驱动；若沿用了已启用自动切换的旧配置，在 **Settings > Instruments > MFF101 light paths** 取消勾选 **Use MFF101 automatic routing on this PC**，再点击 **Save config to disk**。这不会关闭 LightField 对光谱仪输出光路的管理。
 
-选择 InGaAs + LightField 配置，将 **InGaAs acquisition** 改成 **Local WinUSB — manual acquisition (experimental)**，再连接设备。在 Spectrum 中设定曝光与累积并使用 Acquire 1D / Save current。不要沿用 XP 的远程采集地址。不要复制旧电脑的整个 `config.local.json`，应重新选择本机设备和路径。
+选择 InGaAs + LightField 配置，将 **InGaAs acquisition** 改成 **Local WinUSB — 1D acquisition (experimental)**，再连接设备。本机 WinUSB 采集 InGaAs 探测器数据，LightField 控制光谱仪的中心波长、光栅和输出光路。在 Spectrum 中设定曝光与累积并使用 Acquire 1D / Save current。单探测器扫参可逐点采谱。设备和路径按本机配置。
 
-当前范围为整数 **10–1000 ms 曝光、1–100 次软件累积、512 × 1 原始像素**。同一曝光持续复用连接；变曝光会正常关闭并重新初始化。温度、制冷、自动扫描和本地波长标定尚未开放。先完成新电脑的三帧测试，再验证日常曝光、累积和保存；原电脑上的长测不等于新电脑已经通过长测。
+本机选择的运行版本决定单帧曝光范围。v6 和 v7 支持整数 10–1000 ms，v8 支持整数 **10–5000 ms**。三个版本均可设置 1–100 次软件累积，保留每张 512 × 1 原始帧。曝光设为 `5000 ms`、累积设为 `1` 时，v8 请求一次 5 秒曝光，控制器计时器量化为 4992 ms，返回一张原始谱。曝光时间改变时程序会关闭旧会话，重新初始化并回读新设定。
+
+已有绑定的电脑可用 `install --version v8 --zip <本机包路径>` 安装经哈希校验的运行文件，再用 `use-runtime v8` 为同一台 ST133 选择新版本。首次登记时可直接用 `bind --version v8 --instance <本机设备地址>`。`check` 会显示当前版本和曝光范围。温度读取与采集共用这一个绑定。
+
+连接本地探测器后可在 WinSpec InGaAs 波长标定页面保存校准。校准与当前探测器及光学配置匹配时，在覆盖范围内使用 nm。固定标定适用于通过验证的中心波长和拟合像素范围，宽范围标定适用于经独立验证的中心波长区间及像素范围。当前设置无匹配校准时，数据横轴使用探测器像素 1–512。XP 标定记录保留原探测器标识。
 
 ## 维护与复原
 
+这台电脑使用的 v9 同时支持单帧长曝光、两档增益和温度读取。私有迁移包为
+`ST133-InGaAs-Win11-x64-v9-microseconds.zip`。已有本机绑定时执行
+`install --version v9 --zip <本机包路径>`，再执行 `use-runtime v9` 和 `check`。
+首次登记可使用 `bind --version v9 --instance <本机设备地址>`。
+
+v9 接受 0.020 至 4,294,967.295 ms 的单帧曝光请求，输入步长为 0.001 ms。
+控制器会量化积分时间，谱图详情和原始数据元数据会保留实际写入的计时值。
+在 **Settings → Instruments → InGaAs gain** 选择 **Low (X1)** 或
+**High (GAMMA)**，可供后续手动采集和逐点扫描使用。原机默认使用 High。
+
 本机旧 v5 安装没有绑定文件时仍使用原先的 v5；安装 ZIP 不会切换现有会话。要复原现有电脑，先正常断开，保留便携绑定的副本，再移出该绑定文件，旧运行库仍在。只有原先验证过 v5 的原电脑适用这个回退方法，新电脑不能靠删除绑定使用旧地址。
 
-迁移包不是 DLL 的公开再分发版本。重新打包可用 `python -m tools.winspec.migrate_winusb bundle --source <已验证的运行库> --zip <新的本地ZIP>`。包必须匹配当前仓库的 `app/devices/winusb_portable_runtime.json`。
+私下转移 v9 时，可用 `python -m tools.winspec.migrate_winusb bundle --version v9 --source <已验证的运行库> --zip <新的本地ZIP>` 重新打包。文件哈希必须与仓库中的 `app/devices/winusb_microsecond_runtime.json` 一致。
 
-原生重编译由 `tools/winspec/build_persistent_winusb.py --portable` 完成，仍需要本地保存的冻结 `usb_compat` 基线、私有厂商运行库和编译器；普通安装不需要编译。这些原始基线并未作为一个可公开独立重建的 SDK 发布。变更原生代码后必须重新构建、测试、审查并更新清单，不能只替换单个 DLL。
+重建 v9 可用 `python tools/winspec/build_persistent_winusb.py --portable --temperature --microsecond-exposure --baseline-root <usb_compat目录> --output <新目录> --cc <编译器路径>`。构建需要冻结的私有 `usb_compat` 基线、厂商运行库和匹配的编译器。普通安装可直接使用已验证的迁移包。变更原生代码后，重新构建和测试，再审查并更新清单。
 
 ## 本次便携包验证（2026-10-14）
 

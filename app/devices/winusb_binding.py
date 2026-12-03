@@ -7,8 +7,12 @@ from pathlib import Path
 import re
 
 from app.devices.winusb_evidence import read_receipt
+from app.devices.winusb_recipe import WIRE_MAX_EXPOSURE_US
 
 PORTABLE_MANIFEST = Path(__file__).with_name('winusb_portable_runtime.json')
+TEMPERATURE_MANIFEST = Path(__file__).with_name('winusb_temperature_runtime.json')
+LONG_EXPOSURE_MANIFEST = Path(__file__).with_name('winusb_long_exposure_runtime.json')
+MICROSECOND_MANIFEST = Path(__file__).with_name('winusb_microsecond_runtime.json')
 INSTANCE_ENV = 'SPECTRALSWEEP_ST133_INSTANCE'
 INTERFACE_GUID = '{42D96BC8-048E-4A31-BD2E-16903596F637}'
 
@@ -20,23 +24,52 @@ def normalize_instance(value):
     return value.upper()
 
 
-def portable_release():
-    data = json.loads(PORTABLE_MANIFEST.read_text(encoding='utf-8'))
+def _portable_releases():
+    return {'v6': (PORTABLE_MANIFEST, 'runtime-v6-portable'),
+            'v7': (TEMPERATURE_MANIFEST, 'runtime-v7-temperature'),
+            'v8': (LONG_EXPOSURE_MANIFEST, 'runtime-v8-long-exposure'),
+            'v9': (MICROSECOND_MANIFEST, 'runtime-v9-microseconds')}
+
+
+def portable_release(version='v6'):
+    releases = _portable_releases()
+    if version not in releases:
+        raise ValueError('Unknown portable runtime version')
+    manifest, directory = releases[version]
+    data = json.loads(manifest.read_text(encoding='utf-8'))
     if (type(data.get('binding_protocol')) is not int or data['binding_protocol'] != 1
-            or data.get('runtime_directory') != 'runtime-v6-portable'):
+            or data.get('runtime_directory') != directory):
         raise RuntimeError('Unsupported portable runtime manifest')
+    if version in ('v7', 'v8', 'v9') and (type(data.get('temperature_protocol')) is not int or data['temperature_protocol'] != 1):
+        raise RuntimeError('Unsupported temperature protocol in portable runtime manifest')
+    if version == 'v8' and (type(data.get('long_exposure_protocol')) is not int or
+            (data['long_exposure_protocol'], data.get('exposure_min_ms'), data.get('exposure_max_ms')) != (1, 10, 5000)):
+        raise RuntimeError('Unsupported long-exposure runtime limits')
+    if version == 'v9':
+        minimum, maximum, step = (data.get(key) for key in
+                                   ('exposure_min_us', 'exposure_max_us', 'exposure_step_us'))
+        if (any(type(value) is not int for value in
+                (data.get('long_exposure_protocol'), data.get('recipe_protocol'), data.get('gain_protocol'),
+                 minimum, maximum, step))
+                or data['long_exposure_protocol'] != 2 or data['recipe_protocol'] != 1 or data['gain_protocol'] != 1
+                or not 1 <= minimum <= 100_000 <= maximum <= WIRE_MAX_EXPOSURE_US or step != 1):
+            raise RuntimeError('Unsupported microsecond runtime limits')
     return data
 
 
-def portable_manifest_bytes():
+def portable_manifest_bytes(version='v6'):
     # Git may check out the same JSON with LF or CRLF on another computer.
     # Bind its content, retaining every key and runtime hash, not formatting.
-    return json.dumps(portable_release(), sort_keys=True, separators=(',', ':'),
+    return _manifest_bytes(portable_release(version))
+
+
+def _manifest_bytes(data):
+    return json.dumps(data, sort_keys=True, separators=(',', ':'),
                       allow_nan=False, ensure_ascii=True).encode('ascii')
 
 
-def manifest_fingerprint():
-    return hashlib.sha256(portable_manifest_bytes()).hexdigest()
+def manifest_fingerprint(version='v6'):
+    return hashlib.sha256(portable_manifest_bytes(version)).hexdigest()
 
 
 def _binding_path(state_dir):
@@ -58,16 +91,23 @@ def select_release(state_dir, fallback):
                 or type(binding['schema_version']) is not int or binding['schema_version'] != 1):
             raise ValueError('unsupported binding schema')
         instance = normalize_instance(binding['device_instance'])
-        if binding['manifest_sha256'] != manifest_fingerprint():
-            raise RuntimeError('Device binding manifest changed; review and enroll this installation again')
-        release = portable_release()
-        release['device_instance'] = instance
-        return release
+        for version, (manifest, _) in _portable_releases().items():
+            try:
+                candidate = _manifest_bytes(json.loads(manifest.read_text(encoding='utf-8')))
+            except (OSError, ValueError):
+                continue
+            if binding['manifest_sha256'] == hashlib.sha256(candidate).hexdigest():
+                release = portable_release(version)
+                if hashlib.sha256(_manifest_bytes(release)).hexdigest() != binding['manifest_sha256']:
+                    raise RuntimeError('Selected runtime manifest changed while it was being read')
+                release['device_instance'] = instance
+                return release
+        raise RuntimeError('Device binding manifest changed; review and enroll this installation again')
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise RuntimeError('Invalid device binding; no fallback camera will be opened') from exc
 
 
-def save_binding(state_dir, instance):
+def save_binding(state_dir, instance, version='v6'):
     """Publish a binding after the installer has verified runtime and PnP state.
 
     Existing different bindings and unresolved capture ownership are retained.
@@ -77,9 +117,8 @@ def save_binding(state_dir, instance):
     path = _binding_path(state_dir)
     if (path.parent / 'active.json').exists():
         raise RuntimeError('Capture owner is active or unresolved; binding unchanged')
-    portable_release()
     value = {'schema_version': 1, 'device_instance': instance,
-             'manifest_sha256': manifest_fingerprint()}
+             'manifest_sha256': manifest_fingerprint(version)}
     if path.exists():
         if read_receipt(path) != value:
             raise RuntimeError('A different binding already exists; keep it and review the device change')

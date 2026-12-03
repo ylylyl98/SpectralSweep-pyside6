@@ -23,7 +23,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal, Slot
+from PySide6.QtCore import QSignalBlocker, Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QLabel, QPushButton,
     QDoubleSpinBox, QSpinBox, QLineEdit, QFileDialog, QFormLayout, QComboBox,
@@ -39,6 +39,7 @@ from ui.notification_settings import NotificationSettings
 from ui.workflow_sections import compact_form_rows, inline_divider
 from ui.signal_connections import SignalConnections
 from ui.center_follow import _CenterFollower
+from ui.local_exposure import ExposureEditor, local_detector_identity
 
 
 class SettingsPanel(QWidget):
@@ -63,6 +64,7 @@ class SettingsPanel(QWidget):
         # page must not clamp or otherwise change the shared configuration.
         self._load_from_cfg()
         self._wire()
+        self._local_exposure = ExposureEditor(self._exposure, lf6_ctrl, follow=False)
         if bind_controller:
             self.bind_controller_signals()
 
@@ -71,8 +73,8 @@ class SettingsPanel(QWidget):
             return
         connections = self._controller_connections
         try:
-            connections.connect(self._ctrl.connected, lambda *_: self._apply_btn.setEnabled(True))
-            connections.connect(self._ctrl.disconnected, lambda: self._apply_btn.setEnabled(False))
+            connections.connect(self._ctrl.connected, lambda *_: self._update_exposure_device(True))
+            connections.connect(self._ctrl.disconnected, lambda: self._update_exposure_device(False))
             connections.connect(self._ctrl.settings_applied, lambda: self._lf6_status.setText("Applied ✓"))
             connections.connect(self._ctrl.error, lambda msg: self._lf6_status.setText(f"Error: {msg[:50]}"))
             center_signal = getattr(self._ctrl, "center_wavelength_actual", None)
@@ -82,7 +84,7 @@ class SettingsPanel(QWidget):
         except Exception:
             connections.clear()
             raise
-        self._apply_btn.setEnabled(bool(getattr(self._ctrl, "is_connected", False)))
+        self._update_exposure_device(bool(getattr(self._ctrl, "is_connected", False)))
         self._controller_bound = True
 
     def unbind_controller_signals(self):
@@ -171,7 +173,8 @@ class SettingsPanel(QWidget):
         form.setSpacing(6)
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        note = QLabel("These are shared settings, not live readbacks. Apply sends exposure, centre wavelength and accumulations to the connected spectrometer; Save config keeps settings on disk.")
+        note = QLabel("Apply sends these defaults to the connected spectrometer. Save config keeps them on disk. Local WinUSB has its own exposure default.")
+        self._acquisition_defaults_note = note
         note.setWordWrap(True)
         form.addRow(note)
 
@@ -182,6 +185,15 @@ class SettingsPanel(QWidget):
         self._exposure.setSuffix(" ms")
         self._exposure.setFixedWidth(130)
         form.addRow("Exposure:", self._exposure)
+
+        self._local_gain_label = QLabel("InGaAs gain:")
+        self._local_gain = QComboBox()
+        self._local_gain.setAccessibleName("Local InGaAs gain")
+        self._local_gain.setToolTip("Applies to subsequent local InGaAs acquisitions on every measurement page.")
+        self._local_gain_label.setBuddy(self._local_gain)
+        form.addRow(self._local_gain_label, self._local_gain)
+        self._local_gain_label.hide()
+        self._local_gain.hide()
 
         self._center = QDoubleSpinBox()
         self._center.setRange(0.0, 2000.0)
@@ -407,9 +419,8 @@ class SettingsPanel(QWidget):
         self._mff101_lightfield_position.currentIndexChanged.connect(self._on_mff101_routing_changed)
 
         # Keep cfg in sync as user edits widgets (without saving)
-        self._exposure.valueChanged.connect(
-            lambda v: setattr(cfg.lf6, "exposure_ms", v)
-        )
+        self._exposure.valueChanged.connect(self._on_exposure_edited)
+        self._local_gain.currentIndexChanged.connect(self._on_local_gain_edited)
         self._center.valueChanged.connect(
             lambda v: setattr(cfg.lf6, "center_nm", v)
         )
@@ -554,7 +565,9 @@ class SettingsPanel(QWidget):
                 "lightfield_position": cfg.mff101.lightfield_position,
             },
             "lf6": {
-                "exposure_ms": float(self._exposure.value()),
+                "exposure_ms": float(cfg.lf6.exposure_ms),
+                "local_winusb_exposure_ms": cfg.lf6.local_winusb_exposure_ms,
+                "local_winusb_controller_gain": cfg.lf6.local_winusb_controller_gain,
                 "center_nm": float(self._center.value()),
                 "accumulations": int(self._accum.value()),
             },
@@ -594,14 +607,30 @@ class SettingsPanel(QWidget):
             return
         lf6 = state.get("lf6")
         if isinstance(lf6, dict):
-            for key, spin in (
-                ("exposure_ms", self._exposure),
-                ("center_nm", self._center),
-            ):
-                try:
-                    spin.setValue(float(lf6[key]))
-                except (KeyError, TypeError, ValueError):
-                    pass
+            gain = lf6.get('local_winusb_controller_gain')
+            if type(gain) is int and gain in (1, 3):
+                cfg.lf6.local_winusb_controller_gain = gain
+                with QSignalBlocker(self._local_gain):
+                    self._local_gain.setCurrentIndex(self._local_gain.findData(gain))
+            if 'local_winusb_exposure_ms' in lf6:
+                cfg.lf6.local_winusb_exposure_ms = lf6['local_winusb_exposure_ms']
+                if self._local_exposure.capability is not None:
+                    spec = self._local_exposure.capability[1]
+                    with QSignalBlocker(self._exposure):
+                        self._exposure.setValue(spec.default(cfg.lf6.local_winusb_exposure_ms))
+            try:
+                value = float(lf6['exposure_ms'])
+                if self._local_exposure.capability is None:
+                    self._exposure.setValue(value)
+                else:
+                    self._local_exposure.normal_value = value
+                    cfg.lf6.exposure_ms = value
+            except (KeyError, TypeError, ValueError):
+                pass
+            try:
+                self._center.setValue(float(lf6['center_nm']))
+            except (KeyError, TypeError, ValueError):
+                pass
             try:
                 self._accum.setValue(int(lf6["accumulations"]))
             except (KeyError, TypeError, ValueError):
@@ -678,12 +707,42 @@ class SettingsPanel(QWidget):
     def _on_apply_lf6(self):
         if self._ctrl is None:
             return
+        if self._local_exposure.capability is not None:
+            try:
+                self._local_exposure.capability[1].require(self._exposure.value())
+            except ValueError as exc:
+                self._lf6_status.setText(str(exc))
+                return
         self._lf6_status.setText("Applying…")
         self._ctrl.apply_settings(
             exposure_ms=self._exposure.value(),
             center_nm=self._center.value(),
             accumulations=int(self._accum.value()),
         )
+
+    def _update_exposure_device(self, connected):
+        identity = local_detector_identity(self._ctrl) if connected else None
+        self._local_exposure.select(identity)
+        options = (identity or {}).get('controller_gain_options', {})
+        with QSignalBlocker(self._local_gain):
+            self._local_gain.clear()
+            for value, label in options.items():
+                self._local_gain.addItem(label, int(value))
+            self._local_gain.setCurrentIndex(self._local_gain.findData(cfg.lf6.local_winusb_controller_gain))
+        self._local_gain.setVisible(bool(options))
+        self._local_gain_label.setVisible(bool(options))
+        self._apply_btn.setEnabled(connected)
+
+    def _on_local_gain_edited(self):
+        gain = self._local_gain.currentData()
+        if type(gain) is int and gain in (1, 3):
+            cfg.lf6.local_winusb_controller_gain = gain
+
+    def _on_exposure_edited(self, value):
+        if self._local_exposure.capability is None:
+            cfg.lf6.exposure_ms = value
+        elif self._local_exposure.capability[1].accepts(value):
+            cfg.lf6.local_winusb_exposure_ms = value
 
     @Slot()
     def _on_browse(self):
