@@ -326,11 +326,25 @@ class _LF6Worker(QObject):
             if getattr(self._scan_adapter, 'identity', {}).get('acquisition_backend') == 'winusb_local':
                 self._scan_adapter.invalidate_preparation()
             fixed_route = cfg.lf6.station_id == ATTO1000_STATION_ID
-            routing = {'verify_only': True} if fixed_route else {}
+            # attoDRY1000: one spectrograph, two exits. Staying on a detector
+            # only verifies its exit; changing detector is the one scan step
+            # that moves the exit mirror, and it must read back before any
+            # exposure. Later preflights for this block stay verify-only.
+            switching_exit = fixed_route and backend != self._backend
+            routing = {'verify_only': True} if fixed_route and not switching_exit else {}
             self.ensure_light_path(backend, stop_event=request['stop'], **routing)
             if request['stop'].is_set():
                 raise stopped('Optical sequence stopped')
             self._scan_adapter = None
+            if switching_exit:
+                invalidate = getattr(self._adapter, 'invalidate_wavelengths', None)
+                if callable(invalidate):
+                    invalidate()
+                setup, parked_adapter, identity, _ = self._parked[backend]
+                if self._route_selected_detector(setup, parked_adapter, identity) is None:
+                    raise RuntimeError(f'No spectrograph exit is configured for {backend}')
+                if request['stop'].is_set():
+                    raise stopped('Optical sequence stopped')
             if backend != self._backend:
                 previous = self._backend
                 self._park_active()
