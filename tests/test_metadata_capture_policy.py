@@ -55,12 +55,12 @@ def backend_capture(backend, recorder):
         return SimpleNamespace(call=setup.acquire_2d, setup=setup,
                                reads=[setup.read_metadata_snapshot], sdk=setup._call)
     context = {"center_nm": 700.0}
-    setup = SimpleNamespace(_metadata_recorder=recorder,
+    setup = SimpleNamespace(_metadata_recorder=recorder, identity={},
                             acquire=Mock(return_value=(None, np.array([10., 20., 30.]))),
                             read_metadata_snapshot=Mock(return_value=snapshot("winspec_ingaas")),
                             last_calibration_context=dict(context))
     adapter = WinSpecScanAdapter(setup)
-    adapter._check_prepared = Mock(return_value=(context, {}, np.array([700., 702.]), np.array([True, False, True])))
+    adapter._check_prepared = Mock(return_value=(context, {}, np.array([700., 702.]), np.array([True, False, True]), None))
     adapter.read_metadata_snapshot = Mock(return_value=snapshot("winspec_ingaas"))
     return SimpleNamespace(call=adapter.acquire, setup=setup, adapter=adapter,
                            reads=[adapter.read_metadata_snapshot, setup.read_metadata_snapshot],
@@ -147,7 +147,7 @@ def test_binding_updates_same_run_policy_and_switches_backends_without_hardware_
     lightfield = SimpleNamespace()
     lightfield.bind_metadata_run = Mock(side_effect=lambda value: setattr(lightfield, "_metadata_recorder", LightFieldRecorder(value)))
     andor = object.__new__(AndorSDK2Setup)
-    winspec = SimpleNamespace()
+    winspec = SimpleNamespace(identity={})
     adapter = WinSpecScanAdapter(winspec)
     controller = SimpleNamespace()
     for name, setup, current_adapter in [("lightfield", lightfield, None), ("andor_si", andor, None),

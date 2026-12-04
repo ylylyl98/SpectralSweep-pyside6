@@ -2155,16 +2155,21 @@ class SpectrumPanel(QWidget):
             },
         }
         optics = self._pending_optics_request()  # read before the controls lock
-        self._set_action_controls_enabled(False)
         if optics:
             # Optics finish first (status signal), then the settings apply
-            # runs; both are queued on the same device worker.
+            # runs; both are queued on the same device worker. Request the
+            # optics before locking the controls: that lock pauses the
+            # temperature monitor, which the controller treats as a
+            # measurement in progress and would refuse the optics change.
             identity = getattr(self._ctrl, "identity", {}) or {}
             method = getattr(self._ctrl, "apply_andor_controls" if identity.get("backend") == "andor_sdk2" else "lightfield_optics")
             self._settings_after_optics = (acquisition,)
-            self._status_lbl.setText("Applying spectrograph settings...")
             method(optics)
+            self._set_action_controls_enabled(False)
+            if self._settings_after_optics is not None:  # not refused synchronously
+                self._status_lbl.setText("Applying spectrograph settings...")
             return
+        self._set_action_controls_enabled(False)
         self._dispatch_settings(acquisition)
 
     def _dispatch_settings(self, acquisition: Optional[str]) -> None:
@@ -3247,6 +3252,31 @@ class SpectrumPanel(QWidget):
         return np.asarray(wavelengths), np.asarray(counts), ("pixel" if "pixel" in header else "nm")
 
     @staticmethod
+    def _is_number(text) -> bool:
+        try:
+            float(text)
+        except ValueError:
+            return False
+        return True
+
+    @staticmethod
+    def _paired_axis_unit(path: Path, backend: str) -> str:
+        """Axis unit the pair journal recorded for this CSV (nm when unrecorded)."""
+        unit = "nm"
+        try:
+            for journal in sorted(path.parent.glob("*_pairs.jsonl")):
+                for line in journal.read_text(encoding="utf-8").splitlines():
+                    try:
+                        detector = (json.loads(line).get("detectors") or {}).get(backend) or {}
+                    except (ValueError, AttributeError):
+                        continue
+                    if detector.get("file") == path.name and detector.get("axis_unit") in ("nm", "pixel"):
+                        unit = detector["axis_unit"]
+        except OSError:
+            pass
+        return unit
+
+    @staticmethod
     def _read_paired_spectrum_row(path, header, reader):
         rows = (row for row in reader if row)
         row = next(rows, None)
@@ -3256,6 +3286,14 @@ class SpectrumPanel(QWidget):
             raise ValueError(f"Multi-point paired sweep CSV needs a single spectrum to import: {path.name}")
         columns = [(index, *name.split("_", 1)) for index, name in enumerate(header)
                    if name.startswith(("nm_", "pixel_"))]
+        if not columns:
+            # PairedSpectrumFiles writes plain numeric axis headers after the
+            # fixed/scalar columns; the axis unit lives in the pair journal.
+            start = len(header)
+            while start > 0 and SpectrumPanel._is_number(header[start - 1]):
+                start -= 1
+            unit = SpectrumPanel._paired_axis_unit(path, row[header.index("backend")] if "backend" in header else "")
+            columns = [(index, unit, header[index]) for index in range(start, len(header))]
         units = {unit for _, unit, _ in columns}
         try:
             axis = np.asarray([float(position) for _, _, position in columns])

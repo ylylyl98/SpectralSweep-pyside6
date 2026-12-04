@@ -429,7 +429,9 @@ class SpectrumPanelControlTests(unittest.TestCase):
         self.assertFalse(panel._grating.isEnabled())
         self.assertEqual(panel._grating.currentText(), "Not available")
         lf_calls = []
-        controller.lightfield_optics = lf_calls.append
+        paused_at_optics = []
+        controller.lightfield_optics = lambda requested: (
+            paused_at_optics.append(set(controller.temperature_pause_sources)), lf_calls.append(requested))
         panel._on_optics_status({"backend": "lightfield", "wavelength_nm": 600,
             "grating": "G1", "grating_infos": [{"index": "G1", "label": "150"}, {"index": "G2", "label": "300 lines/mm"}],
             "output_flipper_present": True, "output_ports": ["FrontExit", "SideExit"],
@@ -440,6 +442,9 @@ class SpectrumPanelControlTests(unittest.TestCase):
         panel._apply_btn.click()
         # Optics first, without the center; settings wait for the optics readback.
         self.assertEqual(lf_calls, [{"grating": "G2", "output_port": "SideExit"}])
+        # The real controller refuses optics changes while the Spectrum pause is held.
+        self.assertEqual(paused_at_optics, [set()])
+        self.assertIn("spectrum", controller.temperature_pause_sources)
         self.assertEqual(controller.apply_calls, [])
         panel._on_optics_status({"backend": "lightfield", "wavelength_nm": 600,
             "grating": "G2", "grating_infos": [{"index": "G1", "label": "150"}, {"index": "G2", "label": "300 lines/mm"}],

@@ -21,6 +21,9 @@ def gate_table(request, monkeypatch):
     monkeypatch.setattr(cfg, "save", lambda *args: None)
     if request.param == "mcd":
         from ui.mcd_panel import MCDPanel
+        # Never depend on the gate rows saved in the developer's own settings.
+        monkeypatch.setattr(cfg.mcd, "conditions", [
+            {"enabled": True, "vtg_v": 1.0, "vbg_v": 2.0, "vbias_v": 0.0, "doping_v": 3.0, "efield_v": 0.5}])
         from ui.quick_workspaces_preview import DisconnectedPreviewMagnet
         panel = MCDPanel(DisconnectedPreviewMagnet(), None, None, None)
     else:
@@ -63,6 +66,7 @@ def test_real_gate_table_responsive_labels_and_check(gate_table):
         cell = find_item(root, f"tableCell_0_{i}")
         assert cell and cell.width() >= 30
     check = find_item(root, "tableCell_0_0")
+    assert source.item(0, 0).checkState() == Qt.CheckState.Checked
     click(view, check)
     assert source.item(0, 0).checkState() == Qt.CheckState.Unchecked
     view.resize(1000, 260)
