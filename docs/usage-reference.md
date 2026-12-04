@@ -442,6 +442,11 @@ new URL. On systems without `PROGRAMDATA`, the file is stored under
 If the file is unreadable or damaged, the app emits a runtime warning and runs
 with notifications disabled. Restore the saved file to recover the same topic.
 
+The local WinUSB InGaAs detector (v10 runtime) also sends a warning to this topic
+when a cold detector starts to warm, for example when the liquid nitrogen runs
+low. It needs no extra setup beyond the subscription above; the conditions are in
+[Detector warming notice](local-winusb-ingaas.md#detector-warming-notice-v10).
+
 ## Installation
 
 1. Create and activate a Python 3.13 x64 virtual environment (the current CI baseline).

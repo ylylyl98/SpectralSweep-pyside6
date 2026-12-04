@@ -47,7 +47,7 @@ def test_bundle_round_trip_is_verified_and_preserves_older_installation(tmp_path
     assert (installed / 'helper.exe').read_bytes() == b'changed'
 
 
-@pytest.mark.parametrize('version', ['v7', 'v8', 'v9'])
+@pytest.mark.parametrize('version', ['v7', 'v8', 'v9', 'v10'])
 def test_temperature_candidate_installs_separately_and_switching_keeps_same_detector(tmp_path, monkeypatch, version):
     from app.devices import winusb_binding as binding
     module, source, archive, state = migration_fixture(tmp_path, monkeypatch)
@@ -62,16 +62,19 @@ def test_temperature_candidate_installs_separately_and_switching_keeps_same_dete
     if version == 'v8':
         temperature_release.update(runtime_directory='runtime-v8-long-exposure', recipe_protocol=1,
                                    long_exposure_protocol=1, exposure_min_ms=10, exposure_max_ms=5000)
-    if version == 'v9':
+    if version in ('v9', 'v10'):
         temperature_release.update(runtime_directory='runtime-v9-microseconds', recipe_protocol=1,
                                    long_exposure_protocol=2, exposure_min_us=20,
                                    exposure_max_us=2**32-1, exposure_step_us=1, gain_protocol=1)
         malformed_older_manifest = tmp_path / 'unselected-v8.json'
         malformed_older_manifest.write_text('not a JSON document')
         monkeypatch.setattr(binding, 'LONG_EXPOSURE_MANIFEST', malformed_older_manifest)
+    if version == 'v10':
+        temperature_release.update(runtime_directory='runtime-v10-setpoint', setpoint_protocol=1, setpoint_c=-100.0)
     manifest = tmp_path / 'temperature-release.json'
     manifest.write_text(json.dumps(temperature_release))
-    manifest_attribute = {'v7': 'TEMPERATURE_MANIFEST', 'v8': 'LONG_EXPOSURE_MANIFEST', 'v9': 'MICROSECOND_MANIFEST'}
+    manifest_attribute = {'v7': 'TEMPERATURE_MANIFEST', 'v8': 'LONG_EXPOSURE_MANIFEST', 'v9': 'MICROSECOND_MANIFEST',
+                          'v10': 'SETPOINT_MANIFEST'}
     monkeypatch.setattr(binding, manifest_attribute[version], manifest)
     transfer = tmp_path / 'temperature.zip'
     module.create_bundle(source, transfer, version)
@@ -97,7 +100,8 @@ def test_temperature_candidate_installs_separately_and_switching_keeps_same_dete
     assert current._release['device_instance'] == instance
     if version == 'v8':
         assert current.recipe_capabilities['exposure_max_ms'] == 5000
-    if version == 'v9':
+    assert current.temperature_setpoint_c is None  # known only after a session reports the write
+    if version in ('v9', 'v10'):
         assert current.recipe_capabilities['exposure_min_ms'] == .020
         assert current.recipe_capabilities['exposure_max_ms'] == 4294967.295
         assert current.recipe_capabilities['exposure_step_ms'] == .001
@@ -227,3 +231,21 @@ def test_active_owner_blocks_enrollment_even_when_runtime_and_pnp_are_valid(tmp_
     with pytest.raises(RuntimeError, match='owner'):
         module.enroll(state, r'USB\VID_0BD7&PID_A010\9&NEWPC&0&3')
     assert not (state / 'device-binding.json').exists()
+
+
+def test_v10_manifest_requires_the_fixed_setpoint_and_older_releases_reject_one(tmp_path, monkeypatch):
+    from app.devices import winusb_binding as binding
+    release = binding.portable_release('v10')
+    assert (release['setpoint_protocol'], release['setpoint_c'], release['runtime_directory']) == (1, -100.0, 'runtime-v10-setpoint')
+    assert release['runtime_files'] != binding.portable_release('v9')['runtime_files']
+    for damage in ({'setpoint_c': -80.0}, {'setpoint_c': -100}, {'setpoint_protocol': 2}, {'setpoint_protocol': None}):
+        changed = tmp_path / 'changed.json'
+        changed.write_text(json.dumps({**release, **damage}))
+        monkeypatch.setattr(binding, 'SETPOINT_MANIFEST', changed)
+        with pytest.raises(RuntimeError, match='cooling setpoint'):
+            binding.portable_release('v10')
+    older = tmp_path / 'older.json'
+    older.write_text(json.dumps({**binding.portable_release('v9'), 'setpoint_protocol': 1, 'setpoint_c': -100.0}))
+    monkeypatch.setattr(binding, 'MICROSECOND_MANIFEST', older)
+    with pytest.raises(RuntimeError, match='Unexpected cooling setpoint'):
+        binding.portable_release('v9')

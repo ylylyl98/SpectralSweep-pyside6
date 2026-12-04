@@ -195,6 +195,9 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self._ui_mode = ui_mode
         self._ntfy_notifier = notifier if notifier is not None else NtfyNotifier()
+        # Unattended runs: say so when a cold InGaAs detector starts to warm.
+        from app.devices.winusb_ingaas import set_temperature_alert_sink
+        set_temperature_alert_sink(self._ntfy_notifier.notify_warning)
         self.setWindowTitle("SpectralSweep — PySide6")
 
         # Apply global stylesheet once (on the QApplication so all windows share it)

@@ -143,7 +143,7 @@ class TemperatureMonitorTests(unittest.TestCase):
         self.assertEqual(self.reads, 0)
         self.wait_for(lambda: not self.controller._worker.temperature_monitor_paused.is_set())
 
-    def test_local_temperature_session_starts_only_for_manual_read(self):
+    def test_local_temperature_session_starts_on_idle_poll_with_readback_capability(self):
         ctrl = self.controller
         ctrl._temperature_timer.stop()
         identity = {'backend': 'winspec_ingaas', 'acquisition_backend': 'winusb_local'}
@@ -159,6 +159,14 @@ class TemperatureMonitorTests(unittest.TestCase):
         self.wait_for(lambda: not ctrl._temperature_pending)
         read.assert_called_with(start_session=True)
         self.assertEqual(read.call_count, 2)
+        identity['supports_temperature_readout'] = True
+        ctrl.poll_temperature()
+        self.wait_for(lambda: not ctrl._temperature_pending)
+        read.assert_called_with(start_session=True)
+        self.assertEqual(read.call_count, 3)
+        ctrl.set_temperature_monitor_paused('acquisition', True)
+        ctrl.poll_temperature()
+        self.assertEqual(read.call_count, 3)
 
     def test_queued_monitor_is_cancelled_when_measurement_takes_ownership(self):
         blocker = threading.Event()

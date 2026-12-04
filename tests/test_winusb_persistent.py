@@ -132,6 +132,8 @@ def test_temperature_reuses_current_owner_and_leaves_no_receipts(tmp_path, monke
         assert 'factory_default_c' not in first  # No known default layout for this fixture identity.
         assert first['state'] == second['state'] == state
         assert first['temperature_c'] == second['temperature_c'] == expected
+        limit = {'temp-endpoint': -25., 'temp-low-endpoint': -152.}.get(damage)
+        assert first.get('temperature_range_limit_c') == second.get('temperature_range_limit_c') == limit
         assert first['request_id'] != second['request_id']
         assert first['session_id'] == second['session_id'] == frame['bridge_session_id']
         assert not list((owner._output/'native').glob('temperature-*'))

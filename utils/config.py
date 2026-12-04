@@ -84,6 +84,9 @@ class LF6Config:
     exposure_ms: float = 2000.0       # ms  — matches main_ui.py sidebar default
     local_winusb_exposure_ms: Optional[float] = None  # per-detector default, verified when connected
     local_winusb_controller_gain: int = 3  # Original ST133 / OMA V snapshot gain
+    # 'locked_at_setpoint' refuses local exposures until the controller reports Locked at
+    # the target this runtime programmed; 'monitor_only' records the readback without refusing.
+    local_winusb_temperature_policy: str = 'locked_at_setpoint'
     center_nm: float = 860.0          # nm  — matches main_ui.py sidebar default
     accumulations: int = 1            # frames to combine (EPF)
     # None: exposure/accumulation-aware budget. External triggers may need an

@@ -220,6 +220,111 @@ def test_v9_temperature_cold_start_uses_preferred_gain_and_never_reconfigures_id
         owner.close()
 
 
+@pytest.mark.parametrize('reported, accepted', [
+    ({'setpoint_protocol': 1, 'setpoint_count': 150, 'setpoint_c': -100.0}, True),
+    ({}, False), ({'setpoint_protocol': 1, 'setpoint_count': 149, 'setpoint_c': -100.0}, False),
+    ({'setpoint_protocol': 1, 'setpoint_count': 150, 'setpoint_c': -99.5}, False),
+    ({'setpoint_protocol': 2, 'setpoint_count': 150, 'setpoint_c': -100.0}, False),
+])
+def test_v10_requires_the_session_to_report_its_setpoint_write(tmp_path, monkeypatch, reported, accepted):
+    owner, processes, _ = microsecond_bridge(tmp_path, monkeypatch, temperature_protocol=1)
+    owner._setpoint_protocol = 1
+    owner._release.update(setpoint_protocol=1, setpoint_c=-100.0)
+    original = owner._wait_receipt
+
+    def read(path, *args, **kwargs):
+        value = original(path, *args, **kwargs)
+        if path.name == 'ready.json':
+            value.update(reported)
+        return value
+
+    monkeypatch.setattr(owner, '_wait_receipt', read)
+    log = tmp_path/'state'/'temperature-log'
+    try:
+        assert owner.temperature_setpoint_c is None
+        if not accepted:
+            with pytest.raises(RuntimeError, match='setpoint handshake'):
+                owner.read_temperature(start_session=True, controller_gain=3)
+            assert owner.temperature_setpoint_c is None and not log.exists()
+            return
+        reading = owner.read_temperature(start_session=True, controller_gain=3)
+        assert reading['temperature_setpoint_c'] == owner.temperature_setpoint_c == -100.0
+        rows = [json.loads(line) for file in log.glob('*.jsonl') for line in file.read_text().splitlines()]
+        assert len(rows) == 1 and rows[0]['request_id'] == reading['request_id']
+        assert rows[0]['temperature_setpoint_c'] == -100.0 and 'status_before' in rows[0]
+    finally:
+        owner.close()
+
+
+def _fault_at_frame(tmp_path, frame_number, times=1):
+    """Make the fake helper stop itself with transport error 13 instead of delivering one frame."""
+    script = tmp_path/'helper.py'
+    source = script.read_text().replace(
+        " frame=root/f'frame-{sequence:06d}';frame.mkdir()",
+        " marker=root.parent.parent/'faulted'\n"
+        " count=len(marker.read_text()) if marker.exists() else 0\n"
+        f" if sequence=={frame_number} and count<{times}:\n"
+        "  marker.write_text('x'*(count+1))\n"
+        "  (root/'closed.json').write_text(json.dumps(dict(protocol=1,session_id=session,cleanup_verified=True,"
+        "completed_frames=completed,error=13)))\n"
+        "  sys.exit(1)\n"
+        " frame=root/f'frame-{sequence:06d}';frame.mkdir()")
+    assert source != script.read_text()
+    script.write_text(source)
+
+
+def test_transport_fault_after_delivered_frames_loses_one_frame_and_recovers_without_reconnect(tmp_path, monkeypatch):
+    owner, processes = bridge(tmp_path, monkeypatch)
+    _fault_at_frame(tmp_path, 3)
+    try:
+        for _ in range(2):
+            owner.capture(threading.Event(), exposure_ms=10)
+        with pytest.raises(target.NativeSessionFault, match='transport error 13 after 2 frame'):
+            owner.capture(threading.Event(), exposure_ms=10)
+        assert owner.is_ready and not owner._claim.exists() and processes[0].poll() == 1
+        native, payload = owner.capture(threading.Event(), exposure_ms=10)
+        assert len(processes) == 2 and native['request_sequence'] == 1 and len(payload) == 1024
+        assert native['cold_start'] is True
+    finally:
+        owner.close()
+
+
+def test_a_run_of_transport_faults_with_nothing_delivered_latches_after_the_limit(tmp_path, monkeypatch):
+    owner, processes = bridge(tmp_path, monkeypatch)
+    _fault_at_frame(tmp_path, 1, times=99)
+    for _ in range(target.MAX_CONSECUTIVE_SESSION_FAULTS):
+        with pytest.raises(target.NativeSessionFault):
+            owner.capture(threading.Event(), exposure_ms=10)
+        assert owner.is_ready and not owner._claim.exists()
+    with pytest.raises(RuntimeError) as failure:
+        owner.capture(threading.Event(), exposure_ms=10)
+    assert not isinstance(failure.value, target.NativeSessionFault)
+    assert not owner.is_ready and not owner._claim.exists()
+    assert len(processes) == target.MAX_CONSECUTIVE_SESSION_FAULTS + 1
+
+
+def test_a_delivered_frame_resets_the_run_of_transport_faults(tmp_path, monkeypatch):
+    owner, processes = bridge(tmp_path, monkeypatch)
+    _fault_at_frame(tmp_path, 2, times=99)   # every session delivers one frame, then faults
+    try:
+        for _ in range(target.MAX_CONSECUTIVE_SESSION_FAULTS + 2):
+            owner.capture(threading.Event(), exposure_ms=10)
+            with pytest.raises(target.NativeSessionFault):
+                owner.capture(threading.Event(), exposure_ms=10)
+            assert owner.is_ready
+    finally:
+        owner.close()
+
+
+def test_runtime_without_setpoint_write_reports_no_setpoint(tmp_path, monkeypatch):
+    owner, _, _ = microsecond_bridge(tmp_path, monkeypatch, temperature_protocol=1)
+    try:
+        reading = owner.read_temperature(start_session=True, controller_gain=3)
+        assert 'temperature_setpoint_c' not in reading and owner.temperature_setpoint_c is None
+    finally:
+        owner.close()
+
+
 @pytest.mark.parametrize('ms, microseconds, getter, timer', [
     (.020, 20, 20, 200), (1.234, 1234, 1234, 12288),
     (5000.500, 5000500, 5001000, 49_920_000),

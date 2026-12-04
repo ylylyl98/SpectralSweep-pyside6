@@ -105,11 +105,28 @@ v9 接受 0.020 至 4,294,967.295 ms 的单帧曝光请求，输入步长为 0.0
 在 **Settings → Instruments → InGaAs gain** 选择 **Low (X1)** 或
 **High (GAMMA)**，可供后续手动采集和逐点扫描使用。原机默认使用 High。
 
+v10 在 v9 的基础上增加两项行为，曝光范围、增益和温度读取不变：
+
+- 每次原生会话初始化后写入一次固定的 −100 °C 制冷目标（寄存器 0x46 ← 150），与原厂 WinSpec 的做法一致。v7–v9 从不写入，控制器通电后停在接近 −25 °C 的默认目标。控制器不能回读目标，界面显示的是本次会话写入的值。
+- 每次曝光前先读一次控制器温度（同一会话内通过的读数 20 秒内复用）。探测器不在目标温度时拒绝曝光，并提示 `Detector is not cold: ...`；单次采谱、连续采谱和扫描的每个点都适用。只有写入目标的运行库（v10）受此限制，v7–v9 仍不检查、不验证。
+
+私有迁移包为 `ST133-InGaAs-Win11-x64-v10-setpoint.zip`。已有本机绑定时执行
+`install --version v10 --zip <本机包路径>`，再执行 `use-runtime v10` 和 `check`；
+首次登记可使用 `bind --version v10 --instance <本机设备地址>`。重新打包用
+`bundle --version v10`，文件哈希必须与 `app/devices/winusb_setpoint_runtime.json`
+一致。放行规则、`monitor_only` 策略、每帧温度记录、断帧自动恢复和变暖通知见
+[local-winusb-ingaas.md](local-winusb-ingaas.md)。温度绝对精度没有独立参考；2026-12-03
+的实机检查只覆盖目标写入和降温开始阶段。
+
 本机旧 v5 安装没有绑定文件时仍使用原先的 v5；安装 ZIP 不会切换现有会话。要复原现有电脑，先正常断开，保留便携绑定的副本，再移出该绑定文件，旧运行库仍在。只有原先验证过 v5 的原电脑适用这个回退方法，新电脑不能靠删除绑定使用旧地址。
 
 私下转移 v9 时，可用 `python -m tools.winspec.migrate_winusb bundle --version v9 --source <已验证的运行库> --zip <新的本地ZIP>` 重新打包。文件哈希必须与仓库中的 `app/devices/winusb_microsecond_runtime.json` 一致。
 
-重建 v9 可用 `python tools/winspec/build_persistent_winusb.py --portable --temperature --microsecond-exposure --baseline-root <usb_compat目录> --output <新目录> --cc <编译器路径>`。构建需要冻结的私有 `usb_compat` 基线、厂商运行库和匹配的编译器。普通安装可直接使用已验证的迁移包。变更原生代码后，重新构建和测试，再审查并更新清单。
+重建 v9 可用 `python tools/winspec/build_persistent_winusb.py --portable --temperature --microsecond-exposure --baseline-root <usb_compat目录> --output <新目录> --cc <编译器路径>`。重建 v10 在同一命令后加 `--temperature-setpoint`（必须与 `--microsecond-exposure` 同用），输出为 `runtime-v10-setpoint`。构建需要冻结的私有 `usb_compat` 基线、厂商运行库和匹配的编译器，以及运行构建的 Python 环境中的 `pefile` 包。普通安装可直接使用已验证的迁移包。变更原生代码后，重新构建和测试，再审查并更新清单。
+
+在作者的这台电脑上，固定版本的 `tcc` 编译器副本位于 `.runtime\build-tools\tcc\tcc.exe`（`--cc` 可指向它）。`.runtime` 不进入 Git，新电脑需要自行准备匹配的编译器。离线集成测试（环境变量 `SPECTRALSWEEP_WINUSB_OFFLINE_RUNTIME`）不能在应用已连接 InGaAs 时运行：助手持有单实例互斥量，第二个助手启动即退出。先断开探测器再测。
+
+v10 在探测器已锁定时也读取 ADC，让标签显示锁定时的读数。该改动已通过离线测试并于 2026-12-03 安装到本机；安装时探测器仍在降温（−74.0 °C，未锁定），锁定状态下的实机读数尚未观察到，首次锁定后请对照 −100 °C 目标确认。
 
 ## 本次便携包验证（2026-10-14）
 

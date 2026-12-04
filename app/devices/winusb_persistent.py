@@ -25,6 +25,9 @@ from app.devices.winusb_binding import select_release, INSTANCE_ENV
 MANIFEST = Path(__file__).with_name('winusb_persistent_runtime.json')
 TYPE10_CONTROLLER_EEPROM_SHA256 = '1bdd9b473953bd893891dd81607cc61b5eac6e5757f1eaaf994b8467a1bd8376'
 _NATIVE_CANCELLED = 995
+# Transport faults in a row, with no delivered frame between them, that the bridge
+# absorbs by opening a new session. One more latches the fault until reconnection.
+MAX_CONSECUTIVE_SESSION_FAULTS = 3
 
 
 class NativeCaptureCancelled(RuntimeError):
@@ -48,6 +51,18 @@ def _save(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False), encoding='utf-8')
 
 
+class NativeSessionFault(RuntimeError):
+    """The helper ended its session on a transport fault and proved a clean release.
+
+    The pending frame is lost. The bridge is ready again: the next request
+    starts a new native session, with no automatic resend of the lost one.
+    """
+
+
+class TemperatureGateBlocked(RuntimeError):
+    """The pre-exposure temperature check refused a capture; nothing was started."""
+
+
 class PersistentCaptureBridge:
     def __init__(self, runtime_dir=None, state_dir=None):
         self.state_dir = Path(state_dir or default_state_dir())
@@ -65,6 +80,8 @@ class PersistentCaptureBridge:
         self._fault = None
         self._claimed = False
         self._closing = False
+        self._close_error = None
+        self._session_faults = 0
         self._receipt_read_contentions = 0
         self._cache = CaptureCache(self.state_dir)
         self._log_protocol = self._release.get('log_protocol', 0)
@@ -72,6 +89,8 @@ class PersistentCaptureBridge:
         self._binding_protocol = self._release.get('binding_protocol', 0)
         self._temperature_protocol = self._release.get('temperature_protocol', 0)
         self._long_exposure_protocol = self._release.get('long_exposure_protocol', 0)
+        self._setpoint_protocol = self._release.get('setpoint_protocol', 0)
+        self._setpoint_c = None
         self._temperature_receipt = None
         self._factory_default_c = None
         self._exposure_timer = None
@@ -86,6 +105,8 @@ class PersistentCaptureBridge:
             raise RuntimeError('Unsupported native log protocol')
         if type(self._temperature_protocol) is not int or self._temperature_protocol not in (0, 1):
             raise RuntimeError('Unsupported native temperature protocol')
+        if type(self._setpoint_protocol) is not int or self._setpoint_protocol not in (0, 1):
+            raise RuntimeError('Unsupported native cooling setpoint protocol')
         if type(self._long_exposure_protocol) is not int or self._long_exposure_protocol not in (0, 1, 2):
             raise RuntimeError('Unsupported native long-exposure protocol')
         if self._long_exposure_protocol == 2:
@@ -130,6 +151,16 @@ class PersistentCaptureBridge:
     @property
     def supports_temperature_readout(self):
         return self._temperature_protocol == 1
+
+    @property
+    def programs_temperature_setpoint(self):
+        """True for releases that write the cooling target at every session start."""
+        return self._setpoint_protocol == 1
+
+    @property
+    def temperature_setpoint_c(self):
+        """Cooling target the current native session wrote to the controller, if any."""
+        return self._setpoint_c
 
     @property
     def is_busy(self):
@@ -264,6 +295,17 @@ class PersistentCaptureBridge:
         if self.supports_temperature_readout and (type(ready.get('temperature_protocol')) is not int
                 or ready['temperature_protocol'] != self._temperature_protocol):
             raise RuntimeError('Native temperature handshake does not match')
+        self._setpoint_c = None
+        if self._setpoint_protocol:
+            # The controller offers no setpoint readback. The helper reports the one
+            # fixed count it wrote, after checking the thermal mode on both sides.
+            target = self._release.get('setpoint_c')
+            if (type(ready.get('setpoint_protocol')) is not int or ready['setpoint_protocol'] != 1
+                    or type(ready.get('setpoint_count')) is not int or type(target) is not float
+                    or type(ready.get('setpoint_c')) is not float or ready['setpoint_c'] != target
+                    or ready['setpoint_count'] != round((-25.0 - target) / 0.5)):
+                raise RuntimeError('Native cooling setpoint handshake does not match')
+            self._setpoint_c = target
         self._factory_default_c = None
         for name, expected in self._release['eeprom_files'].items():
             image = (native/name).read_bytes()
@@ -308,6 +350,7 @@ class PersistentCaptureBridge:
             if expected_error is not None and closed['error'] != expected_error:
                 raise RuntimeError('Native terminal state does not match cancellation evidence; ownership retained')
             failed = failed or bool(closed['error'])
+            self._close_error = closed['error']
             if closed['error'] and expected_error is None and not self._fault:
                 self._fault = f"Native session closed with error {closed['error']}; reconnect explicitly"
             self._discard_temperature_receipt()
@@ -356,7 +399,26 @@ class PersistentCaptureBridge:
         self._temperature_receipt = None
         return True
 
-    def _validate_temperature_receipt(self, receipt, request_id):
+    def _log_temperature(self, receipt):
+        """Keep every validated readback with its raw status words for later diagnosis.
+
+        One file per UTC day beside the sessions, newest 30 kept. Session
+        folders stay untouched so their retention sweep still recognises them.
+        """
+        try:
+            now = datetime.now(timezone.utc)
+            folder = self.state_dir/'temperature-log'
+            path = folder/f'{now:%Y%m%d}.jsonl'
+            if not path.exists():
+                folder.mkdir(exist_ok=True)
+                for stale in sorted(folder.glob('????????.jsonl'))[:-29]:
+                    stale.unlink(missing_ok=True)
+            with path.open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps({'time_utc': now.isoformat(), **receipt}) + '\n')
+        except OSError:
+            pass  # The log is diagnostic; a full disk must not fault the detector session.
+
+    def _validated_temperature_receipt(self, receipt, request_id):
         def word(value):
             return type(value) is int and 0 <= value <= 0xffff
 
@@ -375,7 +437,13 @@ class PersistentCaptureBridge:
             initially_locked = not (before & 1) and not raw and (after is None or not (after & 1))
             finally_locked = before & 1 and after is not None and not (after & 1) and len(raw) == 11
             if estimate is None and (initially_locked or finally_locked):
-                return
+                return receipt
+            # A build that programs the target also samples the ADC behind a locked
+            # first status, with the same conversion as an unlocked reading.
+            if (self._setpoint_protocol and not (before & 1) and after is not None and len(raw) == 11
+                    and type(estimate) in (int, float)
+                    and estimate == floor((-25 - sum(v & 0xff for v in raw[1:]) / 20) * 2 + .5) / 2):
+                return receipt
         elif len(raw) == 11 and before & 1 and after is not None and after & 1:
             # Mode 1 uses 0.5 °C per ADC count. Round to half degrees
             # with ties upward, discarding the first (priming) read.
@@ -383,9 +451,9 @@ class PersistentCaptureBridge:
             rounded = floor(value * 2 + .5) / 2
             endpoint = rounded <= -152 or rounded >= -25
             if state == 'range_endpoint' and endpoint and estimate is None:
-                return
+                return {**receipt, 'temperature_range_limit_c': -25.0 if rounded >= -25 else -152.0}
             if state == 'unlocked' and not endpoint and type(estimate) in (int, float) and estimate == rounded:
-                return
+                return receipt
         raise RuntimeError('Native temperature receipt has inconsistent detector evidence')
 
     def read_temperature(self, *, start_session=False, controller_gain=None):
@@ -420,35 +488,49 @@ class PersistentCaptureBridge:
                         self._fault = str(exc)
                         self._request_close()
                     raise
-            self._check_claim()
-            request_id = str(uuid.uuid4())
-            path = self._output / 'native' / f'temperature-{request_id}.json'
-            if path.exists() or self._process.poll() is not None:
-                raise RuntimeError('Native temperature request cannot use the current session')
-            self._temperature_receipt = path
-            try:
-                self._process.stdin.write(f'T {request_id}\n'.encode('ascii'))
-                self._process.stdin.flush()
-                receipt = self._wait_receipt(path)
-                self._check_claim()
-                if self._process.poll() is not None:
-                    raise RuntimeError('Native session ended during temperature read')
-                self._validate_temperature_receipt(receipt, request_id)
-            except Exception as exc:
-                # An unproven dispatched transaction cannot share the next capture.
-                self._fault = str(exc)
-                self._request_close()
-                raise
-            finally:
-                if path.exists():
-                    self._discard_temperature_receipt()
-            if receipt['state'] == 'locked' and self._factory_default_c is not None:
-                return {**receipt, 'factory_default_c': self._factory_default_c}
-            return receipt
+            return self._temperature_transaction()
         finally:
             self._lock.release()
 
-    def capture(self, cancelled, *, request_id=None, context=None, exposure_ms=100, controller_gain=None):
+    def _temperature_transaction(self):
+        """One readback on the open idle session. The caller holds the bridge lock."""
+        self._check_claim()
+        request_id = str(uuid.uuid4())
+        path = self._output / 'native' / f'temperature-{request_id}.json'
+        if path.exists() or self._process.poll() is not None:
+            raise RuntimeError('Native temperature request cannot use the current session')
+        self._temperature_receipt = path
+        try:
+            self._process.stdin.write(f'T {request_id}\n'.encode('ascii'))
+            self._process.stdin.flush()
+            receipt = self._wait_receipt(path)
+            self._check_claim()
+            if self._process.poll() is not None:
+                raise RuntimeError('Native session ended during temperature read')
+            receipt = self._validated_temperature_receipt(receipt, request_id)
+        except Exception as exc:
+            # An unproven dispatched transaction cannot share the next capture.
+            self._fault = str(exc)
+            self._request_close()
+            raise
+        finally:
+            if path.exists():
+                self._discard_temperature_receipt()
+        if self._setpoint_c is not None:
+            receipt = {**receipt, 'temperature_setpoint_c': self._setpoint_c}
+        self._log_temperature(receipt)
+        if receipt['state'] == 'locked' and self._factory_default_c is not None:
+            return {**receipt, 'factory_default_c': self._factory_default_c}
+        return receipt
+
+    def capture(self, cancelled, *, request_id=None, context=None, exposure_ms=100, controller_gain=None,
+                temperature_check=None):
+        """Acquire one frame.
+
+        temperature_check, when given, receives a fresh controller readback from
+        this same session before the exposure is requested. It raises
+        TemperatureGateBlocked to refuse the exposure; the idle session stays usable.
+        """
         if self._long_exposure_protocol == 2:
             exposure_us, _ = self._microsecond_recipe(exposure_ms, 1)
             exposure_ms = exposure_us / 1000
@@ -471,6 +553,7 @@ class PersistentCaptureBridge:
                     raise NativeCaptureCancelled(phase)
                 raise RuntimeError(f'Local acquisition cancelled {phase}')
 
+        awaiting_frame = False
         try:
             self.preflight()
             timing['preflight'] = time.perf_counter()-started
@@ -495,6 +578,17 @@ class PersistentCaptureBridge:
             cold = self._start()
             timing['initialization'] = time.perf_counter()-phase
             check_cancelled('during initialization')
+            temperature = None
+            if temperature_check is not None:
+                phase = time.perf_counter()
+                if not self.supports_temperature_readout:
+                    raise TemperatureGateBlocked('The installed runtime cannot read the controller temperature')
+                if not self._discard_temperature_receipt():
+                    raise RuntimeError('Previous native temperature receipt could not be removed')
+                temperature = self._temperature_transaction()
+                temperature_check(temperature)
+                timing['temperature_gate'] = time.perf_counter()-phase
+                check_cancelled('after temperature check')
             self._sequence += 1
             requested = time.perf_counter()
             request = {'session_id': self._session_id, 'request_id': request_id,
@@ -508,6 +602,7 @@ class PersistentCaptureBridge:
             timing['request_publication'] = time.perf_counter()-requested
             frame = self._output/'native'/f'frame-{self._sequence:06d}'
             phase = time.perf_counter()
+            awaiting_frame = True
             if exposure_us is None:
                 proof = self._wait_receipt(frame/'frame.json', timeout=30 + exposure_ms / 1000.)
             else:
@@ -527,6 +622,7 @@ class PersistentCaptureBridge:
                             or any(proof.get(flag) is not True for flag in flags)):
                         raise RuntimeError('Native cancellation proof has wrong request identity or STOP/drain status')
                     raise NativeCaptureCancelled('after native STOP and drain', close_error=_NATIVE_CANCELLED)
+            awaiting_frame = False
             timing['receipt_wait'] = time.perf_counter()-phase
             phase = time.perf_counter()
             self._check_claim()
@@ -589,6 +685,8 @@ class PersistentCaptureBridge:
                 'bridge_timing_s': {'total': time.perf_counter()-started,
                                     'request_to_frame': time.perf_counter()-requested},
                 'native_receipt': proof}
+            if temperature is not None:
+                metadata['temperature_readback'] = temperature
             if exposure_us is not None:
                 metadata.update(long_exposure_protocol=2, exposure_us=exposure_us, **native_timing, **native_gain)
                 metadata['exposure_programmed_ms'] = native_timing['exposure_timer_ticks_100ns'] / 10_000
@@ -605,10 +703,12 @@ class PersistentCaptureBridge:
             metadata['bridge_timing_s'] = timing
             _save(self._output/f'validated-frame-{self._sequence:06d}.json', metadata)
             self._cache._measure(self._output/f'validated-frame-{self._sequence:06d}.json')
+            self._session_faults = 0
             return metadata, payload
-        except CacheCapacityError:
-            # Capacity backpressure happens before C/START; the existing helper
-            # remains idle and can be closed normally or used after space clears.
+        except (CacheCapacityError, TemperatureGateBlocked):
+            # Capacity backpressure and a refused temperature both happen before
+            # C/START; the existing helper remains idle and can be closed normally
+            # or used once space clears or the detector is cold.
             raise
         except NativeCaptureCancelled as exc:
             self._request_close()
@@ -620,11 +720,29 @@ class PersistentCaptureBridge:
             self._renew_session()
             raise
         except Exception as exc:
+            delivered = self._sequence - 1
             self._fault = str(exc)
+            self._close_error = None
             self._request_close()
             try: self._finish_close()
             except (RuntimeError, OSError) as cleanup:
                 raise RuntimeError(f'{exc}; cleanup/ownership unresolved: {cleanup}') from exc
+            # A session that stopped itself on a transport error while a frame was
+            # pending, with its release proven, is a lost frame and no more. Evidence
+            # that does not add up, an unproven release, or a run of such faults with
+            # nothing delivered in between stays latched until reconnection.
+            if (awaiting_frame and not self._claimed
+                    and type(self._close_error) is int and self._close_error > 0
+                    and self._close_error != _NATIVE_CANCELLED):
+                self._session_faults += 1
+                if self._session_faults <= MAX_CONSECUTIVE_SESSION_FAULTS:
+                    code = self._close_error
+                    self._renew_session()
+                    self._fault = None
+                    raise NativeSessionFault(
+                        f'Native session stopped with transport error {code} after {delivered} frame(s); '
+                        'this frame was lost and the detector was released cleanly. '
+                        'The next acquisition starts a new session.') from exc
             raise
         finally: self._lock.release()
 

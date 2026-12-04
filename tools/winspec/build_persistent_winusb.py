@@ -90,10 +90,10 @@ __declspec(dllexport) BOOL WINAPI WsOfflineTemperatureArmV1(void){
         'printf("{\\"suite\\":\\"persistent_native_fake\\",')
 
 
-def check_temperature(run, runtime, output):
+def check_temperature(run, runtime, output, locked_samples=False):
     for mode, state, number, before, after, samples, reads in (
         (25, 'unlocked', -100, 0x8787, 0x8787, 11, 13),
-        (26, 'locked', None, 0x8786, None, 0, 1),
+        (26, 'locked', -100, 0x8786, 0x8786, 11, 13) if locked_samples else (26, 'locked', None, 0x8786, None, 0, 1),
         (27, 'locked', None, 0x8787, 0x8786, 11, 13),
         (28, 'range_endpoint', None, 0x8787, 0x8787, 11, 13),
         (29, None, None, None, None, 1, 2),
@@ -129,6 +129,73 @@ def check_temperature(run, runtime, output):
             assert row['request_id'] in expected_requests and receipt.name == f"temperature-{row['request_id']}.json"
             assert (row['state'], row['temperature_c'], row['status_before'], row['status_after']) == (state, number, before, after)
             assert row['raw_words'] == ([0 if mode == 28 else 0x0096]*samples)
+
+
+def setpoint_fake_source(fake):
+    """Admit exactly one register-0x46 output carrying the pinned -100 C count."""
+    fake = replace_once(fake, 'static BYTE detector_[268];',
+                        'static BYTE detector_[268];\nstatic DWORD setpoint_writes_;')
+    fake = replace_once(fake, 'CHECK(!temperature_armed_&&reg!=0x46);',
+        'CHECK(!temperature_armed_);'
+        'if(reg==0x46){CHECK(length==6&&!bytes[2]&&bytes[4]==150&&!bytes[5]&&!setpoint_writes_);setpoint_writes_++;'
+        'if(mode_==34){terminal(f,2,0,ERROR_CRC);return TRUE;}}')
+    fake = replace_once(fake, 'mode<=33&&', 'mode<=36&&')
+    # This build samples the ADC behind a locked first status as well.
+    fake = replace_once(fake, 'if(reg==0x42)value=((mode_==26&&step==0)||(mode_==27&&step==12))?0x8786:0x8787;',
+                        'if(reg==0x42)value=(mode_==26||(mode_==27&&step==12))?0x8786:0x8787;')
+    fake = replace_once(fake, 'if(step==12||mode_==26||(mode_==29&&step==1))temperature_armed_=FALSE;',
+                        'if(step==12||(mode_==29&&step==1))temperature_armed_=FALSE;')
+    return replace_once(fake, 'printf("{\\"suite\\":\\"persistent_native_fake\\",',
+        'printf("{\\"suite\\":\\"setpoint_fake\\",\\"writes\\":%lu}\\n",setpoint_writes_);\n '
+        'printf("{\\"suite\\":\\"persistent_native_fake\\",')
+
+
+def check_setpoint(run, runtime, output):
+    """A clean session programs the cooling target once, before it reports ready."""
+    session = str(uuid.uuid4())
+    path = output/'test-setpoint'
+    result = run('setpoint-integration', [runtime/'persistent_ingaas.exe', '--offline-session', runtime, path, session, 13],
+                 input_text='Q\n')
+    ready = json.loads((path/'ready.json').read_text())
+    closed = json.loads((path/'closed.json').read_text())
+    assert (ready['setpoint_protocol'], ready['setpoint_count'], ready['setpoint_c']) == (1, 150, -100.0)
+    assert closed['session_id'] == session and closed['cleanup_verified'] and not closed['error']
+    counters = next(json.loads(line) for line in result.stdout.splitlines() if '"setpoint_fake"' in line)
+    assert counters['writes'] == 1
+    log = ''.join(item.read_text(errors='replace') for item in path.rglob('*') if item.is_file())
+    assert log.count('"setpoint_written_count"') == 1 and 'setpoint_write_failed' not in log
+
+    # A wrong count and a missing status buffer are refused before the wire; the
+    # session then programs the target normally.
+    session, path = str(uuid.uuid4()), output/'test-setpoint-rejections'
+    result = run('setpoint-rejections', [runtime/'persistent_ingaas.exe', '--offline-session', runtime, path, session, 35],
+                 input_text='Q\n')
+    counters = next(json.loads(line) for line in result.stdout.splitlines() if '"setpoint_fake"' in line)
+    log = ''.join(item.read_text(errors='replace') for item in path.rglob('*') if item.is_file())
+    assert counters['writes'] == 1 and log.count('"setpoint_rejections_verified"') == 1
+    assert json.loads((path/'ready.json').read_text())['setpoint_count'] == 150
+
+    # Ordinary register output of 0x46 is denied, and that denial latches: the
+    # session ends without ever writing the register or reporting ready.
+    session, path = str(uuid.uuid4()), output/'test-setpoint-plain-output'
+    result = run('setpoint-plain-output', [runtime/'persistent_ingaas.exe', '--offline-session', runtime, path, session, 36],
+                 input_text='Q\n', expected_exit=1)
+    counters = next(json.loads(line) for line in result.stdout.splitlines() if '"setpoint_fake"' in line)
+    closed = json.loads((path/'closed.json').read_text())
+    log = ''.join(item.read_text(errors='replace') for item in path.rglob('*') if item.is_file())
+    assert counters['writes'] == 0 and not (path/'ready.json').exists()
+    assert closed['cleanup_verified'] and closed['error'] and '"setpoint_plain_output_denied"' in log
+    assert '"setpoint_written_count"' not in log
+
+    # A failed write must end the session before it reports ready, with cleanup proven.
+    session, path = str(uuid.uuid4()), output/'test-setpoint-write-failure'
+    run('setpoint-write-failure', [runtime/'persistent_ingaas.exe', '--offline-session', runtime, path, session, 34],
+        input_text='Q\n', expected_exit=1)
+    closed = json.loads((path/'closed.json').read_text())
+    log = ''.join(item.read_text(errors='replace') for item in path.rglob('*') if item.is_file())
+    assert not (path/'ready.json').exists() and closed['session_id'] == session
+    assert closed['cleanup_verified'] and closed['error'] and 'setpoint_write_failed' in log
+    assert '"setpoint_written_count"' not in log
 
 
 def long_exposure_fake_source(fake, protocol=1):
@@ -269,7 +336,9 @@ def portable_device_source(source):
 
 
 def build(baseline_root, output, *, portable=False, temperature=False, long_exposure=False,
-          microsecond_exposure=False, compiler=None):
+          microsecond_exposure=False, temperature_setpoint=False, compiler=None):
+    if temperature_setpoint and not microsecond_exposure:
+        raise ValueError('--temperature-setpoint requires --microsecond-exposure')
     if long_exposure and microsecond_exposure:
         raise ValueError('Choose one exposure protocol')
     if microsecond_exposure and not (portable and temperature):
@@ -292,13 +361,14 @@ def build(baseline_root, output, *, portable=False, temperature=False, long_expo
     sys.dont_write_bytecode = True
     try:
         return _build(usb, output, portable=portable, temperature=temperature,
-                      exposure_protocol=2 if microsecond_exposure else int(long_exposure), compiler=compiler)
+                      exposure_protocol=2 if microsecond_exposure else int(long_exposure),
+                      setpoint=temperature_setpoint, compiler=compiler)
     finally:
         sys.dont_write_bytecode = previous_bytecode
         sys.path[:] = previous_import_path
 
 
-def _build(usb, output, *, portable, temperature, exposure_protocol, compiler):
+def _build(usb, output, *, portable, temperature, exposure_protocol, compiler, setpoint=False):
     acq = usb/'winusb_acquisition'
     frozen = acq/'build/physical_freerun_frozen'
     raw = acq/'build/rawdiag001'
@@ -326,6 +396,8 @@ def _build(usb, output, *, portable, temperature, exposure_protocol, compiler):
     cc = [str(compiler), '-m32', '-Wall', '-Werror', '-I', str(acq), '-I', str(usb/'winusb_session'), '-I', str(SOURCE)]
     if temperature:
         cc.extend(['-DWS_TEMPERATURE_PROTOCOL=1', '-I', str(usb)])
+    if setpoint:
+        cc.append('-DWS_SETPOINT_PROTOCOL=1')
     if exposure_protocol:
         cc.append(f'-DWS_LONG_EXPOSURE_PROTOCOL={exposure_protocol}')
     core_includes = ['-I', output] if exposure_protocol == 2 else []
@@ -347,6 +419,8 @@ def _build(usb, output, *, portable, temperature, exposure_protocol, compiler):
                       compiler={'path': str(compiler), 'sha256': sha(compiler)})
     if exposure_protocol:
         report['long_exposure_protocol'] = exposure_protocol
+    if setpoint:
+        report['setpoint_protocol'] = 1
     report['sources'][str(Path(__file__).resolve())] = sha(__file__)
     def run(name, command, *, input_text=None, expected_exit=0):
         result = subprocess.run(list(map(str, command)), input=input_text, capture_output=True,
@@ -481,6 +555,8 @@ __declspec(dllexport) DWORD WINAPI WsOfflineVerifyV1(void){
             fake = temperature_fake_source(fake)
         if exposure_protocol:
             fake = long_exposure_fake_source(fake, exposure_protocol)
+        if setpoint:
+            fake = setpoint_fake_source(fake)
         (offline_build/'offline_usb.c').write_text(fake)
         offline_header = (raw/'offline-build/physical_build.h').read_text()
         (offline_build/'physical_build.h').write_text(offline_header)
@@ -499,7 +575,9 @@ __declspec(dllexport) DWORD WINAPI WsOfflineVerifyV1(void){
         run('offline-helper-build', cc+['-I', offline_build, '-o', offline/'persistent_ingaas.exe',
             SOURCE/'helper.c', SOURCE/'observer.c', usb/'controller_image.c', '-ladvapi32'])
         if temperature:
-            check_temperature(run, offline, output)
+            check_temperature(run, offline, output, locked_samples=setpoint)
+        if setpoint:
+            check_setpoint(run, offline, output)
         sys.path.insert(0, str(SOURCE)); import offline_test
         # Older fake providers may write relative traces. Keep tests inside the candidate tree.
         previous_binding = os.environ.get('SPECTRALSWEEP_ST133_INSTANCE')
@@ -550,6 +628,12 @@ __declspec(dllexport) DWORD WINAPI WsOfflineVerifyV1(void){
                             long_exposure_protocol=2, exposure_min_us=20, exposure_max_us=4294967295,
                             exposure_step_us=1, gain_protocol=1,
                             scope='Persistent 512 x 1 uint16 capture with acknowledged controller timer programming and read-only temperature sampling.')
+        if setpoint:
+            manifest.update(release='experimental-persistent-portable-v10-setpoint',
+                            runtime_directory='runtime-v10-setpoint', setpoint_protocol=1, setpoint_c=-100.0,
+                            scope='Persistent 512 x 1 uint16 capture with acknowledged controller timer programming, '
+                                  'temperature sampling (also while locked) and one fixed -100 C '
+                                  'cooling-target write per session.')
         (output/'runtime-manifest.json').write_text(json.dumps(manifest, indent=2))
         report['passed'] = True
     finally:
@@ -566,13 +650,18 @@ if __name__ == '__main__':
     exposure = parser.add_mutually_exclusive_group()
     exposure.add_argument('--long-exposure', action='store_true', help='Build the portable v8 10..5000 ms candidate')
     exposure.add_argument('--microsecond-exposure', action='store_true', help='Build the portable v9 controller timer candidate')
+    parser.add_argument('--temperature-setpoint', action='store_true',
+                        help='Build the portable v10 candidate that programs the -100 C cooling target at session start')
     parser.add_argument('--cc', type=Path, help='Explicit path to the pinned baseline-compatible 32-bit compiler')
     args = parser.parse_args()
     if args.temperature and not args.portable:
         parser.error('--temperature requires --portable')
     if args.long_exposure and not (args.portable and args.temperature):
         parser.error('--long-exposure requires --portable and --temperature')
+    if args.temperature_setpoint and not args.microsecond_exposure:
+        parser.error('--temperature-setpoint requires --microsecond-exposure')
     if args.microsecond_exposure and not (args.portable and args.temperature):
         parser.error('--microsecond-exposure requires --portable and --temperature')
     build(args.baseline_root, args.output, portable=args.portable, temperature=args.temperature,
-          long_exposure=args.long_exposure, microsecond_exposure=args.microsecond_exposure, compiler=args.cc)
+          long_exposure=args.long_exposure, microsecond_exposure=args.microsecond_exposure,
+          temperature_setpoint=args.temperature_setpoint, compiler=args.cc)

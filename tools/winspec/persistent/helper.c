@@ -60,6 +60,63 @@ static BOOL receipt(physical*p,const char*name,const char*text){
  sprintf(source,"%s\\%s",p->output_dir,temporary);sprintf(target,"%s\\%s",p->output_dir,name);
  return MoveFileExA(source,target,MOVEFILE_WRITE_THROUGH);
 }
+#if WS_SETPOINT_PROTOCOL
+/* WinSpec programs the cooling target at every startup; without it the
+ * controller regulates at its power-on value. Send the one audited write and
+ * log the original setter's other inputs so the first live run can be compared
+ * with its secondary branches (contrman CA25B, CA314, 6F5C). */
+static BOOL setpoint_apply(physical*p){
+ BYTE*cfg,*head;DWORD e,status[2]={0xffffffff,0xffffffff};BOOL sent;
+ if(p->native_fault)return failure(p->native_fault);
+ if(!p->control_ready||!p->detector_fresh||!p->port||!p->object||p->started)return failure(ERROR_INVALID_STATE);
+ cfg=(void*)FIELD(p->object,0x67c);
+ if(!cfg||IsBadReadPtr(cfg,0x448))return failure(ERROR_INVALID_DATA);
+ head=(void*)FIELD(cfg,0x48);
+ log_line(p,"setpoint_cached_count_before",FIELD(cfg,0x440),0);
+ log_line(p,"setpoint_cached_centidegrees_before",(DWORD)(long)(*(double*)(cfg+0x438)*100.0),0);
+ log_line(p,"setpoint_object_flags_7070",FIELD(p->object,0x7070),0);
+ log_line(p,"setpoint_object_6e24",FIELD(p->object,0x6e24),0);
+ if(head&&IsBadReadPtr(head,0x20)){log_line(p,"setpoint_secondary_head_unreadable",0,ERROR_INVALID_DATA);return failure(ERROR_INVALID_DATA);}
+ log_line(p,"setpoint_secondary_head_flag",head?FIELD(head,0x1c):0,head?0:ERROR_NOT_FOUND);
+ /* Fail closed wherever the original setter would have done more or
+    something else: the forced -50 C branch, its preparatory call, or the
+    second 0xe0/0xe2 write sequence. Only the plain path is implemented. */
+ if(((FIELD(p->object,0x7070)&8)&&(short)FIELD(cfg,0xec)==3)||FIELD(p->object,0x6e24)==0x12||
+    (head&&FIELD(head,0x1c))){
+  log_line(p,"setpoint_unsupported_vendor_branch",0,ERROR_NOT_SUPPORTED);return failure(ERROR_NOT_SUPPORTED);
+ }
+#if WS_INJECTED_TRANSPORT
+ if(injected_mode==35){
+  /* A neighbouring count or a missing status buffer is refused before any
+     transaction; the session stays usable and then programs the target. The
+     fake transport ends the process on any 0x46 write but the one. */
+  SetLastError(0);
+  if(p->dispatch(p->port,WS_PIPP_SETPOINT,WS_SETPOINT_COUNT-1,(DWORD)status,sizeof(status))||
+     GetLastError()!=ERROR_INVALID_PARAMETER)return failure(ERROR_INVALID_FUNCTION);
+  SetLastError(0);
+  if(p->dispatch(p->port,WS_PIPP_SETPOINT,WS_SETPOINT_COUNT,0,0)||
+     GetLastError()!=ERROR_INVALID_PARAMETER)return failure(ERROR_INVALID_FUNCTION);
+  log_line(p,"setpoint_rejections_verified",2,0);
+ }
+ if(injected_mode==36){
+  /* Ordinary register output of 0x46 stays denied, and the frozen dispatcher
+     latches that as the session's first error: nothing is written afterwards. */
+  SetLastError(0);p->dispatch(p->port,WS_PIPP_OUTPUT,0x46,WS_SETPOINT_COUNT,0);
+  if(GetLastError()!=ERROR_ACCESS_DENIED)return failure(ERROR_INVALID_FUNCTION);
+  log_line(p,"setpoint_plain_output_denied",0x46,ERROR_ACCESS_DENIED);
+ }
+#endif
+ SetLastError(0);
+ sent=p->dispatch(p->port,WS_PIPP_SETPOINT,WS_SETPOINT_COUNT,(DWORD)status,sizeof(status))!=0;e=GetLastError();
+ log_line(p,"setpoint_status_before",status[0],0);log_line(p,"setpoint_status_after",status[1],0);
+ if(!sent){
+  if(!e)e=ERROR_WRITE_FAULT;
+  log_line(p,"setpoint_write_failed",WS_SETPOINT_COUNT,e);return failure(e);
+ }
+ log_line(p,"setpoint_written_count",WS_SETPOINT_COUNT,0);
+ return info_ok(p,"setpoint_transport_status");
+}
+#endif
 #if WS_TEMPERATURE_PROTOCOL
 static BOOL temperature_one(physical*p,const char*root,const char*session,const char*id){
  ws_persistent_temperature reading;const char*state;
@@ -82,7 +139,12 @@ static BOOL temperature_one(physical*p,const char*root,const char*session,const 
     (reading.detail.after_valid?reading.detail.samples!=11:
      reading.detail.samples||reading.state!=WS_TEMPERATURE_LOCKED))return failure(ERROR_INVALID_DATA);
  switch(reading.state){
- case WS_TEMPERATURE_LOCKED:state="locked";break;
+ case WS_TEMPERATURE_LOCKED:state="locked";
+#if WS_SETPOINT_PROTOCOL
+  /* Locked at the first status: this build sampled the ADC anyway. */
+  if(!(reading.detail.before&1)&&reading.detail.samples==11)sprintf(actual,"%.2f",reading.celsius);
+#endif
+  break;
  case WS_TEMPERATURE_RANGE_ENDPOINT:state="range_endpoint";break;
  case WS_TEMPERATURE_UNLOCKED:state="unlocked";sprintf(actual,"%.2f",reading.celsius);break;
  default:return failure(ERROR_INVALID_DATA);
@@ -187,6 +249,9 @@ static int session_main(const char*directory,const char*output,const char*sessio
  }
  if(setup)for(i=IDENTITY;i<=CONFIGURE;i++){SetLastError(0);if(!native_step(l,i)){remember(l,i);setup=FALSE;break;}}
  if(!setup&&!l->first_error){l->first_error=last_error();l->failed_stage=99;}
+#if WS_SETPOINT_PROTOCOL
+ if(setup&&!setpoint_apply(p)){l->first_error=last_error();l->failed_stage=98;setup=FALSE;}
+#endif
  if(setup){
   sprintf(text,"{\"protocol\":1,\"recipe_protocol\":1,\"session_id\":\"%s\",\"initialized\":true,\"exposure_ms\":" WS_EXPOSURE_JSON ",\"exposure_readback_verified\":true,\"log_protocol\":1,\"rotation_bytes\":%lu}\n",session,WS_EXPOSURE_VALUE,log_limit);
 #if WS_PORTABLE_BINDING
@@ -194,6 +259,10 @@ static int session_main(const char*directory,const char*output,const char*sessio
 #endif
 #if WS_TEMPERATURE_PROTOCOL
   sprintf(text+strlen(text)-2,",\"temperature_protocol\":1}\n");
+#endif
+#if WS_SETPOINT_PROTOCOL
+  sprintf(text+strlen(text)-2,",\"setpoint_protocol\":1,\"setpoint_count\":%d,\"setpoint_c\":%.1f}\n",
+          WS_SETPOINT_COUNT,WS_SETPOINT_CELSIUS);
 #endif
 #if WS_LONG_EXPOSURE_PROTOCOL == 1
   sprintf(text+strlen(text)-2,",\"long_exposure_protocol\":1,\"exposure_min_ms\":%lu,\"exposure_max_ms\":%lu,\"exposure_readback_us\":%lu}\n",

@@ -626,11 +626,16 @@ class _LF6Section(QWidget):
         self._temperature.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         self._temperature_refresh = QPushButton("Read temperature")
         self._temperature_refresh.setEnabled(False)
+        self._warm_acquisition = QPushButton("Allow warm acquisition")
+        self._warm_acquisition.setCheckable(True)
+        self._warm_acquisition.setEnabled(False)
+        self._warm_acquisition.setVisible(False)
         self._cooler = QCheckBox("Cooler")
         self._cooler.setChecked(bool(cfg.lf6.andor_cooler_on_connect))
         self._cooler.setEnabled(False)
         detector_row.addWidget(self._temperature)
         detector_row.addWidget(self._temperature_refresh)
+        detector_row.addWidget(self._warm_acquisition)
         detector_row.addWidget(self._cooler)
         lay.addLayout(detector_row)
         self._temperature_detail = _OptionalStatusLabel()
@@ -747,6 +752,10 @@ class _LF6Section(QWidget):
         read_temperature = getattr(self._ctrl, "read_temperature", None)
         if callable(read_temperature):
             self._temperature_refresh.clicked.connect(self._request_temperature)
+        self._warm_acquisition.toggled.connect(self._on_warm_acquisition_toggled)
+        override_changed = getattr(self._ctrl, "temperature_override_changed", None)
+        if override_changed is not None:
+            override_changed.connect(self._on_temperature_override_changed)
         self._cooler.toggled.connect(self._on_cooler_toggled)
         temperature_ready = getattr(self._ctrl, "temperature_ready", None)
         if temperature_ready is not None:
@@ -874,6 +883,7 @@ class _LF6Section(QWidget):
                 self._winspec_readback = None
                 self._winspec_readback_time = None
                 self._temperature.setText('Detector: N/A')
+                set_style_role(self._temperature, 'text')
                 self._temperature_detail.clear()
                 self._temperature_monitor.clear()
         online = tuple(getattr(self._ctrl, "connected_backends", ()))
@@ -946,8 +956,24 @@ class _LF6Section(QWidget):
         self._acquisition_condition.setVisible(winspec)
         self._cooler.setVisible(self._real_andor)
         self._temperature_refresh.setVisible(self._real_andor or winspec)
+        if not winspec:
+            self._sync_warm_acquisition(False, False, False)
         if winspec:
             self._update_winspec_temperature()
+
+    def _temperature_gates(self):
+        """Return (paused, switching) for the temperature widgets.
+
+        The controller's own idle read holds the setup busy for a moment. That is
+        not a measurement, so it must not blink the labels and buttons.
+        """
+        ctrl = self._ctrl
+        own_read = getattr(ctrl, 'temperature_read_in_flight', False) is True
+        paused = bool(getattr(ctrl, 'temperature_monitor_paused', False) or getattr(ctrl, 'is_busy', False))
+        switching = bool(getattr(ctrl, 'switching_locked', False))
+        if own_read:
+            paused = switching = False
+        return paused, self._pending_configuration is not None or switching
 
     def _update_winspec_temperature(self):
         """Refresh only changed temperature fields; never query hardware here."""
@@ -962,9 +988,9 @@ class _LF6Section(QWidget):
             return
         import math
         connected = bool(getattr(self._ctrl, 'is_connected', False)) and self._ctrl.backend == 'winspec_ingaas'
-        paused = bool(getattr(self._ctrl, 'temperature_monitor_paused', False) or getattr(self._ctrl, 'is_busy', False))
-        locked = self._pending_configuration is not None or bool(getattr(self._ctrl, 'switching_locked', False))
+        paused, locked = self._temperature_gates()
         self._temperature_refresh.setEnabled(connected and not paused and not locked)
+        self._sync_warm_acquisition(False, False, False)
         data = self._winspec_readback or {}
         age = ((datetime.now(timezone.utc) - self._winspec_readback_time).total_seconds()
                if self._winspec_readback_time else float('inf'))
@@ -975,6 +1001,7 @@ class _LF6Section(QWidget):
         detail = f'Setpoint: {data.get("temperature_setpoint_c", "—")} °C' if valid else ''
         tooltip = (f'Last idle read: {self._winspec_readback_time.astimezone().strftime("%H:%M:%S")}'
                    if self._winspec_readback_time else 'No idle temperature reading yet')
+        tone = 'muted'
         if not connected:
             temperature, detail, monitor = 'InGaAs temperature: unavailable', '', ''
             condition = 'Select and connect this setup first'
@@ -987,6 +1014,7 @@ class _LF6Section(QWidget):
             condition = 'Fresh temperature required before acquisition'
         else:
             monitor = 'Idle refresh: 10 s'
+            tone = 'success' if locked_temp else 'warning'
             allowed = value <= -100 or locked_temp
             condition = 'Temperature satisfied; rechecked at acquisition' if allowed else 'Blocked: requires Locked or <= -100 C'
         for label, text in ((self._temperature, temperature), (self._temperature_detail, detail),
@@ -995,54 +1023,134 @@ class _LF6Section(QWidget):
                 label.setText(text)
         if self._temperature_monitor.toolTip() != tooltip:
             self._temperature_monitor.setToolTip(tooltip)
+        set_style_role(self._temperature, 'text', tone=tone, strong=True)
+
+    _WARM_ACQUISITION_TIP = (
+        'Lets manual Spectrum acquisitions run while the detector is not yet at its target. '
+        'Scans and other unattended runs stay blocked. Switches off by itself when the detector '
+        'reaches its target, and on reconnect. Frames taken this way are marked manual_override.')
+
+    def _sync_warm_acquisition(self, visible, enabled, checked, tip=''):
+        """Write the override button's state, touching only what changed."""
+        button = self._warm_acquisition
+        if button.isHidden() == visible:
+            button.setVisible(visible)
+        if button.isEnabled() != enabled:
+            button.setEnabled(enabled)
+        if button.isChecked() != checked:
+            blocked = button.blockSignals(True)
+            button.setChecked(checked)
+            button.blockSignals(blocked)
+        if button.toolTip() != tip:
+            button.setToolTip(tip)
+
+    @Slot(bool)
+    def _on_warm_acquisition_toggled(self, on):
+        request = getattr(self._ctrl, 'set_temperature_override', None)
+        if callable(request):
+            request(bool(on))
+        self._update_winspec_temperature()
+
+    @Slot(bool)
+    def _on_temperature_override_changed(self, active):
+        """The setup's actual answer, which may refuse the request."""
+        if self._warm_acquisition.isChecked() != bool(active):
+            blocked = self._warm_acquisition.blockSignals(True)
+            self._warm_acquisition.setChecked(bool(active))
+            self._warm_acquisition.blockSignals(blocked)
+        self._update_winspec_temperature()
 
     def _update_local_winusb_temperature(self, identity):
         import math
         connected = (bool(getattr(self._ctrl, 'is_connected', False))
                      and identity.get('acquisition_backend') == 'winusb_local')
         supported = connected and identity.get('supports_temperature_readout') is True
-        paused = bool(getattr(self._ctrl, 'temperature_monitor_paused', False)
-                      or getattr(self._ctrl, 'is_busy', False))
-        switching = self._pending_configuration is not None or bool(getattr(self._ctrl, 'switching_locked', False))
+        paused, switching = self._temperature_gates()
         self._temperature_refresh.setEnabled(supported and not paused and not switching)
-        self._temperature_refresh.setToolTip(
-            'Read controller temperature status. If needed, initialize the idle detector at 100 ms.'
-            if supported else '')
+        refresh_tip = ('Read temperature now. Automatic idle monitoring pauses during acquisition.'
+                       if supported else '')
+        if self._temperature_refresh.toolTip() != refresh_tip:
+            self._temperature_refresh.setToolTip(refresh_tip)
+        gated = supported and identity.get('temperature_policy') == 'locked_at_setpoint'
+        self._sync_warm_acquisition(gated, gated and not paused and not switching,
+                                    gated and self._warm_acquisition.isChecked(),
+                                    self._WARM_ACQUISITION_TIP if gated else '')
         temperature = 'InGaAs temperature: unverified'
+        tone = 'muted'
         detail = 'Cooling is not controlled by the local backend'
         monitor = 'Local WinUSB · experimental'
         tooltip = ''
+        locked_at_setpoint = False
         if supported:
             data = self._winspec_readback or {}
-            monitor = 'Measurement in progress · Refresh paused' if paused else 'Idle refresh: 10 s'
+            monitor = 'Measurement in progress · Refresh paused' if paused else 'Automatic idle refresh'
             if 'error' in data:
                 tooltip = str(data['error'])
                 if not paused:
                     monitor = 'Controller temperature read failed'
+                    tone = 'danger'
             elif (data.get('acquisition_backend') == 'winusb_local' and data.get('temperature_protocol') == 1
                     and self._winspec_readback_time is not None
                     and (datetime.now(timezone.utc) - self._winspec_readback_time).total_seconds() <= 15):
                 status = data.get('temperature_status')
                 estimate = data.get('temperature_estimate_c')
-                if status == 'Locked':
-                    temperature = 'InGaAs controller reports locked'
+                # Only a runtime that writes the cooling target reports one. Without
+                # it the controller regulates, and locks, at its power-on value.
+                setpoint = data.get('temperature_setpoint_c')
+                programmed = type(setpoint) in (int, float) and math.isfinite(setpoint)
+                if programmed:
+                    detail = f'Setpoint {setpoint:.1f} °C written at session start'
+                if status == 'Locked' and programmed:
+                    tone = 'success'
+                    locked_at_setpoint = True
+                    temperature = f'InGaAs Locked at setpoint {setpoint:.1f} °C'
+                    if type(estimate) in (int, float) and math.isfinite(estimate):
+                        temperature += f' · reading {estimate:.1f} °C'
+                elif status == 'Locked':
+                    tone = 'warning'
+                    temperature = 'InGaAs lock flag set · setpoint not programmed'
+                    detail = 'This runtime does not write the cooling target; the lock may be near -25 °C'
                     factory_default = data.get('factory_default_c')
                     if type(factory_default) in (int, float) and math.isfinite(factory_default):
-                        temperature = f'InGaAs Locked · factory default {factory_default:.1f} °C'
-                        detail = 'Current target and measured temperature unavailable · ' + detail
+                        detail += f' (factory target {factory_default:.1f} °C)'
                 elif status == 'Range endpoint':
-                    temperature = 'InGaAs controller reading at range endpoint'
+                    tone = 'warning'
+                    limit = data.get('temperature_range_limit_c')
+                    if limit == -25.0:
+                        temperature = 'InGaAs Unlocked · warm limit (≈ -25 °C or warmer)'
+                    elif limit == -152.0:
+                        temperature = 'InGaAs Unlocked · cold limit (≈ -152 °C or colder)'
+                    else:
+                        temperature = 'InGaAs Unlocked · controller reading at range endpoint'
                 elif status == 'Unlocked' and type(estimate) in (int, float) and math.isfinite(estimate):
-                    temperature = f'InGaAs controller estimate {estimate:.1f} °C · Unverified'
+                    tone = 'warning'
+                    temperature = f'InGaAs Unlocked · controller estimate {estimate:.1f} °C'
+                    if programmed:
+                        temperature += f' → {setpoint:.1f} °C'
             elif not paused:
                 monitor = 'Waiting for an idle native session and fresh controller readback'
-        self._temperature.setText(temperature)
-        self._temperature_detail.setText(detail)
-        self._temperature_monitor.setText(monitor)
-        self._temperature_monitor.setToolTip(tooltip)
+        set_style_role(self._temperature, 'text', tone='muted' if paused else tone, strong=True)
+        for label, text in ((self._temperature, temperature), (self._temperature_detail, detail),
+                            (self._temperature_monitor, monitor)):
+            if label.text() != text:
+                label.setText(text)
+        if self._temperature_monitor.toolTip() != tooltip:
+            self._temperature_monitor.setToolTip(tooltip)
         recipe = ('manual exposure and accumulation' if identity.get('max_accumulations')
                   else '100 ms single frame' if connected else '1D acquisition')
-        self._acquisition_condition.setText(f'Acquisition: {recipe} · temperature unverified')
+        policy = identity.get('temperature_policy')
+        if policy == 'locked_at_setpoint':
+            condition = ('temperature satisfied; rechecked at each exposure' if locked_at_setpoint
+                         else 'manual acquisition allowed while warm; scans still require the detector at setpoint'
+                         if self._warm_acquisition.isChecked()
+                         else 'requires Locked at setpoint; checked at each exposure')
+        elif policy == 'monitor_only':
+            condition = 'temperature recorded, not enforced'
+        else:
+            condition = 'temperature unverified'
+        condition_text = f'Acquisition: {recipe} · {condition}'
+        if self._acquisition_condition.text() != condition_text:
+            self._acquisition_condition.setText(condition_text)
 
     @Slot()
     def _on_connect(self):
@@ -1098,6 +1206,7 @@ class _LF6Section(QWidget):
         self._winspec_readback_time = None
         self._last_andor_snapshot = {}
         self._temperature.setText("Detector: N/A")
+        set_style_role(self._temperature, 'text')
         self._temperature_detail.clear()
         self._temperature_monitor.clear()
         identity = getattr(self._ctrl, "identity", {}) or {}
@@ -1184,6 +1293,7 @@ class _LF6Section(QWidget):
         self._exp_combo.setEnabled(False)
         self._exp_combo.clear()
         self._temperature.setText("Detector: N/A")
+        set_style_role(self._temperature, 'text')
         self._temperature_detail.clear()
         self._temperature_monitor.clear()
         self._temperature_read_error = ""
@@ -1191,6 +1301,7 @@ class _LF6Section(QWidget):
         self._real_andor = False
         self._andor_group.setVisible(False)
         self._temperature_refresh.setEnabled(False)
+        self._sync_warm_acquisition(False, False, False)
         self._cooler.setEnabled(False)
 
         self._update_connection_actions()
@@ -1223,6 +1334,10 @@ class _LF6Section(QWidget):
             first_readback = self._winspec_readback is None
             self._winspec_readback = dict(data)
             self._winspec_readback_time = datetime.now(timezone.utc)
+            if 'temperature_override' in data and self._warm_acquisition.isChecked() != bool(data['temperature_override']):
+                blocked = self._warm_acquisition.blockSignals(True)
+                self._warm_acquisition.setChecked(bool(data['temperature_override']))
+                self._warm_acquisition.blockSignals(blocked)
             if first_readback:
                 self._update_connection_actions()
             else:

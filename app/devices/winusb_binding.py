@@ -13,6 +13,7 @@ PORTABLE_MANIFEST = Path(__file__).with_name('winusb_portable_runtime.json')
 TEMPERATURE_MANIFEST = Path(__file__).with_name('winusb_temperature_runtime.json')
 LONG_EXPOSURE_MANIFEST = Path(__file__).with_name('winusb_long_exposure_runtime.json')
 MICROSECOND_MANIFEST = Path(__file__).with_name('winusb_microsecond_runtime.json')
+SETPOINT_MANIFEST = Path(__file__).with_name('winusb_setpoint_runtime.json')
 INSTANCE_ENV = 'SPECTRALSWEEP_ST133_INSTANCE'
 INTERFACE_GUID = '{42D96BC8-048E-4A31-BD2E-16903596F637}'
 
@@ -28,7 +29,8 @@ def _portable_releases():
     return {'v6': (PORTABLE_MANIFEST, 'runtime-v6-portable'),
             'v7': (TEMPERATURE_MANIFEST, 'runtime-v7-temperature'),
             'v8': (LONG_EXPOSURE_MANIFEST, 'runtime-v8-long-exposure'),
-            'v9': (MICROSECOND_MANIFEST, 'runtime-v9-microseconds')}
+            'v9': (MICROSECOND_MANIFEST, 'runtime-v9-microseconds'),
+            'v10': (SETPOINT_MANIFEST, 'runtime-v10-setpoint')}
 
 
 def portable_release(version='v6'):
@@ -40,12 +42,12 @@ def portable_release(version='v6'):
     if (type(data.get('binding_protocol')) is not int or data['binding_protocol'] != 1
             or data.get('runtime_directory') != directory):
         raise RuntimeError('Unsupported portable runtime manifest')
-    if version in ('v7', 'v8', 'v9') and (type(data.get('temperature_protocol')) is not int or data['temperature_protocol'] != 1):
+    if version in ('v7', 'v8', 'v9', 'v10') and (type(data.get('temperature_protocol')) is not int or data['temperature_protocol'] != 1):
         raise RuntimeError('Unsupported temperature protocol in portable runtime manifest')
     if version == 'v8' and (type(data.get('long_exposure_protocol')) is not int or
             (data['long_exposure_protocol'], data.get('exposure_min_ms'), data.get('exposure_max_ms')) != (1, 10, 5000)):
         raise RuntimeError('Unsupported long-exposure runtime limits')
-    if version == 'v9':
+    if version in ('v9', 'v10'):
         minimum, maximum, step = (data.get(key) for key in
                                    ('exposure_min_us', 'exposure_max_us', 'exposure_step_us'))
         if (any(type(value) is not int for value in
@@ -54,6 +56,14 @@ def portable_release(version='v6'):
                 or data['long_exposure_protocol'] != 2 or data['recipe_protocol'] != 1 or data['gain_protocol'] != 1
                 or not 1 <= minimum <= 100_000 <= maximum <= WIRE_MAX_EXPOSURE_US or step != 1):
             raise RuntimeError('Unsupported microsecond runtime limits')
+    # v10 programs the factory cooling target once per session. Earlier
+    # releases never write it, so the key must be absent there.
+    setpoint = (data.get('setpoint_protocol'), data.get('setpoint_c'))
+    if version == 'v10':
+        if type(setpoint[0]) is not int or setpoint[0] != 1 or type(setpoint[1]) is not float or setpoint[1] != -100.0:
+            raise RuntimeError('Unsupported cooling setpoint in portable runtime manifest')
+    elif setpoint != (None, None):
+        raise RuntimeError('Unexpected cooling setpoint in portable runtime manifest')
     return data
 
 

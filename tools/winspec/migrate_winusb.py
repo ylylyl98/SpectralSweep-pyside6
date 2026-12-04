@@ -276,7 +276,7 @@ def read_temperature(state_dir):
     if bridge._fault:
         raise RuntimeError(bridge._fault)
     native = dict(receipt)
-    reference = {'factory_default_c': native.pop('factory_default_c')} if 'factory_default_c' in native else {}
+    reference = {key: native.pop(key) for key in ('factory_default_c', 'temperature_range_limit_c') if key in native}
     return {'state': receipt['state'], 'controller_estimate_c': receipt['temperature_c'], **reference,
             'physical_temperature_verified': False, 'session_id': receipt['session_id'],
             'request_id': receipt['request_id'], 'receipt': native}
@@ -354,14 +354,14 @@ def main():
     install = commands.add_parser('install', help='Verify and extract the private transfer ZIP; no hardware access')
     install.add_argument('--zip', type=Path, required=True)
     for command in (bundle, install):
-        command.add_argument('--version', choices=('v6', 'v7', 'v8', 'v9'), default='v6')
+        command.add_argument('--version', choices=('v6', 'v7', 'v8', 'v9', 'v10'), default='v6')
     select = commands.add_parser('use-runtime', help='Select an installed release for the bound ST133')
-    select.add_argument('version', choices=('v6', 'v7', 'v8', 'v9'))
+    select.add_argument('version', choices=('v6', 'v7', 'v8', 'v9', 'v10'))
     commands.add_parser('devices', help='List present ST133 A010 devices, without opening them')
     commands.add_parser('register-interface').add_argument('--instance', required=True)
     enroll_command = commands.add_parser('bind')
     enroll_command.add_argument('--instance', required=True)
-    enroll_command.add_argument('--version', choices=('v6', 'v7', 'v8', 'v9'), default='v6')
+    enroll_command.add_argument('--version', choices=('v6', 'v7', 'v8', 'v9', 'v10'), default='v6')
     commands.add_parser('check', help='Read-only runtime, binding, PnP and interface checks')
     commands.add_parser('temperature', help='Use the selected runtime to read the idle detector without an exposure.')
     acquire = commands.add_parser('capture', help='Explicitly acquire 1..10 frames, export, acknowledge and close')

@@ -101,6 +101,7 @@ class _LF6Worker(QObject):
     state_changed      = Signal(object)
     temperature_ready  = Signal(object)
     temperature_snapshot_ready = Signal(object)
+    temperature_override_changed = Signal(bool)
     acquisition_result = Signal(object, object)  # request event, payload for GUI filtering
     acquisition_finished = Signal(object)  # completed request's cancellation event
     cooler_changed     = Signal(bool)
@@ -1013,6 +1014,18 @@ class _LF6Worker(QObject):
             self.temperature_snapshot_ready.emit((generation, result))
 
     @Slot(bool)
+    def set_temperature_override(self, on: bool) -> None:
+        """Apply the manual warm-acquisition override on the worker thread and report the result."""
+        method = getattr(self._setup, "set_manual_temperature_override", None)
+        active = False
+        if callable(method) and self._identity.get('acquisition_backend') == 'winusb_local':
+            try:
+                active = method(bool(on)) is True
+            except Exception:
+                logging.getLogger(__name__).exception("Temperature override request failed")
+        self.temperature_override_changed.emit(active)
+
+    @Slot(bool)
     def set_cooler(self, on: bool) -> None:
         method = getattr(self._setup, "set_cooler", None)
         if not callable(method):
@@ -1153,6 +1166,7 @@ class LF6Controller(QObject):
     state_changed       = Signal(object)
     temperature_ready   = Signal(object)
     temperature_snapshot_ready = Signal(object)
+    temperature_override_changed = Signal(bool)
     temperature_monitor_state = Signal(str)
     cooler_changed      = Signal(bool)
     andor_status_ready  = Signal(object)
@@ -1175,6 +1189,7 @@ class LF6Controller(QObject):
     _temperature_requested = Signal()
     _temperature_snapshot_requested = Signal(int)
     _manual_temperature_snapshot_requested = Signal(int, bool)
+    _temperature_override_requested = Signal(bool)
     _scan_prepare_requested = Signal(object)
     _cooler_requested = Signal(bool)
     _andor_status_requested = Signal()
@@ -1234,6 +1249,7 @@ class LF6Controller(QObject):
         self._worker.state_changed.connect(self.state_changed)
         self._worker.temperature_ready.connect(self.temperature_ready)
         self._worker.temperature_snapshot_ready.connect(self._on_temperature_snapshot)
+        self._worker.temperature_override_changed.connect(self.temperature_override_changed)
         self._worker.acquisition_result.connect(self._on_acquisition_result)
         self._worker.acquisition_finished.connect(self._on_acquisition_finished)
         self._worker.cooler_changed.connect(self.cooler_changed)
@@ -1255,6 +1271,7 @@ class LF6Controller(QObject):
         self._temperature_requested.connect(self._worker.read_temperature)
         self._temperature_snapshot_requested.connect(self._worker.read_temperature_snapshot)
         self._manual_temperature_snapshot_requested.connect(self._worker.read_temperature_snapshot)
+        self._temperature_override_requested.connect(self._worker.set_temperature_override)
         self._scan_prepare_requested.connect(self._worker.prepare_scan_condition)
         self._cooler_requested.connect(self._worker.set_cooler)
         self._andor_status_requested.connect(self._worker.refresh_andor_status)
@@ -1738,6 +1755,19 @@ class LF6Controller(QObject):
             return
         self._temperature_requested.emit()
 
+    def set_temperature_override(self, on: bool) -> None:
+        """Ask the worker to allow (or stop allowing) warm manual local InGaAs acquisitions.
+
+        The setup ignores it unless it is gated; other backends answer False. Turning
+        it on is refused while a measurement owns the setup; turning it off always
+        goes through.
+        """
+        if on and (self._worker.manual_temperature_paused.is_set()
+                   or (self.is_busy and not self.temperature_read_in_flight)):
+            self.temperature_override_changed.emit(False)
+            return
+        self._temperature_override_requested.emit(bool(on))
+
     @property
     def temperature_monitor_paused(self) -> bool:
         return bool(self._temperature_pause_sources) or self.is_busy
@@ -1790,8 +1820,13 @@ class LF6Controller(QObject):
             return
         if self._temperature_pending:
             return
+        local_read = self.local_winusb_active and (
+            start_local_session or self.identity.get('supports_temperature_readout') is True
+        )
+        if local_read and self.switching_locked:
+            return
         self._temperature_pending = True
-        if start_local_session and self.local_winusb_active:
+        if local_read:
             self._manual_temperature_snapshot_requested.emit(self._temperature_generation, True)
         else:
             self._temperature_snapshot_requested.emit(self._temperature_generation)
@@ -1922,6 +1957,15 @@ class LF6Controller(QObject):
     @property
     def is_busy(self) -> bool:
         return self._station_pair is not None or self.sensor_preflight_pending or bool(self._worker.is_busy)
+
+    @property
+    def temperature_read_in_flight(self) -> bool:
+        """True when the only thing making the setup busy is our own idle temperature read."""
+        return (self._temperature_pending and not self._temperature_pause_sources
+                and self._station_pair is None and not self.sensor_preflight_pending
+                and not self._connection_pending and not self._settings_pending
+                and not self._flipper_busy and not self._acquisition_requests
+                and self._local_preview_owner is None and not self.capture_status)
 
     def setting_is_available(self, setting) -> bool:
         return (self._station_pair is None and not self.sensor_preflight_pending

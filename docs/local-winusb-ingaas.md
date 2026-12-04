@@ -171,20 +171,321 @@ through `pixel_512`. XP calibration records retain their XP detector identity.
 ### Temperature readout with v7
 
 The v7 temperature readout uses the same bound ST133 and the same USB owner
-as acquisition. A manual **Read temperature** can initialize an idle controller
-at its default 100 ms setting without triggering an exposure. Automatic polls
-use an already-open idle session and pause for measurements. Cooling and
-setpoint writes are outside this readout.
+as acquisition. The active local setup starts temperature monitoring automatically
+while idle and can reopen the session after a measurement ends.
+**Read temperature** requests an immediate update. Polling pauses
+during measurements. The temperature label is amber when unlocked or when a lock
+flag has no programmed setpoint behind it, and green on a fresh lock at a programmed
+setpoint (exact texts under Label texts below). Stale or paused readings use a
+neutral color.
+Releases v7–v9 only read; they never write the cooling target (see v10 below).
 
 **Unlocked** can provide a controller estimate in °C. **Locked** reports the
-controller's lock flag. For the recognized type-10 controller, the locked
-display also shows the factory default in the controller EEPROM (entry 0x2038).
-It has no readback of the current cooling target or the actual locked temperature.
-**Range endpoint** means that the conversion reached
-the edge of its nominal range. The latter two states do not have an independent
-temperature value. In the earlier room-temperature test, eleven zero readings
+controller's lock flag (status register 0x42, bit 0 clear), which is relative to
+whatever target the controller currently holds. The controller has no readback of
+that target or of the temperature while locked. On v7–v9 the label therefore says
+**lock flag set · setpoint not programmed** in amber, with the EEPROM factory
+default (entry 0x2038) shown only as a reference.
+When unlocked, the app distinguishes the **warm limit** (about −25 °C or warmer)
+from the **cold limit** (about −152 °C or colder). Each label gives the limit of
+the controller conversion. The exact temperature beyond either limit is unknown.
+In the earlier room-temperature test, eleven zero readings
 mapped to −25 °C. That value was the upper endpoint. Numerical accuracy still
 requires an independent temperature reference under the actual cooling conditions.
+Plot the lock flag separately from numeric readings and leave gaps where the
+controller supplied no estimate.
+
+### Cooling setpoint with v10
+
+WinSpec programs the cooling target every time it starts. Releases up to v9
+blocked that write, so after a controller power-on the ST133 regulated at its
+power-on target near the warm end of the scale. In the December 3, 2026 cooldown
+the estimate reached −26.5 °C, settled at −26.0 °C and the controller then
+reported **Locked** there for an hour; the detector was not near −100 °C.
+
+v10 sends the same single command as the original driver once per native
+session, after initialization and before `ready.json`: register 0x46 ← 150,
+which is (−25 − (−100)) / 0.5 for this type-10 controller. The value is fixed;
+any other count, and ordinary output to 0x46, stays rejected. The helper refuses
+to write unless the status word shows thermal mode 1 before and after, and unless
+the original setter's alternative branches do not apply to the attached head.
+`ready.json` carries `setpoint_protocol`, `setpoint_count` and `setpoint_c`; the
+app requires them to match the selected release before it uses the session.
+
+In the first live run the status word changed from 0x8686 (locked) to 0x8787
+(unlocked) across the write, and the estimate then fell from −26.0 °C at about
+1.5 °C per minute, matching the WinSpec cooldown recorded on September 25, 2026.
+While cooling, the label reads `InGaAs Unlocked · controller estimate -50.0 °C →
+-100.0 °C` in amber. Once the controller reports Locked it reads `InGaAs Locked at
+setpoint -100.0 °C` in green (all texts under Label texts below). The setpoint is
+what the session wrote, as in WinSpec; it is not read back from the controller,
+and absolute accuracy of the scale still has no independent reference.
+
+Every validated readback, from idle polling or from the pre-exposure check, is
+appended to `.runtime/winusb-ingaas/temperature-log/<UTC date>.jsonl`: one file per
+UTC day, one JSON object per line with `time_utc` and the readback receipt (state,
+estimate, setpoint, status words before and after, raw sample words). When the
+first readback of a new UTC day creates that day's file, only the newest 30 daily
+files are kept; a day without readbacks has no file. A failure to write the log is
+ignored, so a full disk cannot fault the detector session.
+
+```powershell
+.\.venv-pyside6-313\Scripts\python.exe -m tools.winspec.migrate_winusb install --version v10 --zip C:\Transfer\ST133-InGaAs-Win11-x64-v10-setpoint.zip
+.\.venv-pyside6-313\Scripts\python.exe -m tools.winspec.migrate_winusb use-runtime v10
+```
+
+The setpoint stays in the controller until it is powered off; v10 rewrites it at
+each session start, so no manual step is needed after a power cycle.
+
+### Temperature gate before each exposure (v10)
+
+With a v10 runtime the app refuses to start an exposure unless the detector is at
+the programmed target. A refused acquisition fails with, for example:
+
+```
+Detector is not cold: controller reports unlocked at -51.5 C; acquisition requires the detector at -100.0 C
+```
+
+No exposure is started, and the idle session stays connected and usable. Try again
+once the label shows the detector cold. The same message form appears for
+`range endpoint` and for `locked at -26.0 C`.
+
+The rule (`TEMPERATURE_LOCK_TOLERANCE_C` = 2.0 °C; target −100.0 °C) is evaluated
+on one controller readback taken in the same native session just before the
+exposure is requested:
+
+| Controller reports | Exposure |
+| --- | --- |
+| Locked, sampled value within ±2.0 °C of the target (−102.0 to −98.0 °C) | allowed |
+| Locked, no sampled value supplied (lock reached while sampling) | allowed |
+| Unlocked, estimate at or below −98.0 °C (target + 2.0 °C) | allowed |
+| Locked, sampled value outside ±2.0 °C of the target (for example −26.0 °C, the power-on target) | refused |
+| Unlocked, estimate warmer than −98.0 °C, or no estimate | refused |
+| Range endpoint | refused |
+
+A lock flag only means "at whatever target the controller holds", so a Locked
+state far from the programmed target is refused. The opposite case is allowed on
+purpose: the controller drops the flag for minutes at a time while the detector
+sits a degree or so below target (seen under WinSpec at −101.0 and −101.5 °C), so
+an Unlocked reading at or below the target plus 2.0 °C still passes. The Locked
+rule also refuses a sampled value colder than −102.0 °C.
+
+The gate sits in the shared acquisition path, so it applies to Acquire 1D, Run 1D
+and every point of a scan, and to each accumulated subframe. A passing readback is
+reused for later exposures of the same native session for 20.0 s
+(`TEMPERATURE_GATE_REUSE_S`). A failed readback is never reused. A new native
+session (a changed exposure or gain, a reconnect, a session renewed after a lost
+frame) or a reading older than 20 s triggers a fresh readback. Frames that reuse a
+reading carry the earlier reading's `readback_request_id`.
+
+Only runtimes that program the setpoint (v10) are gated. v7–v9 keep the previous
+behaviour: no gate, no `temperature_policy`, and frames recorded as unverified. For
+a gated runtime the connection warning reads "Local WinUSB programs the cooling
+target at session start and requires Locked at that target before each exposure."
+
+Policy `monitor_only` (config key, below) keeps the readback, the record and the
+warming notice but never refuses an exposure; the acquisition line then says
+`temperature recorded, not enforced`. Use it only when a warm detector is
+intended, for example mechanical or optical alignment before cooling, or while
+diagnosing the temperature readback itself. Do not use it for data meant for
+analysis: frames taken warm are saved with `verified: false`, but nothing stops
+the run.
+
+The policy is a normal app setting. With the app closed, add the key to the `lf6`
+object of `%APPDATA%\SpectralSweep\config.json` (or the file named by
+`SPECTRALSWEEP_CONFIG_PATH`):
+
+```json
+"lf6": { "local_winusb_temperature_policy": "monitor_only" }
+```
+
+Valid values are `locked_at_setpoint` (default) and `monitor_only`. The value is
+read when the local detector connects, so reconnect after changing it. Any other
+value stops the connection with `Unknown local temperature policy`. The app does
+not read `config.local.json` for this key.
+
+#### Allow warm acquisition (manual override)
+
+Cooldown takes more than two hours. To align optics in the Spectrum tab meanwhile,
+Instruments shows a checkable button **Allow warm acquisition** next to **Read
+temperature**. It appears only for the local InGaAs backend under
+`locked_at_setpoint`, and is disabled during a measurement or while switching.
+
+- **Allows:** the Spectrum tab's own Acquire 1D, Run 1D and preview, which then run
+  although the detector is not at target. The readback is still taken and saved;
+  a recent warm reading is reused for the same 20 s window as a passing one.
+- **Never allows:** scans or other unattended runs (Dual Gate, MegaSweep, ...).
+  A scan point on a warm detector is refused exactly as before with `Detector is
+  not cold: ...`. Only the `monitor_only` config policy relaxes scans.
+- **Resets:** off at every connection (so after a reconnect or app restart). It also
+  switches itself off, and the button unchecks, at the first readback that
+  satisfies the rule above; if the detector later warms up, acquisition is refused
+  again. You can also uncheck it yourself.
+- **Shows:** the acquisition line reads `Acquisition: ... · manual acquisition
+  allowed while warm; scans still require the detector at setpoint`. The
+  temperature label keeps its amber tone.
+- **Frames:** a frame taken under it keeps `policy: locked_at_setpoint` and
+  `verified: false`, and `temperature_verification.manual_override` is `true`.
+  Every other frame on a gated runtime has `manual_override: false`. Do not use
+  marked frames as cold data.
+
+### What each frame records (v10)
+
+The acquisition metadata of a frame carries `temperature_verification` and
+`session_fault_retries`. On a gated runtime `temperature_verification` holds:
+
+| Field | Meaning |
+| --- | --- |
+| `verified` | `true` if the readback used satisfied the rule above, else `false` |
+| `policy` | `locked_at_setpoint` or `monitor_only` |
+| `cooling_controlled` | always `false`: the app writes a target but does not regulate |
+| `setpoint_programmed`, `setpoint_c` | `true` and the value the session wrote (−100.0) |
+| `state` | `locked`, `unlocked` or `range_endpoint` |
+| `controller_estimate_c` | sampled value in °C, `null` when none was supplied |
+| `status_before`, `status_after` | controller status words (register 0x42) around the sampling |
+| `readback_utc`, `readback_age_s` | time of the reading and its age when the frame was saved |
+| `readback_request_id` | request ID of that reading |
+| `manual_override` | `true` only for a Spectrum acquisition taken under **Allow warm acquisition** while the reading was not satisfied; otherwise `false` |
+| `absolute_accuracy_verified` | always `false` |
+
+Without a gate (v7–v9, or a frame with no reading) the record is `verified: false`,
+`policy: experimental_unverified`, `cooling_controlled: false`. The native metadata
+of a frame that took its own reading also holds `temperature_readback`, the full
+validated receipt with its raw words; frames that reused a reading do not. The
+native field `temperature_verified` stays `false`.
+
+"Verified" means only that the controller's own report was consistent with the
+programmed target when the reading was taken, up to 20 s before the exposure
+started. It does not mean the detector temperature was measured independently or
+calibrated, that it stayed there during the exposure, or that the target was read
+back from the controller. `session_fault_retries` is 0 for a normal frame and
+counts the repeats described next.
+
+### Recovery from a lost frame
+
+A transient transport fault during a frame costs a short pause and a repeat of
+the point. It does not need a manual disconnect and reconnect. The app log shows,
+for example:
+
+```
+Local WinUSB frame lost; repeat 1 of 3 in 1 s: Native session stopped with transport error 13 after 227 frame(s); this frame was lost and the detector was released cleanly. The next acquisition starts a new session.
+```
+
+The repeat starts a new native session (reinitialization; v10 writes the setpoint
+again and the temperature gate reads afresh) and takes the whole request again,
+including every accumulated subframe. The pauses before repeats 1, 2 and 3 are 1,
+5 and 15 s (`SESSION_FAULT_BACKOFF_S`). **Stop** or a scan stop cancels during a
+pause, within about 50 ms. The saved frame records how many repeats it needed in
+`session_fault_retries`.
+
+The bridge renews the session only when all of these hold: a frame had been
+requested and was awaiting its receipt; the helper then ended the session itself
+with a positive native error other than 995 (cancellation); its cleanup proof is
+valid and the detector claim is released; and fewer than four such faults have
+occurred in a row without a delivered frame in between (a delivered frame resets
+the count). Otherwise the fault stays latched and the app reports it as before:
+reconnect explicitly. That covers evidence that does not add up, an unproven
+release (ownership retained), and the fourth consecutive fault. The retries are
+bounded so that a detector that keeps faulting is reported rather than hidden
+behind a scan that never advances.
+
+First observed case: on 2026-12-03 at 22:35 local time, a 10 ms preview session
+delivered 227 frames and then stopped itself with native error 13 at the start of
+frame 228. The cause is not established. The recovery is covered by offline tests
+with a fake bridge; it has not been exercised on the instrument.
+
+### Detector warming notice (v10)
+
+If a cold detector starts to warm, the PC's ntfy subscription receives a notice
+titled **InGaAs detector WARMING**:
+
+```
+InGaAs detector left its cooling target: unlocked at -62.0 C (target -100.0 C). Acquisition is refused until it is cold again. Check the liquid nitrogen.
+```
+
+With `monitor_only` the second sentence reads "Acquisition continues
+(monitor_only)." A later cold readback sends **InGaAs detector cold again**
+(`InGaAs detector is cold again: locked at -100.0 C (target -100.0 C).`).
+
+A notice is sent only after this connection has seen the detector cold at least
+once (a readback that satisfies the gate rule), and only after two consecutive
+readbacks that do not. Cooling down after connecting therefore raises nothing, and
+one odd sample does not page anyone. Readbacks come from idle polling and from the
+pre-exposure check, so no new reading, and no notice, arises during a long
+exposure. The state starts over at each connection; an app restarted on a warm
+detector stays silent until it has seen it cold. The notice is also written to the
+app log.
+
+It uses the PC's existing ntfy subscription (the app's `notify_warning` sender), so
+Settings > Notifications > PC Notifications must be saved on this PC; see
+[Per-PC ntfy subscriptions](usage-reference.md#per-pc-ntfy-subscriptions). Sending
+is best effort: with no subscription saved, no network, or the app closed, nothing
+arrives.
+
+### Locked-state sampling
+
+The original driver stops at a locked first status and echoes its cached target,
+so a locked controller supplies no sampled value. The v10 runtime samples the ADC
+there as well (the same eleven queries, conversion and half-degree rounding as an
+unlocked reading), in `legacy.c` and `helper.c` under `WS_SETPOINT_PROTOCOL`, and
+the Python receipt validator accepts that receipt. The label appends
+`· reading X °C` to the locked text, and the gate compares that reading with the
+target, so a Locked flag at a value outside ±2.0 °C is refused.
+
+Status: built, covered by the offline fake-transport suite (locked first status
+with eleven samples), and installed on this PC on 2026-12-03. A real locked
+readback has **not** been observed yet: at the time of installation the detector
+was still cooling (−74.0 °C, unlocked). Confirm the first locked reading against
+the −100 °C target before relying on it.
+
+### Label texts (v10)
+
+The Instruments temperature label, from `ui/instrument_panel.py`. Readbacks older
+than 15 s are not shown; the monitor line then reads `Waiting for an idle native
+session and fresh controller readback`. Paused readings use a neutral color.
+
+| Situation | Label (colour) | Detail line |
+| --- | --- | --- |
+| Unlocked with an estimate, target programmed | `InGaAs Unlocked · controller estimate -50.0 °C → -100.0 °C` (amber) | `Setpoint -100.0 °C written at session start` |
+| Locked, target programmed | `InGaAs Locked at setpoint -100.0 °C` (green), plus ` · reading -99.5 °C` when a sampled value exists | `Setpoint -100.0 °C written at session start` |
+| Lock flag, runtime does not program a target (v7–v9) | `InGaAs lock flag set · setpoint not programmed` (amber) | `This runtime does not write the cooling target; the lock may be near -25 °C (factory target X °C)` |
+| Range endpoint | `InGaAs Unlocked · warm limit (≈ -25 °C or warmer)` or `InGaAs Unlocked · cold limit (≈ -152 °C or colder)` (amber) | |
+| No fresh readback | `InGaAs temperature: unverified` (neutral) | `Cooling is not controlled by the local backend` |
+
+Green means Locked with a programmed target. The label does not compare the reading
+with the target; the exposure gate does. The monitor line reads `Automatic idle
+refresh`, `Measurement in progress · Refresh paused` or, in red, `Controller
+temperature read failed`.
+
+The acquisition-condition line reads `Acquisition: <recipe> · <condition>`, where
+the recipe is `manual exposure and accumulation`, `100 ms single frame` or `1D
+acquisition`, and the condition is:
+
+| Policy | Condition |
+| --- | --- |
+| `locked_at_setpoint`, label Locked at setpoint | `temperature satisfied; rechecked at each exposure` |
+| `locked_at_setpoint`, otherwise | `requires Locked at setpoint; checked at each exposure` |
+| `locked_at_setpoint`, otherwise, **Allow warm acquisition** checked | `manual acquisition allowed while warm; scans still require the detector at setpoint` |
+| `monitor_only` | `temperature recorded, not enforced` |
+| runtime without a setpoint | `temperature unverified` |
+
+### Rebuilding v10
+
+```powershell
+python tools/winspec/build_persistent_winusb.py --portable --temperature --microsecond-exposure --temperature-setpoint --baseline-root <usb_compat> --output <fresh directory> --cc .runtime\build-tools\tcc\tcc.exe
+```
+
+`--temperature-setpoint` requires `--microsecond-exposure`, which in turn requires
+`--portable --temperature`. The result is release
+`experimental-persistent-portable-v10-setpoint` in `runtime-v10-setpoint`. The
+build needs the Python package `pefile` in the environment that runs it. A copy of
+the pinned `tcc` compiler is kept at `.runtime\build-tools\tcc\tcc.exe` on this PC;
+`.runtime` is ignored by Git, so it exists only here. The offline integration
+tests (`SPECTRALSWEEP_WINUSB_OFFLINE_RUNTIME`) cannot run while the app has the
+InGaAs connected: the helper holds a single-instance mutex, so a second helper
+exits at start. Disconnect the detector first.
+
+### Installing and selecting a runtime
 
 Install the verified private bundle and select it once while the controller is
 idle. The GUI and the temperature command both follow that selection. The
@@ -209,7 +510,10 @@ integration. The helper confirms STOP, USB drain and worker completion
 before releasing the device. In earlier releases the persistent helper completes
 its own native STOP/drain and the bridge requests session close; Abort is not
 an immediate hardware Stop. Reconnect explicitly after cancellation or failure.
-The process is never killed and acquisition is never retried automatically.
+The process is never killed. Acquisition is not retried automatically, with one
+exception: a request whose frame was lost to a transport fault that the helper
+reported and cleaned up after is repeated on a new session, with a short pause
+and a bounded number of times (see Recovery from a lost frame).
 On Windows, the reader opens published JSON receipts with read/delete sharing,
 so an outstanding rename handle does not prevent reading the complete file.
 It does not share write access, and rejects non-object or oversized (>16 KiB)
@@ -224,7 +528,8 @@ Native evidence is initially retained under
 directory and each request has an immutable frame directory. Save-confirmed
 retention (described below) can later remove eligible old temporary evidence. CSV metadata
 includes those paths, payload/helper hashes, request/session IDs, sequence, PID,
-cold-start status, timing and the explicit unverified temperature policy.
+cold-start status, timing and the temperature policy (unverified on releases
+that do not program the setpoint; see What each frame records).
 Per-frame cleanup is checked before publication; final session cleanup is
 recorded only on close. Raw initialization/temperature evidence stays in the
 native session files. Malformed, incomplete or cancelled frames are rejected.

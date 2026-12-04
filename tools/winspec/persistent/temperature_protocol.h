@@ -20,5 +20,18 @@ typedef struct ws_persistent_temperature {
  double celsius;
  ws_temperature_detail detail;
 } ws_persistent_temperature;
+
+#if WS_SETPOINT_PROTOCOL
+#if WS_SETPOINT_PROTOCOL != 1
+#error Unsupported persistent setpoint protocol
+#endif
+/* The original ST133 setter (contrman RVA CA23E -> 6F3A) programs the cooling
+ * target with one register-0x46 output of round((base-T)/resolution). For the
+ * pinned type-10 image (base -25 C, 0.5 C/count) the EEPROM factory target
+ * -100 C is count 150. No other count is admitted. */
+#define WS_PIPP_SETPOINT 19
+#define WS_SETPOINT_COUNT 150
+#define WS_SETPOINT_CELSIUS (-100.0)
+#endif
 #endif
 #endif

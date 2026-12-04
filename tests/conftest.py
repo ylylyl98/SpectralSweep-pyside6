@@ -22,6 +22,15 @@ def isolated_history(tmp_path, monkeypatch):
     monkeypatch.setenv('SPECTRALSWEEP_HISTORY_PATH', str(tmp_path / 'history.sqlite'))
 
 
+@pytest.fixture(autouse=True)
+def default_station(monkeypatch):
+    # config.local.json names the physical station of the PC running the tests.
+    # A hardware-only station (attoDRY1000) refuses the mock connections that
+    # tests rely on; tests about such a station select it explicitly.
+    from utils.config import cfg
+    monkeypatch.setattr(cfg.lf6, 'station_id', 'default')
+
+
 def pytest_unconfigure(config):
     directory = getattr(config, '_history_collection_dir', None)
     if directory is None:

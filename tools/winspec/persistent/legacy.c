@@ -50,6 +50,24 @@ static DWORD temperature_read(context*owner,ws_persistent_temperature*out){
  if(e&&!(e==ERROR_NOT_READY&&reading.detail.locked&&reading.detail.status_valid&&
     ((!reading.detail.samples&&!reading.detail.after_valid)||
      (reading.detail.samples==11&&reading.detail.after_valid))))return e;
+#if WS_SETPOINT_PROTOCOL
+ /* The original stops at a locked first status and echoes its cached target.
+    With a programmed target the ADC is worth reading there too: it shows the
+    regulated value and any drift. Same eleven queries, same conversion, same
+    half-degree rounding; the lock flag from the first status is retained. */
+ if(e==ERROR_NOT_READY&&!reading.detail.samples&&!reading.detail.after_valid){
+  DWORD i,word=0,sum=0,sample=0;
+  if(!(reading.detail.before&4))return ERROR_INVALID_STATE;
+  for(i=0;i<11&&!sample;i++){
+   sample=temperature_query(&scope,0x46,&word);
+   if(!sample){reading.detail.raw[reading.detail.samples++]=word;if(i)sum+=word&0xff;}
+  }
+  if(!sample)sample=temperature_query(&scope,0x42,&word);
+  if(sample)return sample;
+  reading.detail.after=word;reading.detail.after_valid=1;
+  reading.celsius=(-50.0-(double)((sum+4)/10))/2.0;
+ }
+#endif
  /* The sampler reports locked before checking its mode. Check both
     available states independently, without using the setpoint echo. */
  if(!reading.detail.status_valid||!(reading.detail.before&4)||
@@ -107,6 +125,33 @@ DWORD WINAPI WsPippFrameV1(BYTE*port,DWORD operation,DWORD a,DWORD b,DWORD c){
   e=GetLastError();
   if(!e)timer_output_acknowledged(port,a,b);
   SetLastError(e);return result;
+ }
+#endif
+#if WS_SETPOINT_PROTOCOL
+ if(operation==WS_PIPP_SETPOINT){
+  ws_pipp_frame_info info;WORD value=WS_SETPOINT_COUNT,before=0,after=0;DWORD*status=(DWORD*)b;
+  binding_init();EnterCriticalSection(&binding_gate);
+  /* One fixed count, on an initialized idle session only. Ordinary register
+     output of 0x46 stays denied by the frozen dispatcher. The count means
+     -100 C only in thermal mode 1, so status bit 2 must be set before and
+     after, as for the temperature read. b receives both status words. */
+  if(!port||port!=binding.port||!binding.owner||!binding.frame||
+     a!=WS_SETPOINT_COUNT||!status||c!=2*sizeof(DWORD)){e=ERROR_INVALID_PARAMETER;goto done;}
+  status[0]=status[1]=0xffffffff;
+  owner=binding.owner;EnterCriticalSection(&owner->transaction);
+  e=binding.error?binding.error:ws_control_fault(owner->control);
+  if(!e&&!ws_pipp_frame_status(binding.frame,&info))e=error();
+  if(!e&&info.error)e=info.error;
+  if(!e&&(!info.initialized||(info.attempt_started&&
+     (!info.consumed||!info.stop.reply_valid||!info.stop.write_completed))))e=ERROR_INVALID_STATE;
+  if(!e&&!ws_pipp_frame_quiescent(binding.frame))e=error();
+  if(!e&&!ws_control_query(owner->control,0x42,&before))e=error();
+  if(!e){status[0]=before;if(before==0xffff||!(before&4))e=ERROR_INVALID_STATE;}
+  if(!e&&!ws_control_frame_output(owner->control,0x46,&value,1))e=error();
+  if(!e&&!ws_control_query(owner->control,0x42,&after))e=error();
+  if(!e){status[1]=after;if(after==0xffff||!(after&4))e=ERROR_INVALID_STATE;}
+  LeaveCriticalSection(&owner->transaction);
+  ok=!e;goto done;
  }
 #endif
 #if WS_TEMPERATURE_PROTOCOL
