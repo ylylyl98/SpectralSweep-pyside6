@@ -23,14 +23,14 @@ class BroadCalibrationDialog(QDialog):
 
     def __init__(self,parent=None):
         super().__init__(parent)
-        self.setWindowTitle('WinSpec Broad calibration — target 900–1700 nm')
+        self.setWindowTitle('WinSpec calibration — automatic sparse sweep; physical model applies at any center')
         self.resize(900,650)
         layout=QVBoxLayout(self)
         note=QLabel('One grating / detector / exit per model. PIXIS calibration is untouched.\n'
-                    'Acquire anchor centers 900, 1000, …1700 nm; independent check centers 950, 1050, …1650 nm.\n'
-                    'Calibration automatically matches Ne/Ar peaks and validates independent center positions.\n'
-                    'A broad model is enabled only in independently checked intervals, within the shared fitted pixel range.\n'
-                    'Center coverage is not the same as complete wavelength coverage. No extrapolation.')
+                    'Automatic calibration acquires 7-8 centers per grating (fit centers plus whole held-out centers),\n'
+                    'matches Ne/Ar lines, validates the SP-500i grating model on the held-out centers, and saves it only if it passes.\n'
+                    'The saved model gives the wavelength axis at any center the grating can reach.\n'
+                    'The manual 900-1700 nm sweep below collects the dense set used by the older broad calibration.')
         note.setWordWrap(True);layout.addWidget(note)
         self.confirm=QCheckBox('Ne/Ar lamp is on and the InGaAs detector and grating are selected');layout.addWidget(self.confirm)
         row=QHBoxLayout();self.center=QDoubleSpinBox();self.center.setRange(900,1700);self.center.setValue(900);self.center.setSuffix(' nm')
@@ -108,6 +108,8 @@ class BroadCalibrationDialog(QDialog):
         if not self.confirm.isChecked():return
         self.automatic=True;self.auto_exposure=float(exposure_ms)
         self.auto_frames=[];self.auto_attempt=0
+        from app.auto_physical_calibration import sweep_plan
+        self.auto_plan=sweep_plan(self.batch_expected)  # sparse fit + held-out centers for this groove density
         self._cancel_analysis=threading.Event()
         self.start_collection()
 
@@ -122,21 +124,38 @@ class BroadCalibrationDialog(QDialog):
 
     def _start_analysis(self):
         from app.auto_wavelength_calibration import build_broad
-        from app.wavelength_calibration import reference_lines
+        from app.auto_physical_calibration import build_physical
+        from app.wavelength_calibration import reference_lines, extended_reference_lines
         from ui.wavelength_calibration_dialog import REFERENCE
         self.analysis_running=True
         frames=copy.deepcopy(self.auto_frames)
-        try:reference=reference_lines(REFERENCE)
+        try:
+            reference=reference_lines(REFERENCE)
+            extended=extended_reference_lines(REFERENCE)
         except Exception as exc:
             self._analysis_done({'generation':self.sweep_generation,'error':str(exc)});return
         tolerance=self.tolerance.value();generation=self.sweep_generation
         cancel=self._cancel_analysis;signals=self._analysis_signals
-        self.result.setText('Matching Ne/Ar and validating independent center positions…')
+        self.result.setText('Assigning Ne/Ar lines and validating on held-out centers…')
+        plan=getattr(self,'auto_plan',None)
+        roles={'training_centers':plan['training'],'check_centers':plan['check']} if plan else {}
         def run():
-            try:
-                record=build_broad(frames,reference,tolerance,cancel.is_set,lambda text: signals.progress.emit(text) if not cancel.is_set() else None)
-                result={'generation':generation,'record':record}
-            except Exception as exc:result={'generation':generation,'error':str(exc)}
+            progress=lambda text: signals.progress.emit(text) if not cancel.is_set() else None
+            # The physical SP-500i model supersedes the dense piecewise broad record, so the automatic
+            # flow builds only it. The broad record remains the fallback for a non-SP-500i/non-local
+            # detector identity, where no physical model can be built.
+            records=[];errors={}
+            try:records.append(build_physical(frames,reference,extended,tolerance,cancel.is_set,progress,**roles)[0])
+            except Exception as exc:
+                errors['physical']=str(exc)
+                from app.physical_wavelength_calibration import sp500i_grating_density
+                try:sp500i_grating_density(frames[0]['context']);fallback=False
+                except Exception:fallback=not cancel.is_set()
+                if fallback:
+                    try:records.append(build_broad(frames,reference,tolerance,cancel.is_set,progress))
+                    except Exception as broad_exc:errors['broad']=str(broad_exc)
+            if records:result={'generation':generation,'records':records,'errors':errors}
+            else:result={'generation':generation,'error':'; '.join('%s model: %s'%(k,v) for k,v in errors.items()) or 'Calibration cancelled'}
             if not cancel.is_set():
                 try:signals.completed.emit(result)
                 except RuntimeError:pass  # Widget closed; pure analysis has no side effects.
@@ -148,17 +167,30 @@ class BroadCalibrationDialog(QDialog):
         if 'error' in payload:
             self.result.setText('Not calibrated: '+payload['error']+'\nPrevious calibration retained; raw captures remain available.')
             self._finish_automatic(False);return
-        self.record=payload['record']
-        try:
-            saved = bool(getattr(self, 'save_callback', lambda record: False)(self.record))
-        except Exception:
-            saved = False
-        if not saved:
-            self.result.setText('Validation passed, but save failed. Previous calibration retained.')
+        lines=[];saved_any=False
+        for record in payload.get('records') or [payload['record']]:
+            self.record=record
+            kind='broad' if record.get('kind')=='broad_piecewise' else 'physical'
+            try:
+                saved = bool(getattr(self, 'save_callback', lambda record: False)(record))
+            except Exception:
+                saved = False
+            saved_any|=saved
+            if not saved:
+                lines.append('Validation passed, but the save of the %s model failed.'%kind)
+            elif kind=='broad':
+                ranges=', '.join('%g–%g'%tuple(s['center_range']) for s in record['segments'])
+                lines.append('Calibration saved for center intervals '+ranges+' nm (broad model). Independent RMS: %.5f nm. '
+                             'Only validated pixels/intervals are enabled.'%record['rms_nm'])
+            else:
+                from ui.wavelength_calibration_dialog import grating_model_details
+                lines.append('Physical grating model saved: '+grating_model_details(record)+'. It gives the wavelength axis at any center this grating can reach.')
+        for name,reason in payload.get('errors',{}).items():
+            lines.append('%s model not saved: %s'%(name.capitalize(),reason))
+        if not saved_any:
+            self.result.setText('\n'.join(lines)+'\nPrevious calibration retained.')
             self._finish_automatic(False);return
-        ranges=', '.join('%g–%g'%tuple(s['center_range']) for s in self.record['segments'])
-        self.result.setText('Calibration saved for center intervals '+ranges+' nm\n'
-                            'Independent RMS: %.5f nm. Only validated pixels/intervals are enabled.'%self.record['rms_nm'])
+        self.result.setText('\n'.join(lines))
         self._finish_automatic(True)
 
     def invalidate(self,*args):
@@ -176,7 +208,8 @@ class BroadCalibrationDialog(QDialog):
         if not self.confirm.isChecked():self.result.setText('Confirm the Ne/Ar lamp and InGaAs detector first.');return
         if self.sweep_active or self.analysis_running:return
         self.sweep_active=True;self.sweep_generation+=1
-        self.sweep_centers=list(range(900,1701,50));self.sweep_identity=None
+        plan=getattr(self,'auto_plan',None) if self.automatic else None
+        self.sweep_centers=list(plan['centers']) if plan else list(range(900,1701,50));self.sweep_identity=None
         self._next_center()
 
     def _next_center(self):

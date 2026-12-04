@@ -81,7 +81,10 @@ def test_sp500i_normal_import_and_native_axis_recompute_evidence_and_keep_disjoi
         axis, mask = wc.calibrated_axis(record, {**context, 'center_nm': center})
         assert axis.shape == mask.shape == (512,) and mask.all() and np.all(axis > 0)
         assert np.all(np.diff(axis) < 0)
-    for center in (896., 1100., 1160., 1400., 1401.):
+    for center in (896., 1100., 1160., 1400.):  # outside the checked intervals: the model still gives the axis
+        axis, mask = wc.calibrated_axis(record, {**context, 'center_nm': center})
+        assert mask.all() and np.all(np.diff(axis) < 0)
+    for center in (0., 1401.):  # zero order and beyond the 1200 lines/mm limit stay in pixels
         assert wc.calibrated_axis(record, {**context, 'center_nm': center}) is None
     for key, other in {'grating': '[500 nm,1200][0][0]', 'output_port': 'FrontExit', 'profile': 'other',
                        'detector': {**context['detector'], 'device_instance': r'USB\VID_0BD7&PID_A010\PORT3'},
@@ -140,6 +143,6 @@ def test_sp500i_axis_cache_keys_on_measured_evidence_and_import_refits(monkeypat
     wc.validate_imported_calibration(record)
     assert len(import_calls) == 1
     record['checks'][0]['wavelength_nm'] += 1.
-    assert wc.calibrated_axis(record, context) is None
+    wc.calibrated_axis(record, context)  # changed evidence is re-fitted from scratch (any-center use; no stale cache)
     assert len(import_calls) == 2
     assert physical._sp500i_axis_parameters.cache_info().misses == 2

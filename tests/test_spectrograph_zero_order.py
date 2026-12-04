@@ -40,8 +40,10 @@ def test_zero_center_applies_without_energy_conversion_and_recovers_after_locks(
         assert 'zero order' in panel._energy.text().lower()
         panel._refresh_action_controls()
         assert not panel._energy.isEnabled()
-        panel._apply_optics_btn.click()
-        assert requests[-1]['wavelength_nm'] == 0.
+        panel._apply_btn.click()
+        assert controller.apply_calls[-1][1] == 0.
+        assert all(item is None for item in requests)
+        controller.settings_applied.emit()
         panel._on_optics_status({'wavelength_nm': 0.})
         assert '0 nm' in panel._optics_readback.text()
         assert 'zero order' in panel._optics_readback.text().lower()

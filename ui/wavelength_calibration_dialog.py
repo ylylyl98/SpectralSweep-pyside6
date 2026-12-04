@@ -23,7 +23,8 @@ def grating_model_details(record):
     if not domains or record.get('rms_nm') is None or record.get('max_check_error_nm') is None:
         return ''
     ranges = ', '.join(f'{lo:g}–{hi:g}' for lo, hi in domains)
-    return (f'512-pixel wavelength model · centers {ranges} nm · '
+    label = 'held-out validation centers' if record.get('applicability') == 'any_reachable_center' else 'centers'
+    return (f'512-pixel wavelength model · {label} {ranges} nm · '
             f'check RMS {record["rms_nm"]:.4f} nm · max {record["max_check_error_nm"]:.4f} nm')
 
 class WavelengthCalibrationDialog(QDialog):
@@ -124,7 +125,7 @@ class WavelengthCalibrationDialog(QDialog):
         manual_capture = QPushButton('Acquire current center for manual calibration')
         manual_capture.clicked.connect(self.capture_requested.emit); prepare.addWidget(manual_capture)
         hint = QLabel('Fixed: acquire → confirm reference lines → validate → save.\n'
-                      'Broad: automatically acquire 900-1700 nm centers, match Ne/Ar, independently validate and save. All installed gratings; unvalidated intervals stay pixels.')
+                      'Automatic: acquire 7-8 Ne/Ar centers per grating, fit the SP-500i model, validate it on held-out centers and save. All installed gratings; each saved model gives nm at any reachable center.')
         hint.setWordWrap(True); prepare.addWidget(hint)
         self.display_settings_layout = QVBoxLayout(); prepare.addLayout(self.display_settings_layout)
         review_note = QLabel('Confirm the wavelength for each usable peak. Assign at least 3 Fit lines and 1 independent Check line for a linear fit.')
@@ -182,7 +183,7 @@ class WavelengthCalibrationDialog(QDialog):
         simple.addLayout(actions)
         self.progress_host = QVBoxLayout(); simple.addLayout(self.progress_host)
         simple.addWidget(self.result)
-        self.result.setText('Ready. Target range 900–1700 nm.')
+        self.result.setText('Ready. Sparse automatic calibration: 7-8 centers per grating.')
         self.advanced_toggle = QToolButton()
         self.advanced_toggle.setText('Advanced settings and manual calibration')
         self.advanced_toggle.setCheckable(True)

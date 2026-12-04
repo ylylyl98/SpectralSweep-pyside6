@@ -208,7 +208,7 @@ large unsampled intervals and marks the omitted wavelength limits. Clear
 it to display the full continuous axis. When one detector returns
 pixels and the other wavelengths, the page shows the separate axes.
 Changing the display reuses the current measurement.
-**Apply centers** sets the two spectrograph center wavelengths and reports
+**Apply** (paired mode) sets the two spectrograph center wavelengths and reports
 their readbacks without taking an exposure. The acquisition buttons sit
 beside the device status at the upper right. **Acquire pair** takes one
 measurement. **Run pair** repeats the paired acquisition until stopped,

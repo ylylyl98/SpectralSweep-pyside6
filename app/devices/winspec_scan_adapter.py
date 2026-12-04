@@ -7,7 +7,7 @@ import time
 import numpy as np
 
 from app.devices import winspec_adapter
-from app.wavelength_calibration import calibrated_axis, local_calibration_context_matches
+from app.wavelength_calibration import local_calibration_context_matches, resolve_calibration
 from utils.config import cfg
 from utils.spectral_axis import validate_pixel_spectrum
 
@@ -31,23 +31,23 @@ class WinSpecScanAdapter:
 
     @staticmethod
     def _resolve(context, *, required=True):
-        for record in reversed(cfg.lf6.winspec_wavelength_calibrations):
-            try:
-                result = calibrated_axis(record, context)
-                if result is not None:
-                    axis, mask = result
-                    axis, mask = np.asarray(axis), np.asarray(mask)
-                    if not required:
-                        if (mask.shape != (512,) or mask.dtype.kind != 'b' or axis.ndim != 1 or axis.size < 2
-                                or axis.size != mask.sum() or not np.isfinite(axis).all() or np.any(axis <= 0)):
-                            continue
-                        order = np.argsort(axis)
-                        axis, mask = axis[order], np.flatnonzero(mask)[order]
-                        if np.any(np.diff(axis) <= 0):
-                            continue
-                    return copy.deepcopy(record), axis, mask
-            except (ValueError, TypeError, KeyError, AttributeError):
-                continue
+        def usable(record, axis, mask):
+            if required:
+                return True
+            axis, mask = np.asarray(axis), np.asarray(mask)
+            return not (mask.shape != (512,) or mask.dtype.kind != 'b' or axis.ndim != 1 or axis.size < 2
+                        or axis.size != mask.sum() or not np.isfinite(axis).all() or np.any(axis <= 0)
+                        or np.any(np.diff(np.sort(axis)) <= 0))
+
+        # The same resolver as the Spectrum panel: a physical model gives nm at any reachable center.
+        resolved = resolve_calibration(cfg.lf6.winspec_wavelength_calibrations, context, usable)
+        if resolved is not None:
+            record, axis, mask = resolved
+            axis, mask = np.asarray(axis), np.asarray(mask)
+            if not required:
+                order = np.argsort(axis)
+                axis, mask = axis[order], np.flatnonzero(mask)[order]
+            return copy.deepcopy(record), axis, mask
         if not required:
             return None
         context = context or {}

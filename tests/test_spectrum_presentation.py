@@ -188,9 +188,9 @@ def test_instrument_controls_remain_above_plot_when_side_panel_is_hidden(panel):
     assert panel._side_panel.isHidden()
     assert panel._header_readbacks.isAncestorOf(panel._status_lbl)
     assert panel._status_lbl.isVisibleTo(panel)
-    assert panel._apply_optics_btn.isVisible()
+    assert panel._apply_btn.isVisible()
     assert panel._center.isVisible()
-    assert panel._apply_optics_btn.mapTo(panel, QPoint(0, panel._apply_optics_btn.height())).y() < panel._content_splitter.y()
+    assert panel._apply_btn.mapTo(panel, QPoint(0, panel._apply_btn.height())).y() < panel._content_splitter.y()
     assert panel._acquire_btn.isVisible()
     assert panel._stop_btn.isVisible()
     panel._references_toggle.setChecked(True)
@@ -222,7 +222,7 @@ def test_station_modes_keep_spectra_and_apply_at_top_with_optional_single_optics
         return panel.width() - position.x(), position.y()
 
     position = header_position()
-    assert spectra.isVisible() and panel._apply_optics_btn.isVisible()
+    assert spectra.isVisible() and panel._apply_btn.isVisible()
     assert panel._center.isVisible() and panel._exposure.isVisible() and panel._accumulations.isVisible()
     assert panel._center.mapTo(panel, QPoint()).y() == panel._exposure.mapTo(panel, QPoint()).y()
     assert panel._spectrograph_group.isHidden()
@@ -237,9 +237,9 @@ def test_station_modes_keep_spectra_and_apply_at_top_with_optional_single_optics
     def middle_y(widget):
         return widget.mapTo(panel, widget.rect().center()).y()
 
-    assert abs(middle_y(panel._apply_pair_centers_btn) - middle_y(panel._acquire_btn)) <= 2
+    assert abs(middle_y(panel._apply_btn) - middle_y(panel._acquire_btn)) <= 2
     assert abs(middle_y(panel._pair_controls._pixis_editors[0]) - middle_y(panel._acquire_btn)) <= 2
-    assert panel._apply_pair_centers_btn.isVisible()
+    assert panel._apply_btn.isVisible()
     assert not panel._center.isVisible()
     for editor in (panel._pair_controls._pixis_editors[0], panel._pair_controls._andor_editors[0]):
         assert editor.isVisible()
@@ -249,7 +249,7 @@ def test_station_modes_keep_spectra_and_apply_at_top_with_optional_single_optics
     panel._pair_controls.set_station("default")
     QApplication.processEvents()
     assert panel._pair_controls.isHidden()
-    assert spectra.isVisible() and panel._apply_optics_btn.isVisible()
+    assert spectra.isVisible() and panel._apply_btn.isVisible()
     assert panel._comparison_mode.isVisible()
     assert panel._spectrograph_group.isVisible()
 
@@ -259,7 +259,7 @@ def test_previous_side_tab_indices_migrate_without_hiding_instrument(panel):
     assert panel._data_scroll.isVisible()
     panel.restore_session_state({'side_tab': 1})
     assert panel._reference_panel.isVisible()
-    assert panel._apply_optics_btn.isVisible()
+    assert panel._apply_btn.isVisible()
 
 
 def test_frame_clear_restores_empty_state(panel):
@@ -284,7 +284,7 @@ def test_plot_right_edge_and_optics_apply_fit_with_wide_reference_pane(panel):
     view = plot.getViewBox()
     assert view.sceneBoundingRect().right() < plot.viewport().width() - 10
     assert view.mapViewToScene(QPointF(800., 3.)).x() < plot.viewport().width() - 10
-    apply_button = panel._apply_optics_btn
+    apply_button = panel._apply_btn
     assert not apply_button.isHidden()
     right = apply_button.mapTo(panel, QPoint(apply_button.width(), 0)).x()
     assert right <= panel.width()

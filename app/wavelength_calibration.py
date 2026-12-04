@@ -74,6 +74,33 @@ def calibrated_axis(record, context):
     mask=(pixels>=lo)&(pixels<=hi)
     return np.polyval(checked['coefficients'],pixels[mask]),mask
 
+_PHYSICAL_KINDS = (SP500I_MODEL, 'physical_grating_model')
+
+
+def resolve_calibration(records, context, accept=None):
+    """The one wavelength-axis resolver: (record, axis, mask) or None (pixels).
+
+    Rule, per grating identity: a physical model (SP-500i or physical grating
+    model) that re-validates from its evidence supplies the axis at every
+    center its grating can reach; the newest such record wins. Fixed-center,
+    full-detector and broad records are used only when no physical model
+    gives an axis, newest first. Records that fail re-validation are skipped.
+    ``accept(record, axis, mask)`` lets a caller veto a candidate.
+    """
+    ordered = list(reversed(list(records)))
+    for physical in (True, False):
+        for record in ordered:
+            if (record.get('kind') in _PHYSICAL_KINDS) != physical:
+                continue
+            try:
+                result = calibrated_axis(record, context)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                continue
+            if result is not None and (accept is None or accept(record, *result)):
+                return (record,) + tuple(result)
+    return None
+
+
 def reference_lines(path):
     import xml.etree.ElementTree as ET
     root=ET.parse(path).getroot()
@@ -170,3 +197,30 @@ def broad_axis(record,context):
         if mask.sum()<2: return None
         return axis[mask],mask
     return None
+
+
+def extended_reference_lines(path):
+    """Reference lines for model-based assignment: (wavelength_nm, label, rel, order).
+
+    NIR PI Neon first-order lines (850-1800 nm), PI Neon first-order lines at
+    650-850 nm, and second-order images (2 x lambda) of the PI Neon visible
+    lines whose image falls in 650-1800 nm. Visible-line `rel` values are kept
+    as listed; they are not scaled for the second-order efficiency.
+    """
+    import xml.etree.ElementTree as ET
+    root = ET.parse(path).getroot()
+    lines = []
+    def source(name):
+        return next(s for s in root.findall('source') if s.get('name') == name)
+    for x in source('NIR PI Neon').findall('line'):
+        if x.text and 850 <= float(x.text) <= 1800:
+            lines.append((float(x.text), x.get('s', ''), float(x.get('rel', 0)), 1))
+    for x in source('PI Neon').findall('line'):
+        if not x.text or x.get('order') != '1':
+            continue
+        wavelength = float(x.text)
+        if 650 <= wavelength < 850:
+            lines.append((wavelength, x.get('s', ''), float(x.get('rel', 0)), 1))
+        if 325 <= wavelength <= 900 and 650 <= 2 * wavelength <= 1800:
+            lines.append((2 * wavelength, x.get('s', ''), float(x.get('rel', 0)), 2))
+    return sorted(lines)

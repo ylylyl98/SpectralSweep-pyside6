@@ -144,3 +144,44 @@ class LightFieldOpticsTests(unittest.TestCase):
         self.assertEqual(result['wavelength_nm'], 750)
         with self.assertRaises(ValueError):
             apply_optics(setup, {'grating': 'bad'})
+
+    def _budget_probe(self, requested):
+        setup = self.setup_optics()
+        budgets = []
+        setup.wait_until_setting_writable = lambda key, **kwargs: budgets.append(kwargs['timeout_s'])
+        apply_optics(setup, requested)
+        return budgets
+
+    def test_grating_change_gets_turret_budget_other_changes_keep_15s(self):
+        grating = self._budget_probe({'grating': 'G2'})
+        self.assertGreater(grating[0], 85.)
+        self.assertLessEqual(grating[0], 90.)
+        self.assertLessEqual(self._budget_probe({'output_port': 'SideExit'})[0], 15.)
+
+    def test_unchanged_grating_keeps_short_budget_and_explicit_timeout_wins(self):
+        setup = self.setup_optics()
+        seen = []
+        setup.wait_until_setting_writable = lambda key, **kwargs: seen.append(kwargs['timeout_s'])
+        apply_optics(setup, {'grating': 'G1', 'output_port': 'SideExit'})
+        self.assertLessEqual(seen[0], 15.)
+        seen.clear()
+        apply_optics(setup, {'grating': 'G2'}, timeout_s=5.)
+        self.assertLessEqual(seen[0], 5.)
+
+    def test_slow_grating_move_beyond_15s_does_not_block_capture_guard(self):
+        from unittest.mock import patch
+        import app.devices.lightfield_optics as optics
+        from app.lightfield_capture_guard import get_capture_guard
+        setup = self.setup_optics()
+        clock = [1000.]
+        def stable(**kwargs):
+            clock[0] += 40.  # a 40 s turret rotation, longer than the 15 s budget
+        setup.wait_until_optics_stable = stable
+        with patch.object(optics.time, 'monotonic', lambda: clock[0]):
+            result = apply_optics(setup, {'grating': 'G2'})
+            self.assertEqual(result['grating'], 'G2')
+            clock[0] = 1000.
+            setup.experiment.values['grating'] = 'G1'
+            with self.assertRaisesRegex(TimeoutError, 'exceeded 15s'):
+                apply_optics(setup, {'output_port': 'SideExit'}, timeout_s=15.)
+        get_capture_guard(setup).check_available()  # A slow move never quarantines the guard.

@@ -119,16 +119,15 @@ def test_spectrograph_centers_can_be_applied_without_exposure(quick, tmp_path, m
         controller.set_connected(True)
         panel._pair_controls.mode.setCurrentIndex(1)
         editors = (panel._pair_controls._pixis_editors[0], panel._pair_controls._andor_editors[0])
-        apply = panel._apply_pair_centers_btn
+        apply = panel._apply_btn
         if quick:
             fields = {source: (form, field) for form in forms for field, source in form.adapter._fields.items()}
             for source, value in zip(editors, ("710.5", "1130")):
                 form, field = fields[source]
                 _wait_until(lambda: field.visible and form.isVisibleTo(panel))
                 assert field.commit(value)
-            form, field = fields[apply]
-            _wait_until(lambda: field.visible and field.enabled and form.isVisibleTo(panel))
-            assert field.trigger()
+            _wait_until(lambda: apply.isEnabled())
+            apply.click()
         else:
             for source, value in zip(editors, (710.5, 1130)):
                 assert source.isVisibleTo(panel)
@@ -143,7 +142,7 @@ def test_spectrograph_centers_can_be_applied_without_exposure(quick, tmp_path, m
         assert panel._status_lbl.text() == "PIXIS 710.5 nm · Andor InGaAs 1130 nm"
         assert not controller.requests and not list(tmp_path.rglob("*.csv"))
         panel._pair_controls.mode.setCurrentIndex(0)
-        assert not apply.isVisibleTo(panel)
+        assert apply.isEnabled() and not apply.isHidden()
         if quick:
             form, field = fields[panel._center]
             _wait_until(lambda: form.isVisibleTo(panel) and field.visible and field.enabled)

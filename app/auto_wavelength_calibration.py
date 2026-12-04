@@ -35,6 +35,9 @@ def peaks(counts):
     return np.asarray(result)
 
 
+CALIBRATION_MAX_EXPOSURE_MS = 16000.
+
+
 def exposure_retry(frame, exposure_ms, attempt, maximum_ms=10000.):
     """Bounded retries. ADC clipping check only for explicitly known uint16 data."""
     y=np.asarray(frame['counts'],dtype=float)
@@ -43,7 +46,8 @@ def exposure_retry(frame, exposure_ms, attempt, maximum_ms=10000.):
     minimum_ms = 1.
     if local:
         spec = local_exposure(frame)
-        minimum_ms, maximum_ms = spec.minimum_ms, spec.maximum_ms
+        # Longer lamp exposures mostly integrate dark signal; cap the automatic retry.
+        minimum_ms, maximum_ms = spec.minimum_ms, min(spec.maximum_ms, CALIBRATION_MAX_EXPOSURE_MS)
         if not spec.accepts(exposure_ms):
             raise ValueError('Calibration exposure is outside the Local WinUSB recipe')
     if attempt>=4:return None
@@ -57,6 +61,28 @@ def exposure_retry(frame, exposure_ms, attempt, maximum_ms=10000.):
         next_ms = min(maximum_ms, exposure_ms * 4)
         return spec.floor(next_ms) if local else next_ms
     return None
+
+
+def nominal_nm_per_pixel(center_nm, grooves):
+    """Local |d lambda/d pixel| at the detector center for this SP-500i/512 x 50 um installation.
+
+    Evaluated from the nominal grating-equation model (500 mm, 50 um, 17.2 deg
+    included angle) at the frame's center wavelength. It only sizes the blind
+    search window; it is not a calibration. Falls back to the 300 g/mm
+    reference dispersion scaled by groove density beyond the model's limit.
+    """
+    from app.physical_wavelength_calibration import geometry_axis, _SP500I_OPTICS as optics
+    focal = optics['focal_length_mm'] * 1e3 / optics['pixel_pitch_um']
+    parameters = [focal, 256.5, np.radians(optics['included_angle_deg']) / 2, 0., 0.]
+    try:
+        slope = abs(float(geometry_axis(center_nm, 257.5, parameters, grooves)
+                          - geometry_axis(center_nm, 255.5, parameters, grooves))) / 2
+    except ValueError:
+        slope = 0.
+    return slope if np.isfinite(slope) and slope > 0 else .315 * 300 / grooves
+
+
+SEED_SLOPE_WINDOW = (.8, 1.25)  # relative to the nominal; measured slopes are within ~3% of it
 
 
 def match_frame(frame, reference, tolerance=.2):
@@ -77,7 +103,7 @@ def match_frame(frame, reference, tolerance=.2):
     grooves=float(match.group(1)) if match else float(grating) if grating.isdigit() else None
     if not grooves or grooves<=0:raise ValueError('Cannot determine grating density for automatic search')
     # Broad search prior for this 512 x 50 um OMA installation; not a calibration.
-    nominal=.505*300/grooves
+    nominal=nominal_nm_per_pixel(center,grooves)
     ref=np.unique([float(w) for w,_,_ in reference if abs(float(w)-center)<nominal*512+80])
     if len(ref)<6:raise ValueError('Insufficient reference lines in range')
     def nearest(values):
@@ -91,7 +117,7 @@ def match_frame(frame, reference, tolerance=.2):
         for sign in (-1,1):
             slope=sign*(ref[rj]-ref[ri])/(train[j]-train[i])
             offset=(ref[rj] if sign<0 else ref[ri])-slope*train[i]
-            ok=(np.abs(slope)>nominal*.65)&(np.abs(slope)<nominal*1.4)&(np.abs(offset+slope*256.5-center)<65)
+            ok=(np.abs(slope)>nominal*SEED_SLOPE_WINDOW[0])&(np.abs(slope)<nominal*SEED_SLOPE_WINDOW[1])&(np.abs(offset+slope*256.5-center)<65)
             if np.any(ok):seeds.append(np.column_stack((slope[ok],offset[ok])))
     if not seeds:raise ValueError('No reference pattern matches the grating search range')
     hypotheses=np.concatenate(seeds)

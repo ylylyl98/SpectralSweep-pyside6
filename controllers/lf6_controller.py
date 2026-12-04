@@ -52,6 +52,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 from utils.config import ATTO1000_BACKENDS, ATTO1000_STATION_ID, cfg
 from utils import mock_lf6
 from app.lightfield_capture_guard import capture_status
+from app.lightfield_connection import LIGHTFIELD_CONNECTION_LOST_MESSAGE, is_lightfield_connection_lost
 from app.paired_spectra import (
     PAIRED_STATION_ID, apply_pair_centers, capture_pair, validate_pair_centers, validate_pair_recipes,
 )
@@ -280,6 +281,31 @@ class _LF6Worker(QObject):
         self._identity = {}
 
     @staticmethod
+    def _build_lightfield():
+        # Real path: lazy-import so clr is only touched on real hardware
+        import lf6_automation
+        setup = lf6_automation.LF6Setup()
+        setup._capture_wait_timeout_s = cfg.lf6.lightfield_capture_wait_timeout_s
+        setup.detector_output_route = cfg.lf6.effective_output_route('lightfield')
+        from app.devices.lf6_adapter import SpectrometerLF6
+        return setup, SpectrometerLF6(setup)
+
+    def _heal_lightfield(self):
+        """Replace a parked LightField setup whose process died, rebinding its dependents."""
+        old, _adapter, identity, _experiments = self._parked['lightfield']
+        old.close()  # Capture guard still applies; a dead channel counts as closed.
+        new, adapter = self._build_lightfield()
+        try:
+            experiments = list(new.get_saved_experiments())
+        except Exception:
+            experiments = []
+        self._parked['lightfield'] = (new, adapter, identity, experiments)
+        for entry in self._parked.values():
+            if getattr(entry[0], 'lightfield', None) is old:
+                entry[0].lightfield = new
+        _LOG.warning('LightField connection was lost; Automation was recreated')
+
+    @staticmethod
     def _route_selected_detector(setup, adapter, identity):
         route = identity.get('output_route')
         backend = identity.get('backend')
@@ -445,12 +471,32 @@ class _LF6Worker(QObject):
             return
         self._park_active()
         if backend in self._parked:
+            lost = False
             try:
-                self._activate(backend)
+                try:
+                    if backend == 'lightfield':
+                        probe = getattr(self._parked[backend][0], 'check_connection', None)
+                        if callable(probe):
+                            probe()
+                    self._activate(backend)
+                except Exception as exc:
+                    if not (is_lightfield_connection_lost(exc) and 'lightfield' in self._parked):
+                        raise
+                    # LightField died after it was cached: rebuild it once, then retry once.
+                    lost = True
+                    self._heal_lightfield()
+                    self._activate(backend)
             except Exception as exc:
                 if previous in self._parked:
                     self._activate(previous, route_output=False)
-                self.error.emit(f'Device switch failed: {exc}. Verify the physical output before acquiring.')
+                if is_lightfield_connection_lost(exc):
+                    detail = LIGHTFIELD_CONNECTION_LOST_MESSAGE
+                elif lost:
+                    detail = (LIGHTFIELD_CONNECTION_LOST_MESSAGE + ' Automatic reconnect failed: '
+                              + (str(exc).strip().splitlines() or [type(exc).__name__])[0])
+                else:
+                    detail = f'{exc}. Verify the physical output before acquiring.'
+                self.error.emit(f'Device switch failed: {detail}')
             return
         self._backend = backend
         self._identity = {}
@@ -486,13 +532,7 @@ class _LF6Worker(QObject):
                     "camera_role": backend.removeprefix("andor_"),
                 }
             elif backend == "lightfield":
-                # Real path: lazy-import so clr is only touched on real hardware
-                import lf6_automation
-                self._setup = lf6_automation.LF6Setup()
-                self._setup._capture_wait_timeout_s = cfg.lf6.lightfield_capture_wait_timeout_s
-                self._setup.detector_output_route = cfg.lf6.effective_output_route(backend)
-                from app.devices.lf6_adapter import SpectrometerLF6
-                self._adapter = SpectrometerLF6(self._setup)
+                self._setup, self._adapter = self._build_lightfield()
                 self._identity = {"backend": "lightfield"}
             if backend in {'lightfield', 'winspec_ingaas'} and not use_mock:
                 self._identity.update({'optical_profile': cfg.lf6.effective_optical_profile,

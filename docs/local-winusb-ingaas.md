@@ -200,15 +200,71 @@ connected. A saved calibration applies when the live detector and optical
 settings match its recorded setup, including the grating and output route.
 Fixed calibration applies at its validated center and across its fitted pixel
 range. Broad calibration applies within the independently validated center
-intervals and pixel coverage. The broad workflow targets 900–1700 nm and
+intervals and pixel coverage. The broad workflow sweeps 900–1700 nm and
 uses the portions it validates.
 
-An imported SP-500i grating model computes the wavelength of each of the
-512 native detector pixels at the actual center readback within its supported
-center intervals. The calibration details give the RMS and maximum measured
-line residuals in nm. Each interval and its measured pixel coverage are
-available in the model. Spectrum and scan acquisition use the same model for
-the matching detector, spectrometer, grating and exit.
+An SP-500i grating model computes the wavelength of each of the 512 native
+detector pixels at the actual center readback. The calibration details give the
+RMS and maximum measured line residuals in nm and the center span they validate.
+Spectrum acquisition uses the same model for the matching detector,
+spectrometer, grating and exit.
+
+**Automatic physical model.** "Calibrate all gratings" acquires a small, fixed
+set of centers per groove density (the plan lives in
+`app/auto_physical_calibration.py`, `SWEEP_PLANS`) and saves one physical
+SP-500i model per grating when it validates. Centers (nm), fit / held out:
+
+| lines/mm | fit centers | whole held-out centers | positions |
+|---|---|---|---|
+| 300 | 1000, 1150, 1300, 1450, 1600 | 1100, 1250, 1400 | 8 |
+| 600 | 950, 1150, 1300, 1400 | 1050, 1200, 1350 | 7 |
+| 1200 | 950, 1100, 1200, 1300 | 1000, 1150, 1250 | 7 (stays within 1400 nm) |
+
+These were chosen offline from the real 2026-12-04 frames: they avoid
+centers below 950 nm (no reference lines) and the weak, long-exposure centers
+above 1600 nm; second-order lines supply the long-wavelength evidence. The
+1200 lines/mm plan is not yet measured on real frames. A grating density
+without a plan falls back to the dense 900-1700 nm rule (centers at 900,
+1000, ... fit; 950, 1050, ... held out).
+
+1. Frames that pass the strict blind matcher bootstrap an initial geometry.
+   They only seed it; they never enter the final fit or the held-out check.
+2. The fit centers fit the five geometry parameters. Every detected peak is
+   predicted with the current geometry and assigned to a reference line within
+   a shrinking window that ends at the 0.2 nm tolerance. The reference adds
+   first-order lines at 650-850 nm and second-order images (2 x wavelength) of
+   the visible Ne lines in `LightField-SourceSpectra.xml` to the NIR list. A
+   peak with no line in the window stays unassigned and a peak with two
+   candidate lines is dropped; nothing is forced. A frame with fewer than half
+   of its peaks explained contributes nothing.
+3. The held-out centers never enter the fit. They are assigned with the
+   training-only geometry and must independently give RMS and max residual
+   within 0.2 nm, with at least 6 lines spanning 128 pixels per center and at
+   least 2 centers spanning 100 nm and 256 pixels. One failing center rejects
+   the model; nothing is saved.
+
+The automatic flow no longer builds the dense piecewise "broad" record; saved
+broad, fixed-center and full-detector records still load and apply when no
+physical model exists for the same grating, detector and exit. The broad
+record is still built automatically as a fallback only when the detector
+identity cannot support an SP-500i model.
+
+A saved physical model gives the wavelength axis at every center the grating
+can reach, for all 512 pixels, including pixels whose wavelength is outside
+900-1700 nm. The 1200 lines/mm grating ends at 1400 nm and zero order stays in
+pixels. The axis carries the same status as any calibrated axis
+(`calibration_status` is the record kind). The record keeps the held-out
+centers that validated it (`center_intervals_nm`) as evidence. The calibration
+details show the check RMS and max.
+
+All consumers use one resolver (`resolve_calibration` in
+`app/wavelength_calibration.py`): Spectrum acquisition and scan acquisition
+(MegaSweep, sweeps, dual-gate and station sequences through
+`WinSpecScanAdapter`). For a grating identity the newest physical model
+(SP-500i or physical grating model) whose evidence re-validates supplies the
+axis at every reachable center. Fixed-center, full-detector and broad records
+apply only when no physical model gives an axis, newest first. Without any
+matching record the axis stays in pixels, as before.
 
 For a calibrated 1D acquisition, **Save Current** writes the wavelength
 and its original intensity as `wavelength_nm,intensity_counts`. The

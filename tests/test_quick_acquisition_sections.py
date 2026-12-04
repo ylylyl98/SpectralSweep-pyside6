@@ -57,7 +57,7 @@ def test_spectrum_optics_routing_and_display_keep_separate_forms(quick_app):
     from ui.spectrum_panel import SpectrumPanel
     panel = SpectrumPanel()
     commands = install_spectrum_controls(panel)
-    sources = (panel._center, panel._energy, panel._apply_optics_btn,
+    sources = (panel._center, panel._energy, panel._apply_btn,
                panel._grating, panel._output_port, panel._comparison_mode,
                panel._normalize_references_chk, panel._references_toggle)
     try:
@@ -104,7 +104,7 @@ def test_spectrum_optics_routing_and_display_keep_separate_forms(quick_app):
                     assert form.isVisibleTo(panel)
                     assert form.height() < 2 * panel._center.sizeHint().height()
                 assert panel._side_panel.isVisibleTo(panel)
-        assert sources == (panel._center, panel._energy, panel._apply_optics_btn,
+        assert sources == (panel._center, panel._energy, panel._apply_btn,
                            panel._grating, panel._output_port, panel._comparison_mode,
                            panel._normalize_references_chk, panel._references_toggle)
     finally:

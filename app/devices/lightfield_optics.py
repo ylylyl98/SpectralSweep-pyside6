@@ -5,6 +5,9 @@ import time
 from app.lightfield_capture_guard import (
     LightFieldAcquisitionStalled, LightFieldCaptureOwnershipError, get_capture_guard,
 )
+from app.lightfield_connection import (
+    LIGHTFIELD_CONNECTION_LOST_MESSAGE, LightFieldConnectionLost, is_lightfield_connection_lost,
+)
 
 # Acceptance tolerance for SDK setting readback, not wavelength calibration accuracy.
 LIGHTFIELD_CENTER_TOLERANCE_NM = 0.01
@@ -60,6 +63,8 @@ def read_optics(setup, *, include_capabilities=True):
             raise
         except Exception as exc:
             get_capture_guard(setup).check_available()
+            if is_lightfield_connection_lost(exc):
+                raise LightFieldConnectionLost(LIGHTFIELD_CONNECTION_LOST_MESSAGE) from exc
             result["readback_errors"][field] = str(exc)
     result["output_flipper_present"] = len(result["output_ports"]) > 1
     result['output_port_capability'] = ('unknown' if 'output_port' in result['readback_errors'] else
@@ -122,8 +127,27 @@ def ensure_output_route(setup, route, *, apply=True, timeout_s=15.0):
     return optics
 
 
-def apply_optics(setup, requested, *, timeout_s=15.0):
+# A turret rotation to a different grating legitimately takes much longer than
+# a center-wavelength or exit move. Only the budget differs; the guard is
+# quarantined by SDK stalls, never by this budget expiring.
+LIGHTFIELD_OPTICS_TIMEOUT_S = 15.0
+LIGHTFIELD_GRATING_CHANGE_TIMEOUT_S = 90.0
+
+
+def _grating_change_requested(setup, requested):
+    if "grating" not in requested:
+        return False
+    key = _key(setup, "GratingSelected")
+    if key is None:
+        return False  # Validation below reports the unavailable setting.
+    return str(_checked(setup, lambda: setup.experiment.GetValue(key))) != str(requested["grating"])
+
+
+def apply_optics(setup, requested, *, timeout_s=None):
     get_capture_guard(setup).check_available()
+    if timeout_s is None:
+        timeout_s = (LIGHTFIELD_GRATING_CHANGE_TIMEOUT_S if _grating_change_requested(setup, requested)
+                     else LIGHTFIELD_OPTICS_TIMEOUT_S)
     timeout_s = float(timeout_s)
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError('LightField optics timeout must be finite and positive')

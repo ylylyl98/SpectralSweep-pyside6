@@ -301,10 +301,7 @@ class SpectrumPanel(QWidget):
         self._output_port.setMinimumWidth(125)
         self._output_port.setMaximumWidth(180)
         routing_row.addWidget(self._output_port)
-        self._apply_optics_btn = QPushButton("Apply optics")
-        self._apply_optics_btn.setToolTip("Apply the center wavelength, grating, and output port supported by the current spectrograph.")
-        set_style_role(self._apply_optics_btn, "applyAction")
-        self._apply_optics_btn.setEnabled(False)
+        self._settings_after_optics = None
         self._optics_readback = QLabel("Actual: not read")
         self._optics_readback.setWordWrap(True)
         self._optics_readback.setTextFormat(Qt.TextFormat.PlainText)
@@ -326,7 +323,7 @@ class SpectrumPanel(QWidget):
 
         self._apply_btn = QPushButton("Apply")
         self._apply_btn.setToolTip(
-            "Apply center wavelength, exposure per frame, and frame count without acquiring."
+            "Apply grating, output port, center wavelength, exposure per frame, and frame count without acquiring."
         )
         self._frame_help = QLabel("Frame processing follows the connected device settings.")
         self._frame_help.setWordWrap(True)
@@ -618,22 +615,8 @@ class SpectrumPanel(QWidget):
         )
         for row in self._pair_recipe_rows:
             row.hide()
-        self._apply_pair_centers_btn = QPushButton("Apply centers")
-        self._apply_pair_centers_btn.setObjectName("SpectrumApplyPairCenters")
-        self._apply_pair_centers_btn.setToolTip("Set and read back both spectrograph center wavelengths without taking a spectrum.")
-        set_style_role(self._apply_pair_centers_btn, "applyAction")
-        self._apply_pair_centers_btn.hide()
         self._references_toggle = disclosure_toggle("Spectra", expanded=True)
         self._references_toggle.setToolTip("Show or hide the reference spectra and acquisition details.")
-        actions = QWidget(command_row)
-        actions.setProperty("quickSectionBoundary", True)
-        actions_layout = QHBoxLayout(actions)
-        actions_layout.setContentsMargins(0, 0, 0, 0)
-        actions_layout.addWidget(self._apply_optics_btn)
-        actions_layout.addWidget(self._apply_pair_centers_btn)
-        actions.setMinimumWidth(max(self._apply_optics_btn.sizeHint().width(),
-                                    self._apply_pair_centers_btn.sizeHint().width()))
-        command_layout.insertWidget(0, actions)
         self._recipe_commands = command_row
         self._recipe_selectors = QWidget()
         self._recipe_selectors.setProperty("quickSectionBoundary", True)
@@ -752,8 +735,6 @@ class SpectrumPanel(QWidget):
         self._pair_fit_btn.clicked.connect(self._fit_pair_references)
         self._reference_list.itemSelectionChanged.connect(self._refresh_reference_actions)
         self._reference_menu.aboutToShow.connect(self._refresh_reference_actions)
-        self._apply_optics_btn.clicked.connect(self._apply_optics)
-        self._apply_pair_centers_btn.clicked.connect(self._apply_pair_centers)
         self._copy_error_btn.clicked.connect(lambda: QApplication.clipboard().setText(self._error_details.toPlainText()))
         self._dismiss_error_btn.clicked.connect(self._error_panel.hide)
         self._acquire_btn.clicked.connect(self._on_acquire)
@@ -1080,30 +1061,35 @@ class SpectrumPanel(QWidget):
 
     def _enable_optics(self):
         enabled = (self._connected and self._apply_btn.isEnabled()
+                   and not self._pair_controls.andor_backend
                    and not getattr(self._ctrl, "switching_locked", False))
         identity = getattr(self._ctrl, "identity", {}) or {}
         enabled = enabled and identity.get("shamrock_connected", True)
-        self._apply_optics_btn.setEnabled(enabled)
         self._grating.setEnabled(enabled and self._grating.currentData() is not None)
         detector_selects_exit = cfg.lf6.station_id == ATTO1000_STATION_ID
         self._output_port.setEnabled(enabled and not detector_selects_exit and self._output_port.currentData() is not None)
         self._output_port.setToolTip("Select the detector in Instruments to change the spectrograph exit."
                                      if detector_selects_exit else "")
 
-    def _apply_optics(self):
-        if not self._apply_optics_btn.isEnabled():
-            return
+    def _pending_optics_request(self):
+        """Grating/output-port changes to write before the settings apply.
+
+        The center wavelength is deliberately omitted: the settings apply
+        writes it, so sending it here too would move the spectrograph twice.
+        """
+        if not (self._connected and self._grating.isEnabled()):
+            return {}
         identity = getattr(self._ctrl, "identity", {}) or {}
-        requested = {"wavelength_nm": self._center.value()}
-        if self._grating.currentData() is not None:
-            requested["grating"] = self._grating.currentData()
-        if self._output_port.isEnabled() and self._output_port.currentData() is not None:
-            requested["output_port"] = self._output_port.currentData()
         method = getattr(self._ctrl, "apply_andor_controls" if identity.get("backend") == "andor_sdk2" else "lightfield_optics", None)
-        if callable(method):
-            self._apply_optics_btn.setEnabled(False)
-            self._status_lbl.setText("Applying spectrograph settings...")
-            method(requested)
+        if not callable(method):
+            return {}
+        snapshot = self._optics_snapshot or {}
+        requested = {}
+        for field, combo in (("grating", self._grating), ("output_port", self._output_port)):
+            value = combo.currentData()
+            if combo.isEnabled() and value is not None and str(value) != str(snapshot.get(field)):
+                requested[field] = value
+        return requested
 
     def _on_optics_status(self, data):
         self._optics_snapshot = dict(data or {})
@@ -1142,6 +1128,10 @@ class SpectrumPanel(QWidget):
             f"Actual center: {_wavelength_energy_text(data.get('wavelength_nm'))} | Grating: {data.get('grating', 'Not read')} | Output port: {data.get('output_port', 'Not read')}"
         )
         self._enable_optics()
+        queued_settings = self._settings_after_optics
+        if queued_settings is not None:
+            self._settings_after_optics = None
+            self._dispatch_settings(queued_settings[0])
 
     @staticmethod
     def _device_name(identity):
@@ -1314,8 +1304,6 @@ class SpectrumPanel(QWidget):
             row.setVisible(paired)
         self._pair_detector_name.setText(PAIR_LABELS.get(backend, "Andor"))
         self._compact_frame_label()
-        self._apply_pair_centers_btn.setVisible(paired)
-        self._apply_optics_btn.setVisible(not paired)
         self._acquire_btn.setText("Acquire pair" if paired else "Acquire 1D")
         self._run_1d_btn.setText("Run pair" if paired else "Run 1D")
         self._save_btn.setEnabled(not paired and self._last_data is not None)
@@ -1368,7 +1356,7 @@ class SpectrumPanel(QWidget):
         frame = not paired and self._tabs.currentWidget() is self._frame_plot
         for button, visible in ((self._acquire_btn, not frame), (self._run_1d_btn, not frame),
                                 (self._acquire_2d_btn, frame), (self._run_2d_btn, frame),
-                                (self._apply_btn, not paired)):
+                                (self._apply_btn, True)):
             button.setVisible(visible)
             button.setProperty("quickCommandHidden", not visible)
 
@@ -1406,7 +1394,7 @@ class SpectrumPanel(QWidget):
 
     @Slot()
     def _apply_pair_centers(self):
-        if self.paired_acquisition_pending or not self._apply_pair_centers_btn.isEnabled():
+        if self.paired_acquisition_pending or not self._apply_btn.isEnabled():
             return
         backend = self._pair_controls.andor_backend
         if not backend:
@@ -1566,6 +1554,9 @@ class SpectrumPanel(QWidget):
 
     @Slot()
     def _on_apply(self):
+        if self._pair_controls.andor_backend:
+            self._apply_pair_centers()
+            return
         self._apply_settings_then(None)
 
     @property
@@ -2163,7 +2154,20 @@ class SpectrumPanel(QWidget):
                 "timestamp_utc": requested_at,
             },
         }
+        optics = self._pending_optics_request()  # read before the controls lock
         self._set_action_controls_enabled(False)
+        if optics:
+            # Optics finish first (status signal), then the settings apply
+            # runs; both are queued on the same device worker.
+            identity = getattr(self._ctrl, "identity", {}) or {}
+            method = getattr(self._ctrl, "apply_andor_controls" if identity.get("backend") == "andor_sdk2" else "lightfield_optics")
+            self._settings_after_optics = (acquisition,)
+            self._status_lbl.setText("Applying spectrograph settings...")
+            method(optics)
+            return
+        self._dispatch_settings(acquisition)
+
+    def _dispatch_settings(self, acquisition: Optional[str]) -> None:
         self._status_lbl.setText("Applying settings…")
         settings = dict(
             exposure_ms=self._pending_acquisition_snapshot["exposure_ms"],
@@ -2228,6 +2232,7 @@ class SpectrumPanel(QWidget):
             self._wavelength_dialog.broad_dialog.stop_collection(f'Collection stopped: {message}')
         self._pending_acquisition = None
         self._pending_acquisition_snapshot = None
+        self._settings_after_optics = None
         local_preview_failed = self._local_preview_stop is not None
         self._end_local_preview()
         self._local_preview_cancelled_apply = self._local_preview_waiting = False
@@ -2278,6 +2283,7 @@ class SpectrumPanel(QWidget):
         self._abort_btn.setEnabled(False)
 
     def _finish_cancelled_acquisition(self) -> None:
+        self._settings_after_optics = None
         self._continuous_mode = None
         self._pending_acquisition = None
         self._pending_acquisition_snapshot = None
@@ -2449,10 +2455,10 @@ class SpectrumPanel(QWidget):
                 pair_ready = True
                 detail = ""
             self._pair_controls.set_pair_status(detail)
-        self._apply_pair_centers_btn.setEnabled(bool(
+        pair_apply = bool(
             paired and self._connected and self._action_controls_requested and not (busy or blocked or switching_locked)
             and {"lightfield", paired}.issubset(getattr(self._ctrl, "connected_backends", ()))
-            and callable(getattr(self._ctrl, "apply_station_pair_centers", None))))
+            and callable(getattr(self._ctrl, "apply_station_pair_centers", None)))
         enabled = self._connected and self._action_controls_requested and not (
             blocked or paired or busy or self._local_preview_waiting)
         local_winusb = self._is_local_winusb()
@@ -2468,7 +2474,9 @@ class SpectrumPanel(QWidget):
             self._wavelength_dialog.capture_button.setEnabled(bool(enabled and winspec))
             for editor in getattr(self._wavelength_dialog, 'capture_editors', []):
                 editor.setEnabled(bool(enabled and winspec))
-        self._apply_btn.setEnabled(enabled)
+        # In paired mode Apply writes both spectrograph centers; exposure and
+        # frames are part of the pair recipes and are applied at capture.
+        self._apply_btn.setEnabled(bool(enabled or pair_apply))
         pair_enabled = pair_ready and self._action_controls_requested and not (busy or blocked or switching_locked)
         self._acquire_btn.setEnabled(enabled or pair_enabled)
         self._acquire_2d_btn.setEnabled(enabled and self._supports_2d)
@@ -2589,9 +2597,18 @@ class SpectrumPanel(QWidget):
         self._status_lbl.setText("Ready")
         set_style_role(self._status_lbl, '')
         if identity.get("backend") in {"lightfield", "winspec_ingaas"}:
-            refresh = getattr(self._ctrl, "lightfield_optics", None)
-            if callable(refresh):
-                QTimer.singleShot(0, self, refresh)
+            QTimer.singleShot(0, self, self._refresh_optics_when_unlocked)
+
+    def _refresh_optics_when_unlocked(self, attempts=0):
+        """Read-only optics refresh after connect: wait for the controller's connection lock instead of erroring."""
+        refresh = getattr(self._ctrl, "lightfield_optics", None)
+        if not callable(refresh) or not self._connected:
+            return
+        if getattr(self._ctrl, "switching_locked", False):
+            if attempts < 100:  # about 10 s; the lock normally clears as soon as the connection completes
+                QTimer.singleShot(100, self, lambda: self._refresh_optics_when_unlocked(attempts + 1))
+            return
+        refresh()
 
     @Slot()
     def _on_lf6_disconnected(self):
@@ -2946,23 +2963,20 @@ class SpectrumPanel(QWidget):
             return False
 
     def _apply_winspec_calibration(self, frame, wl, cts):
-        from app.wavelength_calibration import calibrated_axis
+        from app.wavelength_calibration import resolve_calibration
         self._last_acquisition_snapshot['raw_detector'] = copy.deepcopy(frame)
         identity = self._last_acquisition_snapshot['instrument_identity']
         identity.update(axis_unit='pixel', calibration_status='uncalibrated')
         if self._last_acquisition_snapshot.get('center_nm') == 0:
             return wl, cts
         if self._use_winspec_nm.isChecked():
-            for record in reversed(cfg.lf6.winspec_wavelength_calibrations):
-                try:
-                    result = calibrated_axis(record, frame['context'])
-                    if result is None: continue
-                    axis, mask = result
-                    identity.update(axis_unit='nm', calibration_status=record.get('kind','fixed_position_calibration'))
-                    self._last_acquisition_snapshot['wavelength_calibration'] = copy.deepcopy(record)
-                    return axis, np.asarray(cts)[mask]
-                except (ValueError, TypeError, KeyError):
-                    continue
+            # One resolver for every consumer: a physical model gives nm at any reachable center.
+            resolved = resolve_calibration(cfg.lf6.winspec_wavelength_calibrations, frame['context'])
+            if resolved is not None:
+                record, axis, mask = resolved
+                identity.update(axis_unit='nm', calibration_status=record.get('kind', 'fixed_position_calibration'))
+                self._last_acquisition_snapshot['wavelength_calibration'] = copy.deepcopy(record)
+                return axis, np.asarray(cts)[mask]
         return wl, cts
 
     def push_spectrum(self, wl: np.ndarray, cts: np.ndarray,

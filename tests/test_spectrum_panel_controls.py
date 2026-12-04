@@ -285,8 +285,9 @@ class SpectrumPanelControlTests(unittest.TestCase):
         panel._energy.setValue(2.0)
         self.assertAlmostEqual(panel._center.value(), 619.9, places=1)
         self.assertAlmostEqual(panel._energy.value(), 1239.841984 / 619.9, places=6)
-        panel._apply_optics_btn.click()
-        self.assertEqual(calls[-1]["wavelength_nm"], 619.9)
+        panel._apply_btn.click()
+        self.assertEqual(calls, [None])
+        self.assertAlmostEqual(controller.apply_calls[-1][1], 619.9, places=1)
         panel._on_optics_status({"wavelength_nm": 1000})
         self.assertIn("1.2398 eV", panel._optics_readback.text())
         panel._on_acquisition_readback({"center_wavelength": {"readback": None}})
@@ -424,18 +425,33 @@ class SpectrumPanelControlTests(unittest.TestCase):
         controller.connected.emit([])
         self.assertTrue(panel._single_recipe_row.isAncestorOf(panel._center))
         self.assertTrue(panel._spectrograph_group.isAncestorOf(panel._grating))
-        self.assertEqual(panel._apply_optics_btn.text(), "Apply optics")
+        self.assertFalse(hasattr(panel, "_apply_optics_btn"))
         self.assertFalse(panel._grating.isEnabled())
         self.assertEqual(panel._grating.currentText(), "Not available")
         lf_calls = []
         controller.lightfield_optics = lf_calls.append
         panel._on_optics_status({"backend": "lightfield", "wavelength_nm": 600,
-            "grating": "G2", "grating_infos": [{"index": "G2", "label": "300 lines/mm"}],
+            "grating": "G1", "grating_infos": [{"index": "G1", "label": "150"}, {"index": "G2", "label": "300 lines/mm"}],
+            "output_flipper_present": True, "output_ports": ["FrontExit", "SideExit"],
+            "output_port": "FrontExit"})
+        panel._grating.setCurrentIndex(panel._grating.findData("G2"))
+        panel._output_port.setCurrentIndex(panel._output_port.findData("SideExit"))
+        panel._center.setValue(700)
+        panel._apply_btn.click()
+        # Optics first, without the center; settings wait for the optics readback.
+        self.assertEqual(lf_calls, [{"grating": "G2", "output_port": "SideExit"}])
+        self.assertEqual(controller.apply_calls, [])
+        panel._on_optics_status({"backend": "lightfield", "wavelength_nm": 600,
+            "grating": "G2", "grating_infos": [{"index": "G1", "label": "150"}, {"index": "G2", "label": "300 lines/mm"}],
             "output_flipper_present": True, "output_ports": ["FrontExit", "SideExit"],
             "output_port": "SideExit"})
-        panel._apply_optics_btn.click()
-        self.assertEqual(lf_calls[-1]["grating"], "G2")
-        self.assertEqual(lf_calls[-1]["output_port"], "SideExit")
+        self.assertEqual(controller.apply_calls[-1][1], 700)
+        controller.settings_applied.emit()
+        # Unchanged optics are not rewritten.
+        panel._apply_btn.click()
+        self.assertEqual(len(lf_calls), 1)
+        self.assertEqual(len(controller.apply_calls), 2)
+        controller.settings_applied.emit()
         controller.identity = {"backend": "andor_sdk2", "camera_role": "si"}
         controller.backend = "andor_si"
         controller.connected.emit([])
@@ -447,9 +463,19 @@ class SpectrumPanelControlTests(unittest.TestCase):
         self.assertIn("650", panel._optics_readback.text())
         calls = []
         controller.apply_andor_controls = calls.append
-        panel._apply_optics_btn.click()
-        self.assertEqual(calls[-1]["output_port"], "side")
+        panel._output_port.setCurrentIndex(panel._output_port.findData("direct"))
+        panel._center.setValue(710)
+        panel._apply_btn.click()
+        self.assertEqual(calls, [{"output_port": "direct"}])
         self.assertNotIn("cooler_on", calls[-1])
+        self.assertNotIn("wavelength_nm", calls[-1])
+        before = len(controller.apply_calls)
+        panel._on_optics_status({"wavelength_nm": 650, "grating": 2,
+            "grating_infos": [{"index": 2, "info": {}}],
+            "output_flipper_present": True, "output_port": "direct"})
+        self.assertEqual(len(controller.apply_calls), before + 1)
+        self.assertEqual(controller.apply_calls[-1][1], 710)
+        controller.settings_applied.emit()
         panel._andor_controls.center.setValue(500)
         panel._center.setValue(800)
         panel._andor_controls.apply()

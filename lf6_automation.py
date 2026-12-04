@@ -91,8 +91,25 @@ class LF6Setup:
         get_capture_guard(self).check_close()
         auto = getattr(self, 'auto', None)
         if auto is not None:
-            auto.Dispose()
+            from app.lightfield_connection import is_lightfield_connection_lost
+            try:
+                auto.Dispose()
+            except Exception as exc:
+                # A dead LightField channel is already closed; anything else is a real failure.
+                if not is_lightfield_connection_lost(exc):
+                    raise
             self.auto = None
+
+    def check_connection(self):
+        """Cheap liveness probe of the cached Automation proxy."""
+        from app.lightfield_connection import (
+            LIGHTFIELD_CONNECTION_LOST_MESSAGE, LightFieldConnectionLost, is_lightfield_connection_lost)
+        try:
+            self.experiment.Exists(self.spectrometer_settings.GratingSelected)
+        except Exception as exc:
+            if is_lightfield_connection_lost(exc):
+                raise LightFieldConnectionLost(LIGHTFIELD_CONNECTION_LOST_MESSAGE) from exc
+            raise
 
     @_guard_setup_call
     def print_saved_experiments(self):
