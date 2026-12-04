@@ -18,8 +18,34 @@ LightField spectrograph.
 If LightField opens with an empty experiment, load the experiment containing
 the spectrograph, then click **Use setup** for PIXIS to apply its front exit
 or **Connect** for InGaAs to apply its side exit.
-A scan uses one camera throughout. To measure with the other camera, finish the
-scan and select that setup in Instruments.
+
+### Measure with both cameras in one plan
+
+Connect both setups first (PIXIS, then InGaAs) so both are online. In
+2D/MegaSweep, choose the **Setup** for each optical condition. In Dual Gate
+and presets, add one **Measurement setup** loop row with comma-separated
+setups (PIXIS, WinSpec), plus per-setup **Center Wavelength (nm)** and
+**Exposure Time (ms)** rows as on other stations.
+
+Before each detector's block, the scan switches the spectrograph exit itself
+and continues only after LightField reads back the requested exit (Front or
+Side). Within a block the exit is only verified, never repaired, so if someone
+changes it by hand the scan stops. The two cameras are measured one after the
+other, not simultaneously (unlike the attoDRY2100 PIXIS + Andor pair).
+
+First live run:
+
+1. With both setups online, click **Use setup** for each in Instruments and
+   confirm in LightField that the exit mirror actually moves and the readback
+   shows Front/Side.
+2. Run a two-point plan with one PIXIS and one InGaAs condition and watch the
+   exit change before each block.
+3. After a PIXIS block, confirm the InGaAs detector temperature is at its
+   setpoint before trusting data.
+4. Confirm an InGaAs wavelength calibration exists for the grating and centre
+   used. Otherwise the pre-scan check stops the plan before any gate voltage is
+   written.
+5. Check that the saved files label each spectrum with the right detector.
 
 ### Exposure and gain on the bound v9 controller
 
