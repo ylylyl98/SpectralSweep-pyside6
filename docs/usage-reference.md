@@ -189,6 +189,11 @@ at **InGaAs** and can be changed to **Silicon**. Set center wavelength, exposure
 and frames for each detector. In Dual Gate, select the paired entry in the
 Measurement setup editor. Previously saved comma-separated setups run in sequence.
 
+On the attoDRY1000, set **Measurement setup** to `PIXIS, WinSpec` and the loop
+table gets an **InGaAs** column next to **PIXIS** for centre, exposure and
+accumulations. The two cameras run one after the other; see
+[Local WinUSB InGaAs](local-winusb-ingaas.md).
+
 Spectrum, Dual Gate, 2D Sweep, Motion Sweep, both MCD pages, and BFP binned
 1D support paired acquisitions. Each acquisition dispatches both detectors at
 the same scan point and waits for both results. Each detector retains its own

@@ -368,6 +368,11 @@ class _LF6Worker(QObject):
                     self._report_actual_center(adapter.configure_for_acquisition(
                         center_nm=request['center'], exposure_ms=request['exposure'], frames=frames,
                         stop_event=request['stop']))
+                    if local:
+                        # Refuse a warm detector now, not hours into the plan.
+                        require_cold = getattr(self._setup, 'require_cold_for_scan', None)
+                        if callable(require_cold):
+                            require_cold()
                 else:
                     self.configure_for_acquisition(center_nm=request['center'], exposure_ms=request['exposure'], frames=frames,
                                                    **({'verify_output_only': True} if fixed_route else {}))

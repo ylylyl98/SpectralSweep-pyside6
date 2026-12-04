@@ -36,6 +36,14 @@ class RunTimeEstimate:
         self._ended_at = None
         self._progress_at = None
         self._seconds_per_unit = None
+        self._extra_seconds = None
+
+    def set_extra_seconds(self, extra: Optional[Callable[[int], float]]) -> None:
+        """Add known time that the per-unit pace does not show, e.g. detector switches.
+
+        ``extra(done)`` returns the seconds still to be spent given ``done`` units.
+        """
+        self._extra_seconds = extra
 
     @staticmethod
     def _counts(done: int, total: int) -> tuple[int, int]:
@@ -93,6 +101,8 @@ class RunTimeEstimate:
                 waiting = max(0.0, now - self._progress_at)
                 overdue = max(0.0, waiting - self._seconds_per_unit)
                 remaining = units_left * self._seconds_per_unit + overdue
+                if self._extra_seconds is not None:
+                    remaining += max(0.0, float(self._extra_seconds(self._done)))
         return RunTimeSnapshot(self._running, self._done, self._total,
                                elapsed, remaining)
 

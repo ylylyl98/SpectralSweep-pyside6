@@ -59,8 +59,8 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 import pyqtgraph as pg
 from ui.plot_factory import create_plot, create_image_view
-from utils.config import cfg
-from app.optical_station import validate_atto1000_scan_backends
+from utils.config import ATTO1000_STATION_ID, cfg
+from app.optical_station import EXIT_SWITCH_ALLOWANCE_S, validate_atto1000_scan_backends
 from utils.bias_control import resolve_bias2, apply_bias_pair, check_setpoint_readings
 from ui.bias_controls import Bias2Control
 from ui.workflow_sections import DisclosureSection, divide_grid_fields, inline_divider
@@ -3885,13 +3885,19 @@ class MegaSweepPanel(QWidget):
             pair_seconds = max(recipe["exposure_ms"] * recipe["frames"] / 1000.0
                                for recipe in self._pair_controls.recipes().values())
             return len(valid_points) * (common_per_point + pair_seconds)
-        return sum(
+        total = sum(
             len(valid_points) * (
                 common_per_point
                 + condition.exposure_ms / 1000.0 * condition.frames
             )
             for condition in conditions
         )
+        if cfg.lf6.station_id == ATTO1000_STATION_ID:
+            # attoDRY1000 moves the spectrograph exit when consecutive
+            # conditions use different detectors.
+            backends = [condition.backend for condition in conditions if condition.backend]
+            total += EXIT_SWITCH_ALLOWANCE_S * sum(a != b for a, b in zip(backends, backends[1:]))
+        return total
 
     def _format_duration(self, total_s: float) -> str:
         hours = int(total_s // 3600)

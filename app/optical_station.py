@@ -2,6 +2,10 @@
 
 from utils.config import ATTO1000_BACKENDS, ATTO1000_STATION_ID
 
+# Estimate of the time to move the spectrograph exit between PIXIS and InGaAs.
+# To be tuned after the first live run.
+EXIT_SWITCH_ALLOWANCE_S = 20.0
+
 
 def validate_atto1000_scan_backends(station_id, active_backend, requested_backends):
     """Restrict an attoDRY1000 measurement plan to the station's two detectors.

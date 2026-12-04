@@ -396,6 +396,30 @@ class LocalWinUSBSetup:
                 f'acquisition requires the detector at {setpoint:.1f} C')
         return check
 
+    def require_cold_for_scan(self):
+        """Refuse to start a scan on a warm detector (locked_at_setpoint only).
+
+        Reads the idle controller once. The manual warm-acquisition override
+        does not apply to scans. Does nothing when the detector is busy or no
+        genuine readback is available; the per-frame gate still applies then.
+        """
+        if self._temperature_policy != 'locked_at_setpoint':
+            return
+        snapshot = self.get_temperature_snapshot()
+        # Without an open native session the snapshot is the default
+        # 'Unverified' record, which says nothing about the detector.
+        if (snapshot is None or snapshot.get('temperature_status') == 'Unverified'
+                or snapshot.get('temperature_satisfied')):
+            return
+        seen = str(snapshot.get('temperature_status', 'unknown')).lower()
+        estimate = snapshot.get('temperature_estimate_c')
+        if type(estimate) in (int, float):
+            seen += f' at {estimate:.1f} C'
+        setpoint = snapshot.get('temperature_setpoint_c')
+        target = f' at {setpoint:.1f} C' if type(setpoint) in (int, float) else ''
+        raise TemperatureGateBlocked(
+            f'Detector is not cold: controller reports {seen}; scan requires the detector{target}')
+
     def _note_temperature(self, readback):
         """Tell the operator once when a detector that had been cold stops being cold.
 

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from ui.style_roles import set_style_role
 
+import bisect
 import itertools
 import json
 import math
@@ -66,7 +67,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from utils.config import ATTO1000_BACKENDS, ATTO1000_STATION_ID, cfg
-from app.optical_station import validate_atto1000_scan_backends
+from app.optical_station import EXIT_SWITCH_ALLOWANCE_S, validate_atto1000_scan_backends
 from utils.numeric_sequences import (
     MAX_SEQUENCE_VALUES, NUMERIC_SEQUENCE_HELP, parse_numeric_sequence,
 )
@@ -157,15 +158,22 @@ _SETUP_LABELS = {
 _PAIRED_SETUPS = {"pixis_andor_si": "andor_si", "pixis_andor_ingaas": "andor_ingaas"}
 _SPECTROMETER_PARAMS = ("Center Wavelength (nm)", "Exposure Time (ms)", "Accumulations (EPF)")
 _ANDOR_PARAMS = tuple(f"Andor {parameter}" for parameter in _SPECTROMETER_PARAMS)
-_RECIPE_PARAMS = (_SETUP_PARAM, *_SPECTROMETER_PARAMS, *_ANDOR_PARAMS)
+# attoDRY1000 measures PIXIS and InGaAs one after the other. Its loop table
+# uses the same second value column; the stored records are named "InGaAs ...".
+_INGAAS_PARAMS = tuple(f"InGaAs {parameter}" for parameter in _SPECTROMETER_PARAMS)
+_RECIPE_PARAMS = (_SETUP_PARAM, *_SPECTROMETER_PARAMS, *_ANDOR_PARAMS, *_INGAAS_PARAMS)
 # With a PIXIS + Andor setup the loop table shows one row per optical
 # parameter and a second value column for the Andor. The stored loop keeps one
 # record per detector parameter, so planning and saved recipes are unchanged.
 _ANDOR_COLUMN = 5
 _ANDOR_TWINS = dict(zip(_SPECTROMETER_PARAMS, _ANDOR_PARAMS))
+_INGAAS_TWINS = dict(zip(_SPECTROMETER_PARAMS, _INGAAS_PARAMS))
+_ALL_TWIN_FAMILIES = (_ANDOR_TWINS, _INGAAS_TWINS)
+_EXIT_SWITCH_ALLOWANCE_S = EXIT_SWITCH_ALLOWANCE_S
 _LOOP_ROW_ID_ROLE = Qt.ItemDataRole.UserRole + 92
 # Stage, rotation and setup rows are not per detector: their Andor cell says so.
 _SHARED_VALUE_TEXT = "same for both detectors"
+_INGAAS_EMPTY_TIP = "Empty: InGaAs uses the PIXIS values"
 
 
 def _setup_choices() -> dict:
@@ -213,13 +221,69 @@ _PAIR_SETUP_ALIASES = {token: setup for setup in _PAIRED_SETUPS
                        for token in (setup, _SETUP_LABELS[setup].lower())}
 
 
+def _resolve_sequential_detector_ctx(ctx: Dict[str, Any], setup: Any = None) -> Dict[str, Any]:
+    """Turn a context with InGaAs twin values into an ordinary single-detector one.
+
+    A WinSpec (InGaAs) step uses its InGaAs values in place of the base
+    parameters; a PIXIS step ignores them. No ``InGaAs ...`` key is returned.
+    ``setup`` names the step's setup when ``ctx`` is only part of a context.
+    """
+    if not any(key in ctx for key in _INGAAS_PARAMS):
+        return ctx
+    resolved = {key: value for key, value in ctx.items() if key not in _INGAAS_PARAMS}
+    if setup is None:
+        setup = ctx.get(_SETUP_PARAM)
+    if setup is not None and _setup_backend(setup) == "winspec_ingaas":
+        for parameter, twin in _INGAAS_TWINS.items():
+            if twin in ctx:
+                resolved[parameter] = ctx[twin]
+    return resolved
+
+
+def _count_setup_switches(schedule: Sequence[Dict[str, Any]]) -> int:
+    """Number of times consecutive tasks change measurement setup."""
+    switches, previous = 0, None
+    for task in schedule:
+        ctx = task.get("ctx", {})
+        if _SETUP_PARAM not in ctx:
+            continue
+        setup = _setup_backend(ctx[_SETUP_PARAM])
+        switches += previous is not None and setup != previous
+        previous = setup
+    return switches
+
+
+def _exit_switch_boundaries(schedule: Sequence[Dict[str, Any]]) -> List[int]:
+    """Completed-point counts at which the next task switches setup."""
+    boundaries, previous, points = [], None, 0
+    for task in schedule:
+        ctx = task.get("ctx", {})
+        if _SETUP_PARAM in ctx:
+            setup = _setup_backend(ctx[_SETUP_PARAM])
+            if previous is not None and setup != previous:
+                boundaries.append(points)
+            previous = setup
+        row = task["row"]
+        points += max(int(row.get("repeat", 1) or 1), 1) * _sweep_point_count(row)
+    return boundaries
+
+
+def _exit_switch_allowance_s(boundaries: Sequence[int], done_points: int) -> float:
+    """Allowance for the exit switches still ahead of ``done_points``."""
+    return _EXIT_SWITCH_ALLOWANCE_S * (len(boundaries) - bisect.bisect_left(boundaries, done_points))
+
+
 def _validate_setup_group(active: Sequence[tuple]) -> dict:
     """Validate optical values; ordinary loop groups determine pairing/products."""
     setup_count = sum(str(parameter) == _SETUP_PARAM for _, parameter, _, _ in active)
     uses_andor_params = any(parameter in _ANDOR_PARAMS for _, parameter, _, _ in active)
+    uses_ingaas_params = any(parameter in _INGAAS_PARAMS for _, parameter, _, _ in active)
+    ingaas_message = "InGaAs loop parameters require a Measurement setup row with both PIXIS and WinSpec."
     if not setup_count:
         if uses_andor_params:
             raise ValueError("Andor loop parameters require a concurrent PIXIS + Andor setup.")
+        if uses_ingaas_params:
+            raise ValueError(ingaas_message)
         return {}
     if setup_count != 1:
         raise ValueError("Use one Measurement setup row with comma-separated setups.")
@@ -234,6 +298,14 @@ def _validate_setup_group(active: Sequence[tuple]) -> dict:
         parsed[parameter] = values
     if uses_andor_params and not set(parsed[_SETUP_PARAM]).intersection(_PAIRED_SETUPS):
         raise ValueError("Andor loop parameters require a concurrent PIXIS + Andor setup.")
+    if uses_ingaas_params:
+        setups = set(parsed[_SETUP_PARAM])
+        if setups.intersection(_PAIRED_SETUPS):
+            raise ValueError("InGaAs loop parameters cannot be combined with a PIXIS + Andor setup.")
+        if cfg.lf6.station_id != ATTO1000_STATION_ID:
+            raise ValueError("InGaAs loop parameters are only available on the attoDRY1000 station.")
+        if not {"lightfield", "winspec_ingaas"} <= setups:
+            raise ValueError(ingaas_message)
     return parsed
 
 
@@ -409,9 +481,9 @@ def _parsed_values(raw: str, param: str) -> tuple:
     if param == _SETUP_PARAM:
         return tuple(_setup_backend(value) for value in raw.replace(';', ',').split(','))
     values = parse_numeric_sequence(raw)
-    if param in (*_SPECTROMETER_PARAMS, *_ANDOR_PARAMS) and any(value <= 0 for value in values):
+    if param in (*_SPECTROMETER_PARAMS, *_ANDOR_PARAMS, *_INGAAS_PARAMS) and any(value <= 0 for value in values):
         raise ValueError(f"{param} requires finite positive values.")
-    if param in (_SPECTROMETER_PARAMS[2], _ANDOR_PARAMS[2]) and any(not value.is_integer() for value in values):
+    if param in (_SPECTROMETER_PARAMS[2], _ANDOR_PARAMS[2], _INGAAS_PARAMS[2]) and any(not value.is_integer() for value in values):
         raise ValueError(f"{param} requires positive integers.")
     return tuple(values)
 
@@ -644,7 +716,7 @@ def _build_plan(
             ctx: dict = {}
             for d in combo:
                 ctx.update(d)
-            final_sequence.append(ctx)
+            final_sequence.append(_resolve_sequential_detector_ctx(ctx))
 
     schedule = _build_acquisition_schedule(
         final_sequence,
@@ -802,6 +874,10 @@ def _loop_group_combinations(
                            for parameter in parameters)
         grouped.append({"id": f"group:{level}", "group": level, "label": label,
                         "parameters": parameters, "contexts": contexts, "positions": positions})
+    if cfg.lf6.station_id == ATTO1000_STATION_ID and len(setup_values.get(_SETUP_PARAM, ())) > 1:
+        # By default the whole plan is measured with one detector, then the
+        # exit switches once. An explicit execution order overrides this.
+        grouped.sort(key=lambda group: _SETUP_PARAM not in group["parameters"])
     return grouped
 
 
@@ -895,6 +971,23 @@ def _normalize_execution_order(
     return normalized
 
 
+def _reject_setup_inside_gate_points(order, by_group) -> None:
+    """attoDRY1000 may switch exits once per gate condition at most, never per point."""
+    if cfg.lf6.station_id != ATTO1000_STATION_ID:
+        return
+    point_level = next((i for i, item in enumerate(order) if item["kind"] == "points"), len(order))
+    for level_i, item in enumerate(order):
+        group = by_group.get(item["id"]) if item["kind"] == "group" else None
+        if group is None or level_i < point_level or _SETUP_PARAM not in group["parameters"]:
+            continue
+        contexts = group["contexts"]
+        if isinstance(contexts, list) and len({_setup_backend(ctx[_SETUP_PARAM]) for ctx in contexts}) > 1:
+            raise ValueError(
+                "The Measurement setup loop cannot be placed inside Gate points: the spectrograph "
+                "exit would switch at every point. Move it outside Gate points (at most one switch "
+                "per gate condition).")
+
+
 def _build_nested_execution_schedule(
     loop_df: pd.DataFrame,
     batch_df: pd.DataFrame,
@@ -922,6 +1015,7 @@ def _build_nested_execution_schedule(
                           _enabled_rows=[row for _, row in enabled_rows])
     order = _normalize_execution_order(execution_order, loop_df, mode, groups=groups)
     by_group = {item["id"]: item for item in groups}
+    _reject_setup_inside_gate_points(order, by_group)
     group_order_by_param: Dict[str, int] = {}
     for order_i, level in enumerate(order):
         if level["kind"] != "group" or level["id"] not in by_group:
@@ -972,9 +1066,12 @@ def _build_nested_execution_schedule(
         repeat_total = 1
         for part in product:
             ctx.update(part.get("ctx", {}))
+        setup = ctx.get(_SETUP_PARAM)
+        ctx = _resolve_sequential_detector_ctx(ctx)
+        for part in product:
             if part.get("group_id"):
                 group_id = str(part["group_id"])
-                group_values[group_id] = dict(part.get("ctx", {}))
+                group_values[group_id] = _resolve_sequential_detector_ctx(dict(part.get("ctx", {})), setup)
                 # Keep the occurrence identity even when a group deliberately
                 # repeats an equal value (for example 0, 90, 0 degrees).  The
                 # value alone is not a logical output stream identity.
@@ -1815,7 +1912,7 @@ def _make_param_combo(current: str) -> QComboBox:
 def _configure_param_combo(combo: QComboBox, current: str) -> None:
     # Andor values are entered in the Andor column; a separate Andor row is
     # only kept when a saved recipe cannot be shown beside its PIXIS row.
-    andor_params = tuple(param for param in _ANDOR_PARAMS if param == current)
+    andor_params = tuple(param for param in (*_ANDOR_PARAMS, *_INGAAS_PARAMS) if param == current)
     with QSignalBlocker(combo):
         combo.clear()
         for parameter in (*LOOP_PARAMS, *andor_params):
@@ -3152,6 +3249,10 @@ class _RunWorker(QObject):
                   for backend in recipes if backend not in paths)
         raise _RunFlowError("acquisition", "Incomplete detector pair. " + ". ".join(failed))
 
+    def _announce_detector(self, recipe) -> None:
+        if len(self._requested_setups) > 1:
+            self.log.emit(f"Detector: {_SETUP_LABELS[recipe[0]]}")
+
     def _prepare_setup(self, recipe) -> None:
         if self._stop.is_set():
             raise _StopRequested()
@@ -3348,6 +3449,8 @@ class _RunWorker(QObject):
                     ])
                 except Exception as exc:
                     raise _RunFlowError('acquisition', str(exc)) from exc
+            if self._setup_sequence and len(self._requested_setups) > 1:
+                self.log.emit(f"Detector exit switches: {_count_setup_switches(self._schedule)}.")
             self.log.emit(
                 f"Resolved run plan: {len(self._schedule)} ordered step(s), "
                 f"{len(self._seq)} loop context(s), "
@@ -3411,6 +3514,7 @@ class _RunWorker(QObject):
                                 self._zero_before_setup_switch()
                             self._prepare_setup(recipe)
                             self._active_recipe = recipe
+                            self._announce_detector(recipe)
                     for param, value in values.items():
                         if self._stop.is_set():
                             raise _StopRequested()
@@ -3505,6 +3609,7 @@ class _RunWorker(QObject):
                                 self._zero_before_setup_switch()
                             self._prepare_setup(recipe)
                             self._active_recipe = recipe
+                            self._announce_detector(recipe)
                     elif self._lf6 and self._lf6.is_connected and (
                         previous_ctx is None
                         or any(previous_ctx.get(key) != ctx.get(key) for key in (
@@ -4234,16 +4339,22 @@ def _same_loop_group(first, second) -> bool:
             and str(first.get("Group", "")).strip() == str(second.get("Group", "")).strip())
 
 
-def _fold_loop_records(records: list[dict]) -> list[dict]:
-    """Show an Andor parameter beside its PIXIS row when both step together."""
+def _active_twin_families() -> tuple:
+    """Detector parameter families the loop table can fold on this station."""
+    return (_INGAAS_TWINS,) if cfg.lf6.station_id == ATTO1000_STATION_ID else (_ANDOR_TWINS,)
+
+
+def _fold_loop_records(records: list[dict], families=None) -> list[dict]:
+    """Show a second detector's parameter beside its PIXIS row when both step together."""
     names = [str(record.get("Parameter", "")) for record in records]
     folded, hidden = {}, set()
-    for parameter, andor_parameter in _ANDOR_TWINS.items():
-        if names.count(parameter) == 1 and names.count(andor_parameter) == 1:
-            base, twin = names.index(parameter), names.index(andor_parameter)
-            if _same_loop_group(records[base], records[twin]):
-                folded[base] = twin
-                hidden.add(twin)
+    for twins in _active_twin_families() if families is None else families:
+        for parameter, andor_parameter in twins.items():
+            if names.count(parameter) == 1 and names.count(andor_parameter) == 1:
+                base, twin = names.index(parameter), names.index(andor_parameter)
+                if base not in folded and _same_loop_group(records[base], records[twin]):
+                    folded[base] = twin
+                    hidden.add(twin)
     rows = []
     for index, record in enumerate(records):
         if index in hidden:
@@ -4251,7 +4362,8 @@ def _fold_loop_records(records: list[dict]) -> list[dict]:
         row = dict(record)
         if index in folded:
             twin = records[folded[index]]
-            row.update(Andor=str(twin.get("Values", "")), _andor_id=twin.get("_run_id"))
+            row.update(Andor=str(twin.get("Values", "")), _andor_id=twin.get("_run_id"),
+                       _twin=str(twin.get("Parameter", "")))
         rows.append(row)
     return rows
 
@@ -4265,13 +4377,18 @@ def _canonical_loop_order(df: pd.DataFrame) -> pd.DataFrame:
     for row in _fold_loop_records(records):
         order.append(row["_position"])
         if "Andor" in row:
-            twin = _ANDOR_TWINS[str(row["Parameter"])]
-            order.append(next(record["_position"] for record in records if str(record.get("Parameter", "")) == twin))
+            order.append(next(record["_position"] for record in records
+                              if str(record.get("Parameter", "")) == row["_twin"]))
     return df.iloc[order].reset_index(drop=True)
 
 
 def _has_andor_column(table: QTableWidget) -> bool:
     return table.columnCount() > _ANDOR_COLUMN
+
+
+def _extra_twins(table: QTableWidget) -> dict:
+    """Twin parameters stored by the table's second value column."""
+    return getattr(table, "_extra_twins", _ANDOR_TWINS)
 
 
 def _populate_loop_table(table: QTableWidget, df: pd.DataFrame) -> None:
@@ -4308,12 +4425,17 @@ def _populate_loop_row(table, row_index, values, row_id=None):
 
 
 def _paired_andor_label(table: QTableWidget) -> str:
-    """Name of the Andor detector an enabled PIXIS + Andor setup row requests."""
+    """Name of the second detector the enabled setup row asks the table to show.
+
+    A PIXIS + Andor setup shows the Andor. On attoDRY1000 a setup row listing
+    both PIXIS and WinSpec shows the InGaAs; they run one after the other.
+    """
     for row in range(table.rowCount()):
         combo, item = table.cellWidget(row, 1), table.item(row, 2)
         if (combo is None or item is None or combo.currentData() != _SETUP_PARAM
                 or not _cell_checked(table.cellWidget(row, 0))):
             continue
+        backends = set()
         for token in item.text().replace(';', ',').split(','):
             try:
                 backend = _setup_backend(token)
@@ -4321,6 +4443,9 @@ def _paired_andor_label(table: QTableWidget) -> str:
                 continue
             if backend in _PAIRED_SETUPS:
                 return _SETUP_LABELS[_PAIRED_SETUPS[backend]]
+            backends.add(backend)
+        if cfg.lf6.station_id == ATTO1000_STATION_ID and {"lightfield", "winspec_ingaas"} <= backends:
+            return "InGaAs"
     return ""
 
 
@@ -4329,6 +4454,14 @@ def _sync_andor_column(table: QTableWidget) -> None:
     if not _has_andor_column(table):
         return
     label = _paired_andor_label(table)
+    sequential = label == "InGaAs"
+    table._extra_twins = _INGAAS_TWINS if sequential else _ANDOR_TWINS
+    table.horizontalHeaderItem(_ANDOR_COLUMN).setToolTip(
+        "Values for the InGaAs detector, measured after the PIXIS.\n"
+        "Leave a cell empty to use the PIXIS value. Uses the row's Group."
+        if sequential else
+        "Values for the Andor detector of a PIXIS + Andor setup.\n"
+        "Shown only while that setup is selected; uses the row's Group.")
     blocked = table.blockSignals(True)
     try:
         for column, text in ((2, "PIXIS" if label else "Values"), (_ANDOR_COLUMN, label or "Andor")):
@@ -4343,6 +4476,7 @@ def _sync_andor_column(table: QTableWidget) -> None:
             if combo is None or item is None:
                 continue
             optical = combo.currentData() in _ANDOR_TWINS
+            empty_tip = _INGAAS_EMPTY_TIP if sequential else ""
             if bool(item.flags() & editable) != optical:
                 item.setFlags(item.flags() | editable if optical else item.flags() & ~editable)
             shared = "" if optical else "—" if combo.currentData() == _SETUP_PARAM else _SHARED_VALUE_TEXT
@@ -4353,7 +4487,9 @@ def _sync_andor_column(table: QTableWidget) -> None:
             elif optical and item.text() in (_SHARED_VALUE_TEXT, "—"):
                 item.setText("")
                 item.setData(Qt.ItemDataRole.ForegroundRole, None)
-                item.setToolTip("")
+                item.setToolTip(empty_tip)
+            elif optical and item.toolTip() in ("", _INGAAS_EMPTY_TIP) and item.toolTip() != empty_tip:
+                item.setToolTip(empty_tip)
     finally:
         table.blockSignals(blocked)
 
@@ -4402,7 +4538,7 @@ def _loop_record_cells(table: QTableWidget, rows=None) -> list[tuple]:
     cells = []
     for r, row in enumerate(_read_loop_table_rows(table) if rows is None else rows):
         cells.append((r, 2))
-        if paired and row["Parameter"] in _ANDOR_TWINS and row["Andor"].strip():
+        if paired and row["Parameter"] in _extra_twins(table) and row["Andor"].strip():
             cells.append((r, _ANDOR_COLUMN))
     return cells
 
@@ -4415,7 +4551,7 @@ def _read_loop_table_raw(table: QTableWidget) -> list[dict]:
         row = rows[r]
         record = {key: row[key] for key in ("Enable", "Parameter", "Values", "Group", "_run_id")}
         if column == _ANDOR_COLUMN:
-            record.update(Parameter=_ANDOR_TWINS[row["Parameter"]], Values=row["Andor"], _run_id=row["_andor_id"])
+            record.update(Parameter=_extra_twins(table)[row["Parameter"]], Values=row["Andor"], _run_id=row["_andor_id"])
         records.append(record)
     return records
 
@@ -6732,7 +6868,7 @@ class PresetsPanel(QWidget):
                     continue
                 andor_item = table.item(int(row_index), _ANDOR_COLUMN) if paired else None
                 if (value_column == 2 and row["Parameter"] in _ANDOR_TWINS
-                        and andor_item is not None and not andor_item.text().strip()):
+                        and _extra_twins(table) is _ANDOR_TWINS and andor_item is not None and not andor_item.text().strip()):
                     message = f"Loop row {row_index + 1}: enter the Andor value."
                     issues.append(message)
                     self._mark_draft_error(andor_item, message)
@@ -8853,6 +8989,7 @@ class PresetsPanel(QWidget):
             f"Applied plan: {len(self._acquisition_schedule)} ordered step(s)\n"
             f"Mode: {mode}\nExecution order: {order_label}\n"
             f"Total voltage settling time: {settle_overhead}"
+            + self._exit_switch_details()
         )
         self._full_sequence_btn.setToolTip(self._applied_plan_details)
         self._execution_order_group.setToolTip(
@@ -8861,6 +8998,13 @@ class PresetsPanel(QWidget):
         self._voltage_timing_bar.setToolTip(
             f"Estimated total voltage settling time for the applied plan: {settle_overhead}."
         )
+
+    def _exit_switch_details(self) -> str:
+        switches = _count_setup_switches(self._acquisition_schedule) if cfg.lf6.station_id == ATTO1000_STATION_ID else 0
+        if not switches:
+            return ""
+        return (f"\nDetector exit switches: {switches} "
+                f"(about {_format_duration(switches * _EXIT_SWITCH_ALLOWANCE_S)} in total)")
 
     def _tree_param_order(self) -> List[str]:
         if hasattr(self, "_loop_src") and not self._loop_src.empty:
@@ -8999,6 +9143,11 @@ class PresetsPanel(QWidget):
             pause("presets", True)
         self._run_time_finalizing = False
         self._run_time_estimate.start(0, self._total_points)
+        if cfg.lf6.station_id == ATTO1000_STATION_ID:
+            boundaries = _exit_switch_boundaries(self._acquisition_schedule)
+            if boundaries:
+                self._run_time_estimate.set_extra_seconds(
+                    lambda done: _exit_switch_allowance_s(boundaries, done))
         self._run_time_timer.start()
         self._refresh_run_time()
         self._run_thread.start()
