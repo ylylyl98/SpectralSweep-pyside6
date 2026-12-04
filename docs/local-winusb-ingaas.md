@@ -23,9 +23,27 @@ or **Connect** for InGaAs to apply its side exit.
 
 Connect both setups first (PIXIS, then InGaAs) so both are online. In
 2D/MegaSweep, choose the **Setup** for each optical condition. In Dual Gate
-and presets, add one **Measurement setup** loop row with comma-separated
-setups (PIXIS, WinSpec), plus per-setup **Center Wavelength (nm)** and
-**Exposure Time (ms)** rows as on other stations.
+and presets, add one **Measurement setup** loop row and set it to
+`PIXIS, WinSpec`. An **InGaAs** column then appears next to the **PIXIS**
+column for **Center Wavelength (nm)**, **Exposure Time (ms)** and
+**Accumulations (EPF)**. The PIXIS column holds the PIXIS values and the
+InGaAs column holds the InGaAs values. An empty InGaAs cell means InGaAs uses
+the same value as PIXIS for that row. All other rows (stage, rotation) are
+shared by both cameras. With only one setup selected the InGaAs column is
+hidden and the table looks as on other stations.
+
+The InGaAs column uses the row's Group, so you can zip Exposure Time with
+Stage Position in one group and keep the setup row in its own group. Putting
+Exposure Time in the same Group as the setup row still works but is no longer
+needed.
+
+By default the whole plan is measured with one camera, then the exit switches
+once and the plan runs again with the other. To switch once per value of an
+outer loop (for example per stage position), set the execution order so the
+Measurement setup group sits inside that loop. Switching at every gate point is
+refused: the setup group must stay outside Gate points. The remaining-time
+display adds a 20 s allowance for each exit switch. The log shows the number of
+exit switches at the start and the active detector at each switch.
 
 Before each detector's block, the scan switches the spectrograph exit itself
 and continues only after LightField reads back the requested exit (Front or
@@ -41,11 +59,19 @@ First live run:
 2. Run a two-point plan with one PIXIS and one InGaAs condition and watch the
    exit change before each block.
 3. After a PIXIS block, confirm the InGaAs detector temperature is at its
-   setpoint before trusting data.
+   setpoint before trusting data. When the temperature gate is on
+   (`locked_at_setpoint`), preparing the InGaAs recipe at the start of the plan
+   (and again at each switch) reads the controller once and stops the plan if
+   the detector is not cold. The manual **Allow warm acquisition** override does
+   not apply here. If no native session is open yet, no reading is available and
+   the per-exposure gate still applies.
 4. Confirm an InGaAs wavelength calibration exists for the grating and centre
    used. Otherwise the pre-scan check stops the plan before any gate voltage is
    written.
 5. Check that the saved files label each spectrum with the right detector.
+6. Time the real exit switch and compare it with the 20 s allowance used in
+   the remaining-time estimate (`EXIT_SWITCH_ALLOWANCE_S` in
+   `app/optical_station.py`). Adjust it if it is far off.
 
 ### Exposure and gain on the bound v9 controller
 
