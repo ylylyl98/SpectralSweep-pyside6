@@ -115,6 +115,19 @@ class CaptureCache:
                 break
         return path
 
+    @staticmethod
+    def _safe_child(parent, name):
+        """Check one entry the OS listed inside an already verified directory.
+
+        The full walk up to the root in _safe costs about a millisecond per path,
+        which made the first inventory of a large cache take many seconds. With
+        the parent verified, only the entry itself can still be a link.
+        """
+        path = parent/name
+        if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()):
+            raise ValueError('Cache path contains a link or junction')
+        return path
+
     @contextmanager
     def _db(self):
         self._safe(self.root)
@@ -183,15 +196,18 @@ class CaptureCache:
                 continue
             self._safe(base)
             for directory, dirs, files in os.walk(base, followlinks=False, onerror=fail):
-                parent = self._safe(directory)
+                # The base was verified above; every directory below it was checked
+                # as a child, before the top-down walk descended into it.
+                parent = Path(directory)
                 for name in dirs:
-                    child = self._safe(parent/name)
+                    child = self._safe_child(parent, name)
                     if name.startswith('frame-') or (base.name == 'captures' and name == 'capture'):
                         frames.add(child)
                 for name in files:
-                    path = self._safe(parent/name)
-                    info = path.stat()
-                    if not stat.S_ISREG(info.st_mode):
+                    path = parent/name
+                    # lstat does not follow a link, so a linked file is not regular.
+                    info = os.lstat(path)
+                    if not stat.S_ISREG(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
                         raise ValueError('Cache inventory encountered a non-file')
                     sizes[path] = max(4096, ((info.st_size+4095)//4096)*4096)
                     if (not parent.name.startswith('frame-') and not name.startswith(('request-', 'validated-frame-'))
