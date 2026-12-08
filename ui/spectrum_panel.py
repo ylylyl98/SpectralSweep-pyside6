@@ -2697,6 +2697,13 @@ class SpectrumPanel(QWidget):
                      'temperature_guard':copy.deepcopy(self._last_acquisition_snapshot.get('temperature_guard'))}
             identity = self._last_acquisition_snapshot['instrument_identity']
             if identity.get('acquisition_backend') == 'winusb_local':
+                if (native and native.get('acquisition_backend') == 'winusb_local'
+                        and self._error_details.toPlainText().startswith('Spectrometer acquire failed: Capture cache limit reached')):
+                    if self._status_lbl.toolTip() == self._error_details.toPlainText():
+                        self._status_lbl.setToolTip('')
+                    self._error_details.clear()
+                    self._error_panel.hide()
+                    set_style_role(self._status_lbl, '')
                 from utils.local_exposure import local_exposure
                 spec = local_exposure(identity)
                 frame.update(acquisition_backend='winusb_local',

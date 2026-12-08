@@ -656,11 +656,13 @@ physical frame freshness.
 If the helper does not exit within 30 seconds, the application reports
 unresolved ownership and retains the process. `active.json` prevents another
 instance from starting a new capture. Inspect its output directory and
-`process.json` to diagnose the retained owner. Do not remove the receipt or
-terminate the helper while ownership is unresolved. Recovery requires checking
-the native process and its cleanup evidence; automatic recovery is not provided
-in this release. Failed disconnect retains the connection object so cleanup can
-be retried; it does not report a successful disconnection.
+`process.json` to diagnose the retained owner. Explicitly connecting Local WinUSB
+after a crash can archive a claim as `active-recovered-<session-id>.json` when the
+recorded app and helper processes have both exited and the matching native
+session has a valid, error-free `closed.json` cleanup receipt. The session's
+capture files and retention state are preserved. Claims without a recorded host
+PID and claims with live processes or uncertain cleanup require manual review.
+Failed disconnect retains the connection object so cleanup can be retried.
 
 ## Validation scope
 
@@ -972,7 +974,9 @@ raw counts and the remaining native file identities before removing only the
 five known files for that frame. It never recursively deletes a frame directory
 or follows a symlink/junction.
 
-Defaults (configurable before connection):
+The cache reads its local policy before each exposure and when checking a Dual
+Gate plan. A policy edit takes effect on the existing detector connection. The
+native helper receives its log rotation size when it starts.
 
 | Setting | Default | Meaning |
 | --- | ---: | --- |
@@ -1000,6 +1004,12 @@ temporarily bring the recent-frame window to 1001 until the next cleanup pass.
 An invalid policy/index, incomplete inventory, insufficient space or exceeded
 threshold prevents a new request. Capacity pressure leaves the existing helper
 idle and normally closable; it does not kill/restart it or resend a capture.
+
+Before a Dual Gate run changes hardware settings, it counts the raw Local
+WinUSB exposures in the applied plan, including repetitions and accumulations.
+It rejects plans that exceed the frame limit even after allowing for potentially
+reclaimable saved frames. File count, disk space and the validity of saved
+exports are still checked during acquisition.
 
 The active native log is never truncated or renamed. The v4 runtime rotates it
 between complete frame requests, as described below. Older successful closed

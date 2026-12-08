@@ -1197,6 +1197,25 @@ def _sweep_point_count(row: Dict[str, Any]) -> int:
     return max(int(row.get("frames", 1) or 1), 1)
 
 
+def _task_point_count(task: Dict[str, Any]) -> int:
+    row = task["row"]
+    return max(int(row.get("repeat", 1) or 1), 1) * _sweep_point_count(row)
+
+
+def _local_winusb_scan_frames(schedule, default_accumulations, setup_sequence, stop_event):
+    """Count physical InGaAs exposures from the applied schedule."""
+    frames = 0
+    for task in schedule:
+        if stop_event.is_set():
+            raise RuntimeError("Capture cache check cancelled")
+        ctx = task["ctx"]
+        if setup_sequence and _setup_backend(ctx[_SETUP_PARAM]) != "winspec_ingaas":
+            continue
+        accumulations = int(ctx.get("Accumulations (EPF)", default_accumulations))
+        frames += _task_point_count(task) * accumulations
+    return frames
+
+
 def _count_total_points(
     final_sequence: Sequence[Dict[str, Any]],
     batch_df: pd.DataFrame,
@@ -1208,9 +1227,7 @@ def _count_total_points(
     total_points = 0
     for task in schedule:
         _check_plan_build_cancelled()
-        row = task["row"]
-        reps = max(int(row.get("repeat", 1) or 1), 1)
-        total_points += reps * _sweep_point_count(row)
+        total_points += _task_point_count(task)
     return max(int(total_points), 0)
 
 
@@ -5557,6 +5574,7 @@ class PresetsPanel(QWidget):
         footer_lay.addWidget(self._run_time_lbl)
 
         self._status_lbl = QLabel("Idle")
+        self._status_lbl.setWordWrap(True)
         set_style_role(self._status_lbl, 'text', tone='muted', size='status')
         footer_lay.addWidget(self._status_lbl)
 
@@ -9050,10 +9068,11 @@ class PresetsPanel(QWidget):
             QMessageBox.warning(self, "Cannot start run", err)
             self._log(err)
             return
+        schedule = self._acquisition_schedule
         requirements = getattr(self, "_plan_readiness_cache", None)
         requested_setups = (requirements[3]
-                            if requirements is not None and requirements[0] is self._acquisition_schedule
-                            else _requested_setups(self._acquisition_schedule))
+                            if requirements is not None and requirements[0] is schedule
+                            else _requested_setups(schedule))
         station_issue = _scan_station_issue(requested_setups, active_backend=getattr(self._lf6, "backend", ""))
         if station_issue:
             QMessageBox.warning(self, "Cannot start run", station_issue)
@@ -9065,16 +9084,27 @@ class PresetsPanel(QWidget):
         from ui.detector_wavelength_advice import confirm_sequence_wavelength
         wavelength_cache = getattr(self, "_plan_wavelength_contexts_cache", None)
         wavelength_contexts = (wavelength_cache[1]
-                               if wavelength_cache is not None and wavelength_cache[0] is self._acquisition_schedule
-                               else (task['ctx'] for task in self._acquisition_schedule))
+                               if wavelength_cache is not None and wavelength_cache[0] is schedule
+                               else (task['ctx'] for task in schedule))
         if not confirm_sequence_wavelength(
                 self, _detector_wavelength_contexts(wavelength_contexts),
                 getattr(self._lf6, 'identity', {}),
                 run_meta.get('spectrometer_defaults', {}).get('Center Wavelength (nm)', cfg.lf6.center_nm)):
             self._log('Run cancelled at detector wavelength reminder.')
             return
-        if not ensure_sensor_readout(self, self._lf6, mode="1d", backends=sorted(_physical_setups(requested_setups)) or None):
+        checked_backends = requested_setups or {getattr(self._lf6, "backend", None)}
+        readout_options = {}
+        if "winspec_ingaas" in checked_backends and local_detector_identity(self._lf6, "winspec_ingaas") is not None:
+            accumulations = run_meta["spectrometer_defaults"]["Accumulations (EPF)"]
+            readout_options["local_winusb_frame_count"] = lambda stop: _local_winusb_scan_frames(
+                schedule, accumulations, bool(requested_setups), stop)
+        if not ensure_sensor_readout(self, self._lf6, mode="1d",
+                                     backends=sorted(_physical_setups(requested_setups)) or None,
+                                     **readout_options):
             self._log("Run cancelled at sensor readout preflight.")
+            return
+        if schedule is not self._acquisition_schedule:
+            self._log("The applied plan changed during preflight. Start Run again.")
             return
         run_meta["sensor_readout_intents"] = deepcopy(getattr(self._lf6, "sensor_readout_intents", {}))
         # Capture only small cached identities and widget values on the GUI
@@ -9107,7 +9137,7 @@ class PresetsPanel(QWidget):
             filename_parts=self._selected_filename_parts(),
             stop_event=self._stop_event,
             preview_event=self._preview_event,
-            acquisition_schedule=self._acquisition_schedule,
+            acquisition_schedule=schedule,
             startup_metadata=startup_metadata,
         )
         self._run_worker.moveToThread(self._run_thread)
@@ -9460,7 +9490,9 @@ class PresetsPanel(QWidget):
             set_style_role(self._status_lbl, 'text', tone='muted')
         else:
             self._run_outcome = "failed"
-            self._status_lbl.setText("Failed")
+            reason = message.strip().removeprefix("Acquisition failed: ").removeprefix("Acquire error: ")
+            lines = reason.splitlines()
+            self._status_lbl.setText(f"Failed · {lines[0]}" if lines else "Failed")
             set_style_role(self._status_lbl, 'text', tone='danger')
         self._tree.update_plan(
             self._final_seq,

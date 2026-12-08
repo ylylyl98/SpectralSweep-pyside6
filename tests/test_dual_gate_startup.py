@@ -11,7 +11,10 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent, QTimer
 from PySide6.QtWidgets import QApplication
 
+from app.devices.winusb_ingaas import LocalWinUSBSetup
+from app.devices.winusb_persistent import PersistentCaptureBridge
 from app.experiment_metadata import ExperimentMetadataService
+from controllers.lf6_controller import LF6Controller, LightFieldLifecycleState
 from tests import test_smu_resilience as smu_fixtures
 from ui import presets_panel as panel
 
@@ -171,6 +174,55 @@ def test_slow_metadata_keeps_gui_live_and_precedes_all_device_io(startup, app, m
     assert startup.widget._run_outcome == "completed"
     assert not startup.widget._run_time_timer.isActive()
     assert not startup.widget._run_time_estimate.snapshot().running
+
+
+def test_local_winusb_full_scan_is_rejected_before_metadata_or_hardware(startup, monkeypatch):
+    widget = startup.widget
+    bridge = PersistentCaptureBridge(state_dir=startup.tmp_path / 'capture-cache')
+    monkeypatch.setattr(bridge, 'preflight', lambda: {})
+    capture = Mock(side_effect=AssertionError('Native capture attempted'))
+    monkeypatch.setattr(bridge, 'capture', capture)
+    local = LocalWinUSBSetup(SimpleNamespace(is_ready=True, is_busy=False), bridge=bridge)
+    check = Mock(wraps=local.require_scan_capacity)
+    monkeypatch.setattr(local, 'require_scan_capacity', check)
+    controller = LF6Controller()
+    worker = controller._worker
+    worker._backend = 'winspec_ingaas'
+    worker._setup, worker._adapter, worker._identity = local, local, local.identity
+    worker._state = LightFieldLifecycleState.READY
+    controller._set_exposure_identities({'winspec_ingaas': local.identity})
+    failures = []
+    metadata = Mock(side_effect=AssertionError('Experiment metadata started'))
+    monkeypatch.setattr(panel, 'ExperimentMetadataService', metadata)
+    monkeypatch.setattr('ui.sensor_readout_preflight._show_error', lambda _widget, message: failures.append(message))
+    monkeypatch.setattr(panel.cfg.lf6, 'accumulations', 4)
+    draft = widget.capture_session_state()
+    rows = [smu_fixtures.SMUResilienceTests._batch_row(frames=2907, Vbg_start=0., Vbg_stop=.01)]
+    draft.update(draft_batch=rows, applied_batch=rows)
+    widget.restore_session_state(draft)
+    widget._lf6 = controller
+    try:
+        widget._on_run()
+        check.assert_called_once_with(11628)
+        assert len(failures) == 1 and '11,628' in failures[0] and '10,000' in failures[0]
+        metadata.assert_not_called()
+        capture.assert_not_called()
+        assert widget._run_thread is None and not startup.commands
+        assert not list(startup.tmp_path.iterdir())
+    finally:
+        widget._lf6 = startup.detector
+        controller.shutdown()
+
+
+def test_local_winusb_frame_count_uses_applied_setups_points_repeats_and_epf():
+    schedule = [
+        {'ctx': {'Measurement setup': 'lightfield', 'Accumulations (EPF)': 30},
+         'row': {'frames': 8, 'repeat': 7}},
+        {'ctx': {'Measurement setup': 'winspec_ingaas', 'Accumulations (EPF)': 4},
+         'row': {'frames': 3, 'repeat': 2}},
+        {'ctx': {'Measurement setup': 'winspec_ingaas'}, 'row': {'frames': 1, 'repeat': 1}, 'nested': True},
+    ]
+    assert panel._local_winusb_scan_frames(schedule, 5, True, threading.Event()) == 29
 
 
 def test_slow_plan_validation_runs_on_worker_and_stop_prevents_metadata_and_io(startup, app, monkeypatch):

@@ -6,6 +6,7 @@ import logging
 from math import floor, isfinite
 import os
 from pathlib import Path
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -25,6 +26,7 @@ from app.devices.winusb_binding import select_release, INSTANCE_ENV
 MANIFEST = Path(__file__).with_name('winusb_persistent_runtime.json')
 TYPE10_CONTROLLER_EEPROM_SHA256 = '1bdd9b473953bd893891dd81607cc61b5eac6e5757f1eaaf994b8467a1bd8376'
 _NATIVE_CANCELLED = 995
+_NATIVE_MAX_SEQUENCE = 999999
 # Transport faults in a row, with no delivered frame between them, that the bridge
 # absorbs by opening a new session. One more latches the fault until reconnection.
 MAX_CONSECUTIVE_SESSION_FAULTS = 3
@@ -49,6 +51,38 @@ def _read(path):
 
 def _save(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False), encoding='utf-8')
+
+
+def _process_exited(pid):
+    """Require definite absence or a signaled process handle for this PID."""
+    if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+        return False
+    if sys.platform != 'win32':
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except (OSError, OverflowError):
+            pass
+        return False
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER: PID absent
+    try:
+        return kernel.WaitForSingleObject(handle, 0) == 0  # WAIT_OBJECT_0
+    finally:
+        kernel.CloseHandle(handle)
 
 
 class NativeSessionFault(RuntimeError):
@@ -173,6 +207,56 @@ class PersistentCaptureBridge:
         if not self._claimed or _read(self._claim).get('session_id') != self._session_id:
             raise RuntimeError('Native session ownership changed; no acquisition allowed')
 
+    def require_scan_capacity(self, raw_frames):
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError('Local WinUSB is busy; wait for the current operation before starting the scan.')
+        try:
+            self._cache.require_scan_capacity(
+                raw_frames, session_id=self._session_id if self._claimed else None)
+        finally:
+            self._lock.release()
+
+    def recover_closed_claim(self):
+        """On explicit connection, archive a previous owner's proven clean claim."""
+        if not self._claim.exists():
+            return False
+        try:
+            claim_path = self._cache._safe(self._claim)
+            claim = _read(claim_path)
+            session_id = claim.get('session_id')
+            host_pid = claim.get('host_pid')
+            if (not isinstance(session_id, str) or str(uuid.UUID(session_id)) != session_id
+                    or claim.get('state') != 'starting' or claim.get('automatic_retry') is not False
+                    or not _process_exited(host_pid)):
+                return False
+            output = Path(claim['output'])
+            if not output.is_absolute() or not self._cache._session_path(output).is_dir():
+                return False
+            process = _read(self._cache._safe(output/'process.json'))
+            closed = _read(self._cache._safe(output/'native/closed.json'))
+            if (process.get('session_id') != session_id or type(process.get('host_pid')) is not int
+                    or process['host_pid'] != host_pid
+                    or process.get('pid') == host_pid or not _process_exited(process.get('pid'))
+                    or closed.get('session_id') != session_id or type(closed.get('protocol')) is not int
+                    or closed['protocol'] != 1 or closed.get('cleanup_verified') is not True
+                    or type(closed.get('error')) is not int or closed['error'] != 0
+                    or type(closed.get('completed_frames')) is not int
+                    or not 0 <= closed['completed_frames'] <= _NATIVE_MAX_SEQUENCE):
+                return False
+            # Other recovery attempts must validate the current claim after this
+            # lock. Normal startup uses exclusive creation and cannot replace it.
+            with self._cache._db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                archive = self._cache._safe(self.state_dir/f'active-recovered-{session_id}.json')
+                if archive.exists() or _read(self._cache._safe(claim_path)) != claim:
+                    return False
+                # Keep the original claim byte-for-byte. The session stays in its
+                # original retention state, with all interrupted captures protected.
+                claim_path.rename(archive)
+        except (KeyError, OSError, RuntimeError, sqlite3.Error, TypeError, ValueError):
+            return False
+        return True
+
     def preflight(self):
         if self._closed or self._fault:
             raise RuntimeError('Local native session ended or failed; disconnect and reconnect explicitly')
@@ -237,7 +321,7 @@ class PersistentCaptureBridge:
         self._output.mkdir(parents=True)
         with self._claim.open('x', encoding='utf-8') as stream:
             json.dump({'session_id': self._session_id, 'output': str(self._output),
-                       'automatic_retry': False, 'state': 'starting'}, stream)
+                       'host_pid': os.getpid(), 'automatic_retry': False, 'state': 'starting'}, stream)
         self._claimed = True
         command = [str(directory/'persistent_ingaas.exe'), '--session', str(directory), str(native.resolve()), self._session_id]
         if self._recipe_protocol:
@@ -258,7 +342,8 @@ class PersistentCaptureBridge:
                 stdout=stdout, stderr=stderr, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                 **launch_options)
         _save(self._output/'process.json', {'pid': self._process.pid, 'command': command,
-              'session_id': self._session_id, 'started_utc': datetime.now(timezone.utc).isoformat(),
+              'session_id': self._session_id, 'host_pid': os.getpid(),
+              'started_utc': datetime.now(timezone.utc).isoformat(),
               'timeout_kill': False, 'automatic_retry': False})
         ready = self._wait_receipt(native/'ready.json')
         if (ready.get('protocol') != 1 or ready.get('session_id') != self._session_id

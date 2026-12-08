@@ -98,6 +98,12 @@ def test_applying_new_plan_clears_previous_run_time(timed_panel):
     assert not panel._run_time_timer.isActive()
 
 
+def test_failed_run_shows_first_line_of_actual_capacity_error(timed_panel):
+    panel, _ = timed_panel
+    panel._on_finished(False, "Acquisition failed: Acquire error: Capture cache limit reached (10,000 frames).\nSave pending data.")
+    assert panel._status_lbl.text() == "Failed · Capture cache limit reached (10,000 frames)."
+
+
 def test_progress_parameter_order_reads_columns_without_filtering_frames(timed_panel):
     panel, _ = timed_panel
 

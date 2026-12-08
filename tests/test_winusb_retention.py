@@ -324,8 +324,12 @@ def test_changed_native_evidence_is_not_deleted_using_an_old_save(tmp_path, monk
     assert (folder/'data82-transport.bin').exists()
 
 
-@pytest.mark.parametrize('budget', ['max_bytes', 'max_files', 'disk_free'])
-def test_all_capacity_limits_protect_unsaved_data(tmp_path, monkeypatch, budget):
+@pytest.mark.parametrize(('budget', 'message'), [
+    ('max_bytes', r'[\d,]+ allocated bytes.*limit 1 byte'),
+    ('max_files', r'[\d,]+ files.*limit 1 file'),
+    ('disk_free', r'0 bytes free.*1,048,576 bytes required'),
+])
+def test_all_capacity_limits_protect_unsaved_data(tmp_path, monkeypatch, budget, message):
     from collections import namedtuple
     settings = {budget: 1} if budget != 'disk_free' else {}
     owner = cache(tmp_path, **settings)
@@ -334,7 +338,7 @@ def test_all_capacity_limits_protect_unsaved_data(tmp_path, monkeypatch, budget)
     if budget == 'disk_free':
         usage = namedtuple('usage', 'total used free')(1000, 1000, 0)
         monkeypatch.setattr(module().shutil, 'disk_usage', lambda path: usage)
-    with pytest.raises(module().CacheCapacityError):
+    with pytest.raises(module().CacheCapacityError, match=message):
         owner.before_capture(current[1])
     assert Path(old['native_capture']['evidence_directory']).exists()
 
@@ -346,6 +350,23 @@ def test_configured_policy_applies_and_invalid_policy_fails_closed(tmp_path):
     assert target.CaptureCache(tmp_path).policy.keep_frames == 20
     (tmp_path/'retention-policy.json').write_text(json.dumps({'max_frames': 1}))
     with pytest.raises(ValueError): target.CaptureCache(tmp_path)
+
+
+def test_scan_capacity_counts_only_resident_saved_candidates_without_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setenv('SPECTRALSWEEP_HISTORY_PATH', str(tmp_path/'history.sqlite'))
+    owner = cache(tmp_path, max_frames=4)
+    old = session(owner)
+    saved = frame(owner, old, 1)
+    save(owner, saved, tmp_path/'exports')
+    close_session(owner, old, 1)
+    current = session(owner, 2)
+    frame(owner, current, 1)
+    assert owner.require_scan_capacity(3, current[1]) is None
+    assert Path(saved['native_capture']['evidence_directory']).exists()
+    old[0].rename(tmp_path/'archive')
+    frame(owner, current, 2)
+    with pytest.raises(module().CacheCapacityError, match='needs 3 raw frames. At most 2'):
+        owner.require_scan_capacity(3, current[1])
 
 
 def test_inventory_failure_cannot_publish_partial_usage_and_allow_next_request(tmp_path, monkeypatch):
@@ -403,7 +424,8 @@ def test_capacity_check_recovers_after_user_archives_historical_cache(tmp_path):
     legacy = owner.root/'sessions/historical/native/frame-000001/raw.bin'
     legacy.parent.mkdir(parents=True); legacy.write_bytes(b'x'*(3*1024*1024))
     (legacy.parent.parent/'frame-000002').mkdir()
-    with pytest.raises(module().CacheCapacityError): owner.before_capture()
+    with pytest.raises(module().CacheCapacityError, match='2 frames.*limit 2 frames'):
+        owner.before_capture()
     legacy.parent.rename(tmp_path/'archived-frame')
     owner.before_capture()
     assert (tmp_path/'archived-frame/raw.bin').exists()

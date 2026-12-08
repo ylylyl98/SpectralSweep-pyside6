@@ -10,6 +10,8 @@ import sys
 import threading
 import time
 import uuid
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -298,6 +300,127 @@ def test_missing_close_proof_retains_shared_owner_receipt(tmp_path, monkeypatch)
     assert processes[0].poll()==0 and (owner.state_dir/'active.json').exists()
 
 
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows PID query semantics')
+@pytest.mark.parametrize('handle,error,wait,exited', [(0, 87, None, True), (0, 5, None, False),
+    (0, 6, None, False), (1, None, 0, True), (1, None, 258, False), (1, None, 0xFFFFFFFF, False)])
+def test_process_exit_query_requires_conclusive_evidence(monkeypatch, handle, error, wait, exited):
+    import ctypes
+
+    target = module()
+    kernel = SimpleNamespace(OpenProcess=Mock(return_value=handle),
+                             WaitForSingleObject=Mock(return_value=wait), CloseHandle=Mock())
+    monkeypatch.setattr(ctypes, 'WinDLL', lambda *args, **kwargs: kernel)
+    monkeypatch.setattr(ctypes, 'get_last_error', lambda: error)
+    assert target._process_exited(123) is exited
+    if handle:
+        kernel.CloseHandle.assert_called_once_with(handle)
+    else:
+        kernel.WaitForSingleObject.assert_not_called()
+
+
+def test_explicit_local_connection_archives_clean_claim_after_crash(tmp_path, monkeypatch):
+    from app.devices.winusb_ingaas import LocalWinUSBSetup
+
+    owner, processes = bridge(tmp_path, monkeypatch)
+    owner.capture(threading.Event())
+    claim = owner._claim.read_bytes()
+    assert json.loads(claim)['host_pid'] == os.getpid()
+    assert module()._read(owner._output/'process.json')['host_pid'] == os.getpid()
+    original_process_exited = module()._process_exited
+    monkeypatch.setattr(module(), '_process_exited', lambda pid: pid == os.getpid() or original_process_exited(pid))
+    replacement = module().PersistentCaptureBridge(runtime_dir=tmp_path, state_dir=owner.state_dir)
+    assert not replacement.recover_closed_claim()
+    processes[0].stdin.close()  # The helper sees EOF when the Python host exits.
+    assert processes[0].wait(10) == 0
+    with pytest.raises(RuntimeError, match='ownership unresolved'):
+        replacement.preflight()
+    assert owner._claim.read_bytes() == claim
+    setup = LocalWinUSBSetup(object(), bridge=replacement)
+    assert setup.bridge is replacement and replacement._process is None
+    assert not owner._claim.exists()
+    assert (owner.state_dir/f'active-recovered-{owner._session_id}.json').read_bytes() == claim
+    assert (owner._output/'validated-frame-000001.json').exists()
+    with owner._cache._db() as db:
+        assert db.execute('SELECT state FROM sessions WHERE session_id=?', (owner._session_id,)).fetchone()['state'] == 'open'
+
+
+def stale_claim(tmp_path):
+    owner = module().PersistentCaptureBridge(state_dir=tmp_path)
+    session = tmp_path/'sessions'/'20261207T150000-a0123456'
+    (session/'native').mkdir(parents=True)
+    claim = dict(session_id=owner._session_id, host_pid=123, state='starting',
+                 automatic_retry=False, output=str(session))
+    process = dict(session_id=owner._session_id, host_pid=123, pid=456)
+    proof = dict(protocol=1, session_id=owner._session_id, cleanup_verified=True, error=0, completed_frames=1)
+    return owner, [(owner._claim, claim), (session/'process.json', process), (session/'native'/'closed.json', proof)]
+
+
+@pytest.mark.parametrize('reason', ['live-host', 'live-helper', 'legacy', 'foreign-session', 'invalid-proof',
+                                    'native-error', 'missing-proof', 'wrong-host', 'invalid-host-type',
+                                    'out-of-range-sequence', 'unmanaged-path'])
+def test_uncertain_claim_is_retained(tmp_path, monkeypatch, reason):
+    owner, records = stale_claim(tmp_path)
+    _, claim = records[0]
+    _, process = records[1]
+    _, proof = records[2]
+    blocked_pid = {'live-host': 123, 'live-helper': 456}.get(reason)
+    monkeypatch.setattr(module(), '_process_exited', lambda pid: pid in (123, 456) and pid != blocked_pid)
+    if reason == 'legacy':
+        claim.pop('host_pid')
+    elif reason == 'foreign-session':
+        proof['session_id'] = str(uuid.uuid4())
+    elif reason == 'invalid-proof':
+        proof['cleanup_verified'] = 1
+    elif reason == 'native-error':
+        proof['error'] = 5
+    elif reason == 'missing-proof':
+        records.pop()
+    elif reason == 'wrong-host':
+        process['host_pid'] = 789
+    elif reason == 'invalid-host-type':
+        process['host_pid'] = 123.0
+    elif reason == 'out-of-range-sequence':
+        proof['completed_frames'] = 1000000
+    elif reason == 'unmanaged-path':
+        claim['output'] = str(tmp_path)
+    for path, value in records:
+        path.write_text(json.dumps(value), encoding='utf-8')
+    assert not owner.recover_closed_claim()
+    assert json.loads(owner._claim.read_bytes()) == claim
+    assert not list(tmp_path.glob('active-recovered-*'))
+
+
+def test_second_recovery_cannot_archive_new_claim(tmp_path, monkeypatch):
+    owner, records = stale_claim(tmp_path)
+    for path, value in records:
+        path.write_text(json.dumps(value), encoding='utf-8')
+    awaiting_lock, new_claim_written = threading.Event(), threading.Event()
+    competing_recovery = []
+
+    def process_exited(pid):
+        if pid == 123 and threading.current_thread() is contender:
+            awaiting_lock.set()
+            assert new_claim_written.wait(3)
+        return pid in (123, 456)
+
+    monkeypatch.setattr(module(), '_process_exited', process_exited)
+    competitor = module().PersistentCaptureBridge(state_dir=tmp_path)
+    contender = threading.Thread(target=lambda: competing_recovery.append(competitor.recover_closed_claim()))
+    contender.start()
+    try:
+        assert awaiting_lock.wait(3)
+        assert owner.recover_closed_claim()
+        new_claim = {**records[0][1], 'session_id': str(uuid.uuid4()), 'host_pid': os.getpid()}
+        with owner._claim.open('x', encoding='utf-8') as handle:
+            json.dump(new_claim, handle)
+    finally:
+        new_claim_written.set()
+        contender.join(3)
+    assert competing_recovery == [False]
+    assert json.loads(owner._claim.read_bytes()) == new_claim
+    assert len(list(tmp_path.glob('active-recovered-*'))) == 1
+
+
 def test_cancel_before_start_opens_no_camera_process(tmp_path, monkeypatch):
     owner, processes=bridge(tmp_path,monkeypatch)
     cancel=threading.Event();cancel.set()
@@ -318,6 +441,27 @@ def test_cache_limit_sends_no_additional_request_and_keeps_session_usable(tmp_pa
     finally:
         owner.close()
     assert not (owner.state_dir/'active.json').exists()
+
+
+def test_connected_bridge_uses_updated_capacity_before_next_exposure(tmp_path, monkeypatch):
+    from app.devices.winusb_retention import CacheCapacityError
+    owner, processes = bridge(tmp_path, monkeypatch)
+    try:
+        owner.capture(threading.Event())
+        config = owner.state_dir/'retention-policy.json'
+        config.write_text('{"keep_frames": 1, "max_frames": 2}')
+        owner.capture(threading.Event())
+        with pytest.raises(CacheCapacityError, match='limit 2 frames'):
+            owner.capture(threading.Event())
+        config.write_text('{')
+        with pytest.raises(CacheCapacityError, match='no new frame started'):
+            owner.capture(threading.Event())
+        assert owner._sequence == 2
+        config.write_text('{"keep_frames": 1, "max_frames": 4}')
+        meta, _ = owner.capture(threading.Event())
+        assert meta['request_sequence'] == 3 and len(processes) == 1
+    finally:
+        owner.close()
 
 
 def test_unreadable_cache_index_sends_no_new_request_and_normal_close_still_works(tmp_path, monkeypatch):

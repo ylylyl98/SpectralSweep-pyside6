@@ -1,11 +1,14 @@
 """Real queued controller + shared GUI policy, with in-memory detector only."""
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from PySide6.QtCore import QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QWidget, QVBoxLayout
 
+from app.devices.winusb_retention import CacheCapacityError
 from controllers.lf6_controller import LF6Controller, LightFieldLifecycleState
 from tests.quick_helpers import quick_application, drain_qt_deletions
 from ui.sensor_readout_preflight import ensure_sensor_readout
@@ -175,6 +178,62 @@ def test_read_only_parked_lightfield_preflight_does_not_route_or_activate(sensor
     assert ensure_sensor_readout(host, controller, backends=['lightfield', 'andor_si'])
     assert worker._backend == 'andor_si' and not failures
     assert setup._sensor_row_binning == 12
+
+
+@pytest.mark.parametrize('outcome', ['fits', 'full', 'cancelled', 'xp'])
+def test_parked_ingaas_capacity_precedes_pixis_readout(sensor, monkeypatch, outcome):
+    controller, setup, host, failures = sensor
+    calls = []
+    parent_thread = threading.get_ident()
+    stop_event = None
+    capacity_started = threading.Event()
+
+    def count(stop):
+        nonlocal stop_event
+        assert threading.get_ident() != parent_thread
+        stop_event = stop
+        return 750
+
+    def capacity(frames):
+        calls.append(('capacity', frames))
+        if outcome == 'full':
+            raise CacheCapacityError('Local WinUSB capture cache cannot hold 750 frames')
+        if outcome == 'cancelled':
+            capacity_started.set()
+            assert stop_event.wait(3), 'GUI did not cancel the queued capacity check'
+
+    read = setup.read_sensor_snapshot
+    monkeypatch.setattr(setup, 'read_sensor_snapshot', lambda: (calls.append('read'), read())[1])
+    local = SimpleNamespace(require_scan_capacity=capacity, close=Mock())
+    identity = {'acquisition_backend': 'winspec_xp' if outcome == 'xp' else 'winusb_local'}
+    controller._worker._parked['winspec_ingaas'] = (local, None, identity, [])
+
+    def cancel_when_checking():
+        if capacity_started.is_set():
+            cancel_timer.stop()
+            controller.abort_acquisition()
+
+    cancel_timer = QTimer(host)
+    if outcome == 'cancelled':
+        cancel_timer.timeout.connect(cancel_when_checking)
+        cancel_timer.start(5)
+    try:
+        accepted = ensure_sensor_readout(host, controller, backends=['lightfield', 'winspec_ingaas'],
+                                         local_winusb_frame_count=count)
+    finally:
+        cancel_timer.stop()
+    assert accepted == (outcome in {'fits', 'xp'})
+    assert controller.backend == 'lightfield'
+    if outcome == 'xp':
+        assert calls[0] == 'read' and stop_event is None
+    else:
+        assert calls[0] == ('capacity', 750)
+    if outcome in {'full', 'cancelled'}:
+        assert calls == [('capacity', 750)] and setup._sensor_row_binning == 4
+    if outcome == 'full':
+        assert failures == ['Local WinUSB capture cache cannot hold 750 frames']
+    else:
+        assert not failures
 
 
 def test_stop_during_spectrum_sensor_query_never_starts_or_calls_sdk_abort(sensor, monkeypatch):

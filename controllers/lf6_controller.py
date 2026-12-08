@@ -170,6 +170,14 @@ class _LF6Worker(QObject):
                 raise RuntimeError('Sensor check cancelled')
             requested = request.get('backends')
             backends = {self._backend} if requested is None else set(requested)
+            frame_count = request.get('local_winusb_frame_count')
+            if (request['action'] == 'read' and frame_count is not None
+                    and 'winspec_ingaas' in backends and 'winspec_ingaas' in self.connected_backends):
+                local_setup, _, local_identity = self._session('winspec_ingaas')
+                if local_identity.get('acquisition_backend') == 'winusb_local':
+                    local_setup.require_scan_capacity(frame_count(stop))
+                if stop.is_set():
+                    raise RuntimeError('Sensor check cancelled')
             snapshots = {}
             staged = {}
             if 'lightfield' in backends:

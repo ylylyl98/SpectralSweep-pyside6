@@ -71,7 +71,10 @@ class LocalWinUSBSetup:
         self.output_route = output_route
         self.optical_profile = cfg.lf6.effective_optical_profile
         self.bridge = bridge or PersistentCaptureBridge()
-        device = (self.bridge.preflight() or {}).get('device', {})  # Read-only PnP and file checks.
+        recover_closed_claim = getattr(self.bridge, 'recover_closed_claim', None)
+        if callable(recover_closed_claim):
+            recover_closed_claim()
+        device = (self.bridge.preflight() or {}).get('device', {})
         self._device_instance = str(device.get('instance') or '').strip().upper()
         self._closed = False
         self._busy = threading.Event()
@@ -141,6 +144,9 @@ class LocalWinUSBSetup:
     def is_busy(self): return self._busy.is_set() or self.bridge.is_busy or bool(self.lightfield.is_busy)
     @property
     def readiness_snapshot(self): return {'ready': self.is_ready, 'busy': self.is_busy}
+
+    def require_scan_capacity(self, raw_frames):
+        self.bridge.require_scan_capacity(raw_frames)
 
     def get_saved_experiments(self): return []
     def invalidate_wavelengths(self): pass

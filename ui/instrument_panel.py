@@ -481,6 +481,7 @@ class _LF6Section(QWidget):
         self._temperature_read_error = ""
         self._background_temperatures = {}
         self._pending_configuration = None
+        self._capture_cache_error_device = None
         self._winspec_readback = None
         self._winspec_readback_time = None
         self._displayed_station = None
@@ -749,6 +750,9 @@ class _LF6Section(QWidget):
         self._ctrl.connected.connect(self._on_connected)
         self._ctrl.disconnected.connect(self._on_disconnected)
         self._ctrl.error.connect(self._on_error)
+        acquisition_readback = getattr(self._ctrl, 'acquisition_settings_readback', None)
+        if acquisition_readback is not None:
+            acquisition_readback.connect(self._on_detector_acquisition_readback)
         read_temperature = getattr(self._ctrl, "read_temperature", None)
         if callable(read_temperature):
             self._temperature_refresh.clicked.connect(self._request_temperature)
@@ -1190,6 +1194,7 @@ class _LF6Section(QWidget):
 
     @Slot(list)
     def _on_connected(self, experiments: list):
+        self._capture_cache_error_device = None
         active = getattr(self._ctrl, "backend", "")
         if self._pending_configuration == 'winspec_ingaas' and active == 'lightfield':
             self._status.setText('LightField connected; connecting InGaAs…')
@@ -1213,26 +1218,8 @@ class _LF6Section(QWidget):
         self._mock_chk.blockSignals(True)
         self._mock_chk.setChecked(str(identity.get('backend', '')).startswith('mock_'))
         self._mock_chk.blockSignals(False)
-        serial = str(identity.get("camera_serial", "")).strip()
         role = str(identity.get("camera_role", "")).strip()
-        detail = ""
-        if identity.get("backend") == "winspec_ingaas":
-            acquisition = {'pvcam': 'PVCAM', 'winusb_local': 'Local WinUSB'}.get(identity.get('acquisition_backend'), 'WinSpec')
-            detail = f" · {acquisition} InGaAs + LightField · Exit: {identity.get('output_route', identity.get('required_output_port', 'unknown'))} · Raw pixel data"
-        elif role in {"si", "ingaas"}:
-            detail = f" · Shamrock + {role.upper()} CCD"
-        if serial:
-            detail += f" · S/N {serial}"
-        model = str(identity.get("camera_model", "")).strip()
-        if model:
-            detail += f" · {model}"
-        self._status.setText(f"Connected{detail}")
-        warnings = identity.get("connection_warnings", [])
-        if isinstance(warnings, list) and warnings:
-            self._status.setToolTip("\n".join(str(item) for item in warnings))
-        else:
-            self._status.setToolTip("")
-        set_style_role(self._status, 'text', tone='success', strong=True)
+        self._show_connected_status(identity)
         self._connect_btn.setEnabled(False)
         self._disconnect_btn.setEnabled(True)
         self._backend.setEnabled(False)
@@ -1271,6 +1258,28 @@ class _LF6Section(QWidget):
             QTimer.singleShot(0, self._refresh_andor_status)
         self._update_connection_actions()
 
+    def _show_connected_status(self, identity):
+        serial = str(identity.get("camera_serial", "")).strip()
+        role = str(identity.get("camera_role", "")).strip()
+        detail = ""
+        if identity.get("backend") == "winspec_ingaas":
+            acquisition = {'pvcam': 'PVCAM', 'winusb_local': 'Local WinUSB'}.get(identity.get('acquisition_backend'), 'WinSpec')
+            detail = f" · {acquisition} InGaAs + LightField · Exit: {identity.get('output_route', identity.get('required_output_port', 'unknown'))} · Raw pixel data"
+        elif role in {"si", "ingaas"}:
+            detail = f" · Shamrock + {role.upper()} CCD"
+        if serial:
+            detail += f" · S/N {serial}"
+        model = str(identity.get("camera_model", "")).strip()
+        if model:
+            detail += f" · {model}"
+        self._status.setText(f"Connected{detail}")
+        warnings = identity.get("connection_warnings", [])
+        if isinstance(warnings, list) and warnings:
+            self._status.setToolTip("\n".join(str(item) for item in warnings))
+        else:
+            self._status.setToolTip("")
+        set_style_role(self._status, 'text', tone='success', strong=True)
+
     def _continue_configuration(self):
         if self._pending_configuration != 'winspec_ingaas':
             return
@@ -1283,6 +1292,7 @@ class _LF6Section(QWidget):
     @Slot()
     def _on_disconnected(self):
         self._pending_configuration = None
+        self._capture_cache_error_device = None
         self._status.setText("Disconnected")
         set_style_role(self._status, 'text', tone='muted', strong=True)
         self._status.setToolTip("")
@@ -1310,7 +1320,13 @@ class _LF6Section(QWidget):
     def _on_error(self, message: str):
         self._pending_configuration = None
         first_line = str(message).splitlines()[0]
-        self._status.setText(f"Error: {first_line[:80]}")
+        self._capture_cache_error_device = None
+        identity = getattr(self._ctrl, 'identity', {}) or {}
+        if (identity.get('acquisition_backend') == 'winusb_local'
+                and first_line.startswith('Spectrometer acquire failed: Capture cache limit reached')):
+            self._capture_cache_error_device = identity.get('device_instance')
+            first_line = first_line.removeprefix('Spectrometer acquire failed: ').partition(';')[0]
+        self._status.setText(f"Error: {first_line}")
         set_style_role(self._status, 'text', tone='danger', strong=True)
         self._status.setToolTip(str(message))
         connected = bool(getattr(self._ctrl, "is_connected", False))
@@ -1321,6 +1337,23 @@ class _LF6Section(QWidget):
         self._andor_refresh.setEnabled(connected and self._real_andor)
         self._andor_apply.setEnabled(connected and self._real_andor)
         self._update_connection_actions()
+
+    @Slot(object)
+    def _on_detector_acquisition_readback(self, data):
+        device = self._capture_cache_error_device
+        if not device or not getattr(self._ctrl, 'is_connected', False):
+            return
+        identity = getattr(self._ctrl, 'identity', {}) or {}
+        if identity.get('acquisition_backend') != 'winusb_local' or identity.get('device_instance') != device:
+            return
+        native = (data or {}).get('winspec_native_capture') or {}
+        if native.get('acquisition_backend') != 'winusb_local':
+            return
+        frames = native.get('frames') or [native]
+        if any(frame.get('device_instance') != device for frame in frames):
+            return
+        self._capture_cache_error_device = None
+        self._show_connected_status(identity)
 
     @Slot(bool)
     def _on_cooler_toggled(self, _on: bool):

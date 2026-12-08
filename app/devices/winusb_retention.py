@@ -4,7 +4,7 @@ Only sessions registered by this release are eligible. Old diagnostic runs are
 counted against the budget but never adopted. Cleanup runs between captures,
 under the bridge's acquisition lock; exports only acknowledge their own frame.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -49,9 +49,11 @@ class CachePolicy:
     @classmethod
     def configured(cls, root):
         path = Path(root)/'retention-policy.json'
-        if not path.exists():
+        try:
+            settings = path.read_text(encoding='utf-8')
+        except FileNotFoundError:
             return cls()
-        return cls(**json.loads(path.read_text(encoding='utf-8')))
+        return cls(**json.loads(settings))
 
 
 def _digest(path):
@@ -93,6 +95,7 @@ class CaptureCache:
     def __init__(self, root=None, *, policy=None):
         self.root = Path(root or default_state_dir()).resolve()
         self.policy = policy or CachePolicy.configured(self.root)
+        self._last_configured_policy = self.policy if policy is None else None
         self._sizes = None
         self._frames = set()
         self._headers = set()
@@ -413,9 +416,63 @@ class CaptureCache:
             db.execute('DELETE FROM frames WHERE id=?', (row['id'],))
             db.execute('DELETE FROM frame_logs WHERE session_id=? AND sequence=?', (row['session_id'], row['sequence']))
 
+    def _capacity_shortfall(self):
+        """Check admission for a frame, its receipts and an orderly close."""
+        frames = len(self._frames)
+        if frames + 1 > self.policy.max_frames:
+            return f'{frames:,} frames + 1 requested, limit {self.policy.max_frames:,} frames'
+        files = len(self._sizes)
+        if files + 16 > self.policy.max_files:
+            return f'{files:,} files + 16 reserved, limit {self.policy.max_files:,} files'
+        reserve = 1024 * 1024
+        allocated = sum(self._sizes.values())
+        if allocated + reserve > self.policy.max_bytes:
+            return f'{allocated:,} allocated bytes + {reserve:,} reserved, limit {self.policy.max_bytes:,} bytes'
+        free = shutil.disk_usage(self.root).free
+        required = self.policy.min_free_bytes + reserve
+        if free < required:
+            return f'{free:,} bytes free on {self.root.anchor}, {required:,} bytes required'
+        return None
+
+    def _refresh_policy(self):
+        if self._last_configured_policy is not None:
+            configured = CachePolicy.configured(self.root)
+            if configured != self._last_configured_policy:
+                self.policy = self._last_configured_policy = configured
+
+    def require_scan_capacity(self, raw_frames, session_id=None):
+        """Reject a scan that cannot fit even if all eligible saved frames are reclaimed."""
+        if type(raw_frames) is not int or raw_frames < 0:
+            raise ValueError('Expected a nonnegative raw frame count')
+        if not raw_frames:
+            return
+        self._owner(session_id)
+        self._refresh_policy()
+        self._inventory(force=True)
+        slots = self.policy.max_frames - len(self._frames)
+        if raw_frames <= slots:
+            return
+        index = self._safe(self.root/'retention.sqlite3')
+        if index.exists():
+            with closing(sqlite3.connect(index.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+                candidates = db.execute(
+                    'SELECT s.path, f.sequence FROM frames f JOIN sessions s USING(session_id) '
+                    'WHERE f.output IS NOT NULL AND (s.state = ? OR (s.state = ? AND s.session_id = ?))',
+                    ('closed', 'open', session_id))
+                for path, sequence in candidates:
+                    # An archived session can still have rows in the index.
+                    if Path(path)/'native'/f'frame-{sequence:06d}' in self._frames:
+                        slots += 1
+                        if raw_frames <= slots:
+                            return
+        raise CacheCapacityError(
+            f'Local InGaAs scan needs {raw_frames:,} raw frames. At most {max(0, slots):,} slots are available '
+            f'under the {self.policy.max_frames:,}-frame limit. Archive closed sessions or increase the cache quota.')
+
     def before_capture(self, session_id=None, *, defer_cleanup=False):
         """Reclaim one batch, then gate the next request without touching hardware."""
         self._owner(session_id)
+        self._refresh_policy()
         self._inventory()
         with self._db() as db:
             rotating = self._logs.sync(db, session_id) if session_id else False
@@ -429,24 +486,24 @@ class CaptureCache:
             path = self._safe(Path(current['path'])/'native/session.jsonl')
             if path.exists() and path.stat().st_size >= self.policy.max_session_log_bytes:
                 raise CacheCapacityError('Capture cache session log limit reached; save data, disconnect and reconnect explicitly')
-        # Reserve space for one frame plus request, receipts, log and orderly close.
-        reserve = 1024 * 1024
-        def full():
-            return (len(self._frames)+1 > self.policy.max_frames or len(self._sizes)+16 > self.policy.max_files
-                or sum(self._sizes.values())+reserve > self.policy.max_bytes
-                or shutil.disk_usage(self.root).free < self.policy.min_free_bytes+reserve)
-        if full() and defer_cleanup:
+        if not self._capacity_shortfall():
+            return
+        if defer_cleanup:
             # Capacity is always checked before C. A newly saved frame may be
             # the only eligible space, so reclaim now rather than over-admit.
             self.cleanup(session_id)
             self._measure(self.root/'retention.sqlite3')
-        if full():
-            # A user may have archived protected historical data while idle.
-            # Re-scan only under pressure, never on every native request.
-            self._inventory(force=True)
-            self._measure(self.root/'retention.sqlite3')
-        if full():
-            raise CacheCapacityError('Capture cache limit reached; save pending data or archive retained evidence before acquiring again')
+            if not self._capacity_shortfall():
+                return
+        # A user may have archived protected historical data while idle.
+        # Re-scan only under pressure, never on every native request.
+        self._inventory(force=True)
+        self._measure(self.root/'retention.sqlite3')
+        shortfall = self._capacity_shortfall()
+        if shortfall:
+            raise CacheCapacityError(
+                f'Capture cache limit reached ({shortfall}).\nSave pending data, archive closed sessions '
+                'outside the capture cache, or free disk space before acquiring again.')
 
     def cleanup(self, session_id=None):
         self._owner(session_id)

@@ -1,6 +1,7 @@
 import csv
 import json
 import os
+import threading
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -292,6 +293,79 @@ def test_winspec_temperature_report_attached_to_exact_frame():
     panel._on_spectrum_ready(np.arange(1, 513), np.ones(512))
     assert 'temperature_guard' not in panel._last_acquisition_snapshot
     panel.close()
+
+
+@pytest.mark.parametrize('accumulations', [1, 2])
+def test_sidebar_clears_cache_error_after_same_local_detector_succeeds(monkeypatch, accumulations):
+    from controllers.lf6_controller import LightFieldLifecycleState
+
+    monkeypatch.setattr(cfg, 'lf6', AppConfig().lf6)
+    controller = LF6Controller()
+    panel = _LF6Section(controller)
+    try:
+        controller._worker._backend = 'winspec_ingaas'
+        controller._worker._identity = {
+            'backend': 'winspec_ingaas', 'acquisition_backend': 'winusb_local',
+            'device_instance': 'local-detector', 'connection_warnings': ['Temperature status unavailable'],
+        }
+        controller._worker._adapter = Mock()
+        controller._worker._state = LightFieldLifecycleState.READY
+        controller.connected.emit([])
+        connected_label = panel._status.text()
+        connected_tip = panel._status.toolTip()
+
+        def publish_native_success(device_instance):
+            frame = {'acquisition_backend': 'winusb_local', 'device_instance': device_instance}
+            native = frame if accumulations == 1 else {
+                'acquisition_backend': 'winusb_local', 'frames': [frame.copy() for _ in range(accumulations)],
+            }
+            controller._on_acquisition_result(threading.Event(), {
+                'spectrum': (np.arange(1, 513), np.ones(512)),
+                'readback': {'winspec_native_capture': native},
+            })
+
+        reason = 'Capture cache limit reached (10,010 frames + 1 requested, limit 10,000 frames).'
+        cache_error = f'Spectrometer acquire failed: {reason}\nSave pending data or archive closed sessions.'
+        controller.error.emit(cache_error)
+        assert panel._status.text() == f'Error: {reason}'
+        assert panel._status.property('spectralTone') == 'danger'
+        assert panel._status.toolTip() == cache_error
+        controller.acquisition_settings_readback.emit({'exposure_ms': 100})
+        publish_native_success('another-detector')
+        assert panel._status.toolTip() == cache_error
+
+        publish_native_success('local-detector')
+        assert panel._status.text() == connected_label
+        assert panel._status.toolTip() == connected_tip
+        assert panel._status.property('spectralTone') == 'success'
+
+        controller.error.emit(cache_error)
+        controller.error.emit('Spectrometer acquire failed: another acquisition error')
+        publish_native_success('local-detector')
+        assert panel._status.property('spectralTone') == 'danger'
+        assert panel._status.toolTip().endswith('another acquisition error')
+    finally:
+        panel._status_refresh_timer.stop()
+        panel.close()
+        controller.shutdown()
+
+
+def test_detector_connection_error_shows_the_full_reason(monkeypatch):
+    monkeypatch.setattr(cfg, 'lf6', AppConfig().lf6)
+    monkeypatch.setattr(cfg, 'save', Mock())
+    controller = LF6Controller()
+    panel = _LF6Section(controller)
+    try:
+        reason = ('Winspec Ingaas connect failed: Native ownership unresolved: '
+                  'D:/Instrument control/SpectralSweep/.runtime/winusb-ingaas/active.json')
+        detail = reason + '\nTraceback (most recent call last):'
+        controller.error.emit(detail)
+        assert panel._status.text() == f'Error: {reason}'
+        assert panel._status.toolTip() == detail
+    finally:
+        panel._status_refresh_timer.stop()
+        panel.close()
+        controller.shutdown()
 
 
 @pytest.mark.parametrize(('backend', 'device_label'), [

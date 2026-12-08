@@ -173,6 +173,15 @@ class SpectrumPanelControlTests(unittest.TestCase):
         assert active.is_set() and len(controller.preview_events) == 1
         assert 'capture cache limit' in panel._status_lbl.text()
         assert panel._last_data[0] == 52. and panel._save_btn.isEnabled()
+        assert not panel._error_panel.isHidden()
+        panel._acquire_btn.click()
+        controller.settings_applied.emit()
+        panel._on_acquisition_readback({
+            'winspec_frame_context': {}, 'winspec_native_capture': {'acquisition_backend': 'winusb_local'},
+        })
+        controller.spectrum_ready.emit(np.arange(1, 513.), np.full(512, 53.))
+        assert panel._last_data[0] == 53. and panel._error_panel.isHidden()
+        assert not panel._status_lbl.toolTip() and panel._status_lbl.property('spectralTone') != 'danger'
         controller.local_preview_supported = False
         controller.connected.emit([])
         assert not panel._run_1d_btn.isEnabled() and panel._acquire_btn.isEnabled()

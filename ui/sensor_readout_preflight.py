@@ -24,9 +24,13 @@ class _RequestDialog(QDialog):
         self.setWindowTitle('Sensor readout preflight')
         self.setWindowModality(Qt.WindowModality.WindowModal)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(
-            'Reading current sensor settings…' if request['action'] == 'read'
-            else 'Applying and verifying sensor settings…', self))
+        if request.get('local_winusb_frame_count') is not None:
+            progress_text = 'Checking Local WinUSB capture capacity and sensor settings…'
+        elif request['action'] == 'read':
+            progress_text = 'Reading current sensor settings…'
+        else:
+            progress_text = 'Applying and verifying sensor settings…'
+        layout.addWidget(QLabel(progress_text, self))
         progress = QProgressBar(self)
         progress.setRange(0, 0)
         layout.addWidget(progress)
@@ -70,7 +74,8 @@ class _RequestDialog(QDialog):
             self.finish(self.request)
 
 
-def _request(parent, controller, *, action, mode, backends, intents=None, session_id=None):
+def _request(parent, controller, *, action, mode, backends, intents=None, session_id=None,
+             local_winusb_frame_count=None):
     request = {'action': action, 'mode': mode, 'cancel_event': threading.Event()}
     if backends is not None:
         request['backends'] = list(backends)
@@ -78,6 +83,8 @@ def _request(parent, controller, *, action, mode, backends, intents=None, sessio
         request['intents'] = intents
     if session_id is not None:
         request['session_id'] = session_id
+    if local_winusb_frame_count is not None:
+        request['local_winusb_frame_count'] = local_winusb_frame_count
     dialog = _RequestDialog(parent, controller, request)
     signal = controller.sensor_preflight_finished
     signal.connect(dialog.finish)
@@ -262,7 +269,7 @@ def _show_error(parent, message):
     QMessageBox.critical(parent, 'Sensor readout preflight failed', str(message))
 
 
-def ensure_sensor_readout(parent, controller, *, mode='1d', backends=None):
+def ensure_sensor_readout(parent, controller, *, mode='1d', backends=None, local_winusb_frame_count=None):
     """Choose and verify readout once at a measurement boundary, before any run.
 
     Legacy controllers without the preflight API retain their existing route.
@@ -282,7 +289,8 @@ def ensure_sensor_readout(parent, controller, *, mode='1d', backends=None):
         if mode not in {'1d', '2d'}:
             raise ValueError(f'Unsupported sensor readout mode: {mode}')
         _summary_label(parent)
-        read = _request(parent, controller, action='read', mode=mode, backends=backends)
+        read = _request(parent, controller, action='read', mode=mode, backends=backends,
+                        local_winusb_frame_count=local_winusb_frame_count)
         if read is None or parent._sensor_preflight_cancelled:
             return False
         if read.get('error'):
