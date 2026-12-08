@@ -22,11 +22,11 @@ QWidget#MegaSweepSettings QGroupBox[compactCard="true"] {
 QWidget#MegaSweepSettings QGroupBox[compactCard="true"]::title {
     subcontrol-origin: padding; subcontrol-position: top left; top: 3px; left: 0px;
 }
-QGroupBox[detectorRecipeCard="true"] {
+QGroupBox[detectorRecipeCard="true"], QGroupBox[spatialCard="true"] {
     background: palette(base); border: 1px solid palette(mid);
     border-radius: 6px; margin: 0px; padding: 19px 3px 2px; font-weight: 600;
 }
-QGroupBox[detectorRecipeCard="true"]::title {
+QGroupBox[detectorRecipeCard="true"]::title, QGroupBox[spatialCard="true"]::title {
     subcontrol-origin: padding; subcontrol-position: top left; left: 8px; top: 2px;
 }
 /* MCD settings keep a common inset across editable and collapsible sections. */
@@ -94,3 +94,6 @@ QMenu, QMenuBar { background: palette(base); color: palette(text); }
 QMenu::item:selected, QMenuBar::item:selected { background: palette(highlight); color: palette(highlighted-text); }
 QStatusBar { border-top: 1px solid palette(midlight); background: palette(alternate-base); padding: 2px 6px; }
 QToolTip { background: palette(tool-tip-base); color: palette(tool-tip-text); border: 1px solid palette(mid); padding: 5px; }
+/* Spatial Map groups are framed so each kind of setting is easy to find. */
+QGroupBox[spatialCard="true"] { margin: 0px 0px 6px 0px; padding: 26px 8px 8px 8px; }
+QGroupBox[spatialCard="true"]::title { left: 10px; top: 6px; }

@@ -62,7 +62,7 @@ _SPECTRUM_OWNERSHIP_ERROR = "Spectrum controls are unavailable while another mea
 _CAPTURE_RECOVERY_ERROR = ("LightField acquisition stalled; the connection is reserved. "
                            "Wait for the hardware call to return, then disconnect and reconnect LightField.")
 _PAIRED_BUSY_ERROR = "Wait for paired spectrum acquisition to finish before using either detector."
-_PAIRED_MEASUREMENT_OWNERS = {None, "spectrum", "presets", "mcd", "bfp", "megasweep", "power_sweep"}
+_PAIRED_MEASUREMENT_OWNERS = {None, "spectrum", "presets", "mcd", "bfp", "megasweep", "power_sweep", "spatial_map"}
 
 
 def _station_detector_error(backend: str, use_mock: bool) -> Optional[str]:

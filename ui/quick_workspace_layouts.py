@@ -765,7 +765,7 @@ def _hide_global_sample_field(panel, page_id):
     if not panel.property("quickGlobalSample"):
         return
     attribute = {"dual_gate": "_sample_edit", "mega_sweep": "_sample_edit",
-                 "power_sweep": "_devid_edit", "bfp": "_dev_edit",
+                 "power_sweep": "_devid_edit", "spatial_map": "_devid_edit", "bfp": "_dev_edit",
                  "mcd": "_sample_id", "mcd2100": "_sample_id"}.get(page_id)
     editor = getattr(panel, attribute, None) if attribute else None
     if not isinstance(editor, QWidget):
