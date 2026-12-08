@@ -636,6 +636,9 @@ class QuickWorkbench(QObject):
             ("mcd2100", window._mcd2100, "MCD 2100", {"run": "start_btn", "stop": "stop_btn", "prepare": "prepare_magnet_btn"}),
             ("bfp", window._bfp, "BFP acquisition", {"acquire": "_acquire_btn"}),
         )
+        spatial_map = getattr(window, "_spatial_map", None)
+        if spatial_map is not None:
+            specs += (("spatial_map", spatial_map, "Spatial Map", {"run": "_run_btn", "stop": "_stop_btn"}),)
         for page_id, panel, title, mapping in specs:
             status = (getattr(panel, "_mode_notice", None) if page_id == "mcd"
                       else getattr(panel, "status", None) if page_id == "mcd2100" else None)
@@ -782,6 +785,8 @@ class QuickWorkbench(QObject):
             busy = thread_busy
             if item.pageId == "power_sweep":
                 busy = busy or window._power_sweep_running
+            elif item.pageId == "spatial_map":
+                busy = busy or bool(getattr(window, "_spatial_map_running", False))
             elif item.pageId in {"mcd", "mcd2100"}:
                 busy = busy or window._active_mcd_panel is panel or bool(getattr(panel, "_interlock_held", False))
             elif item.pageId == "spectrum":

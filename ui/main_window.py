@@ -49,6 +49,7 @@ from controllers.rotation_controller import RotationController
 from controllers.stage_controller    import StageController
 from controllers.esp32_stage_controller import ESP32StageController
 from controllers.pm100d_controller   import PM100DController
+from controllers.xy_scanner_controller import XYScannerController
 from controllers.mff101_controller import MFF101Controller
 from controllers.magnet_controller   import MagnetController
 
@@ -58,6 +59,7 @@ from ui.spectrum_panel   import SpectrumPanel
 from ui.presets_panel    import PresetsPanel
 from ui.megasweep_panel  import MegaSweepPanel
 from ui.power_sweep_panel import PowerSweepPanel
+from ui.spatial_map_panel import SpatialMapPanel
 from ui.bfp_panel_integrated import BFPPanel
 from ui.mcd_panel import MCDPanel
 from ui.mcd2100_panel import MCD2100Panel
@@ -233,6 +235,7 @@ class MainWindow(QMainWindow):
         self._stg  = StageController(parent=self)
         self._imaging_stg = ESP32StageController(parent=self)
         self._pm   = PM100DController(parent=self)
+        self._xy_scanner = XYScannerController(parent=self)
         self._mff101 = MFF101Controller(parent=self)
         self._lf6.set_flipper_controller(self._mff101)
         self._magnet = MagnetController(parent=self)
@@ -315,6 +318,12 @@ class MainWindow(QMainWindow):
         self._power_sweep.busy_changed.connect(self._on_power_sweep_state_changed)
         self._tabs.addTab(self._power_sweep, "Motion Sweep")
 
+        # Spatial Map (XY scanner owned by the DAQ XY Control app)
+        self._spatial_map = SpatialMapPanel(lf6_ctrl=self._lf6, scanner_ctrl=self._xy_scanner,
+                                           smu_ctrl=self._smu)
+        self._spatial_map.busy_changed.connect(self._on_spatial_map_state_changed)
+        self._tabs.addTab(self._spatial_map, "Spatial Map")
+
         # Continuous magnetic circular dichroism
         self._mcd = MCDPanel(
             magnet_ctrl=self._magnet,
@@ -340,6 +349,7 @@ class MainWindow(QMainWindow):
         self._tabs.addTab(self._mcd2100, "MCD 2100")
         self._active_mcd_panel = None
         self._power_sweep_running = False
+        self._spatial_map_running = False
 
         # BFP
         self._bfp = BFPPanel(lf6_ctrl=self._lf6)
@@ -368,6 +378,7 @@ class MainWindow(QMainWindow):
             "dual_gate": self._presets,
             "mega_sweep": self._mega,
             "power_sweep": self._power_sweep,
+            "spatial_map": self._spatial_map,
             "mcd": self._mcd,
             "mcd2100": self._mcd2100,
             "bfp": self._bfp,
@@ -378,6 +389,7 @@ class MainWindow(QMainWindow):
             self._presets: "dual_gate",
             self._mega: "mega_sweep",
             self._power_sweep: "power_sweep",
+            self._spatial_map: "spatial_map",
             self._mcd: "mcd",
             self._mcd2100: "mcd2100",
             self._bfp: "bfp",
@@ -811,6 +823,7 @@ class MainWindow(QMainWindow):
             self._presets: self._presets._sample_edit,
             self._mega: self._mega._sample_edit,
             self._power_sweep: self._power_sweep._devid_edit,
+            self._spatial_map: self._spatial_map._devid_edit,
             self._bfp: self._bfp._dev_edit,
             self._mcd: self._mcd._sample_id,
             self._mcd2100: self._mcd2100._sample_id,
@@ -1553,6 +1566,8 @@ class MainWindow(QMainWindow):
     def _acquisition_active(self) -> bool:
         if getattr(self, "_power_sweep_running", False) or getattr(self, "_active_mcd_panel", None) is not None:
             return True
+        if getattr(self, "_spatial_map_running", False):
+            return True
         for panel, thread_attrs in (
             (getattr(self, "_presets", None), ("_run_thread",)),
             (getattr(self, "_mega", None), ("_thread",)),
@@ -1730,6 +1745,28 @@ class MainWindow(QMainWindow):
         else:
             self._status.showMessage("MCD finished — instrument controls unlocked")
 
+    def _on_spatial_map_state_changed(self, running: bool) -> None:
+        """Reserve the spectrometer and lock other pages while a spatial map runs."""
+        self._spatial_map_running = bool(running)
+        pause = getattr(getattr(self, "_lf6", None), "set_temperature_monitor_paused", None)
+        if callable(pause):
+            pause("spatial_map", bool(running))
+        self._inst_panel.setEnabled(not running)
+        pm_busy_setter = getattr(self._inst_panel, "set_external_busy", None)
+        if callable(pm_busy_setter):
+            pm_busy_setter(bool(running))
+        for index in range(self._tabs.count()):
+            self._tabs.setTabEnabled(index, (not running) or self._tabs.widget(index) is self._spatial_map)
+        for panel in (self._mcd, self._mcd2100):
+            setter = getattr(panel, "set_externally_busy", None)
+            if callable(setter):
+                setter(bool(running))
+        if running:
+            self._tabs.setCurrentWidget(self._spatial_map)
+            self._status.showMessage("Spatial map running — instrument controls locked")
+        else:
+            self._status.showMessage("Spatial map finished — instrument controls unlocked")
+
     def _on_power_sweep_state_changed(self, running: bool) -> None:
         """Reserve shared instruments while the motion sweep owns hardware."""
         self._power_sweep_running = bool(running)
@@ -1816,6 +1853,15 @@ class MainWindow(QMainWindow):
         spectrum = getattr(self, "_spectrum", None)
         if spectrum is not None and not spectrum.commit_reference_edits():
             self._status.showMessage(spectrum._status_lbl.text(), 8000)
+            event.ignore()
+            return
+        try:
+            if not self._spatial_map.shutdown():
+                QMessageBox.critical(self, "Spatial map is still stopping", "The spatial map worker did not stop within 30 seconds.")
+                event.ignore()
+                return
+        except Exception as exc:
+            QMessageBox.critical(self, "Unable to stop spatial map safely", str(exc))
             event.ignore()
             return
         try:
@@ -1919,6 +1965,7 @@ class MainWindow(QMainWindow):
             self._rot,
             self._stg,
             self._pm,
+            self._xy_scanner,
         ):
             try:
                 ctrl.shutdown()

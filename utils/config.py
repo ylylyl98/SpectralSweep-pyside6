@@ -284,6 +284,18 @@ class StageConfig:
 
 
 @dataclass
+class XYScannerConfig:
+    """Connection to the DAQ XY Control app that owns the XY scanner outputs."""
+
+    host: str = "127.0.0.1"
+    port: int = 8765
+    use_mock: bool = False
+    # Optional display/record scaling; 0 means "not calibrated, volts only".
+    um_per_volt_x: float = 0.0
+    um_per_volt_y: float = 0.0
+
+
+@dataclass
 class ImagingStageConfig:
     """USB ESP32 sample-imaging stage preferences.
 
@@ -488,6 +500,7 @@ class AppConfig:
     rotation: RotationConfig = field(default_factory=RotationConfig)
     stage: StageConfig = field(default_factory=StageConfig)
     imaging_stage: ImagingStageConfig = field(default_factory=ImagingStageConfig)
+    xy_scanner: XYScannerConfig = field(default_factory=XYScannerConfig)
     magnet: MagnetConfig = field(default_factory=MagnetConfig)
     attodry2100: AttoDRY2100Config = field(default_factory=AttoDRY2100Config)
     mcd: MCDConfig = field(default_factory=MCDConfig)
@@ -601,6 +614,7 @@ class AppConfig:
             _update_dataclass(self.rotation.rot2, rotation_data["rot2"])
         _update_dataclass(self.stage,    data.get("stage", {}))
         _update_dataclass(self.imaging_stage, data.get("imaging_stage", {}))
+        _update_dataclass(self.xy_scanner, data.get("xy_scanner", {}))
         _update_dataclass(self.mff101, data.get("mff101", {}))
         _update_dataclass(self.magnet,   data.get("magnet", {}))
         # Accept the names used by early 2100 prototypes as well as the

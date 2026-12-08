@@ -31,7 +31,7 @@ SCALAR_TYPES = (QDoubleSpinBox, QSpinBox, QLineEdit, QComboBox, QCheckBox,
                 QRadioButton, QPushButton, QToolButton, QLabel)
 CONTAINER_TYPES = (QWidget, QGroupBox, CompactRow, DisclosureSection)
 CUSTOM_CONTAINER_TYPES = {("ui.presets_panel", "_MeasurementModeSelector")}
-PAGE_IDS = {"spectrum", "settings", "bfp", "mega_sweep", "power_sweep", "mcd", "mcd2100", "instruments", "dual_gate", "calibration"}
+PAGE_IDS = {"spectrum", "settings", "bfp", "mega_sweep", "power_sweep", "spatial_map", "mcd", "mcd2100", "instruments", "dual_gate", "calibration"}
 LAYOUT_TYPES = (QBoxLayout, QFormLayout, QGridLayout)
 LOG_PREVIEW_BLOCKS = 100
 # Qt document positions count UTF-16 code units: bound the copied text to 16 KiB.
