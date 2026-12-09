@@ -155,6 +155,9 @@ def workflow_panel(kind):
         return {"skipped": []}
 
     panel._run_btn.clicked.connect(start)
+    if kind == "power_sweep":
+        panel._continue_btn = button("Continue")
+        panel._continue_btn.clicked.connect(start)
     panel._acquire_btn.clicked.connect(start)
     panel._stop_btn.clicked.connect(stop)
     panel.apply_saved_experiment_settings = load
@@ -1139,6 +1142,17 @@ def test_spectrum_apply_holds_resource_until_settings_acknowledgement(workbench)
     shell.refresh()
     assert not shell.runtime.workflow("spectrum").pending
     assert shell.runtime.workflow("dual_gate").canStart
+
+
+def test_motion_continue_uses_run_admission(workbench):
+    shell, window = workbench
+    commands = shell._commands["power_sweep"].adapter
+    commands.refresh()
+    assert commands.presenter.invoke("continue")
+    assert window._power_sweep.starts == 1
+    assert not shell.runtime.workflow("spectrum").canStart
+    commands.refresh()
+    assert not commands.presenter.invoke("continue")
 
 
 def test_spectrum_stop_does_not_release_native_cleanup_ownership(workbench):

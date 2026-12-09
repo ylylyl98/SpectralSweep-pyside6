@@ -170,7 +170,7 @@ class LightFieldRecorder:
         self._run = weakref.ref(run)
         self.capture_policy = capture_policy
         self._settings = {}
-        self._index = 0
+        self._index = int(getattr(run, "metadata", {}).get("acquisitions", {}).get("count", 0))
         self._last_completed_id = None
         self._last_frame_observation = None
         self.context = {}

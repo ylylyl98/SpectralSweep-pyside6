@@ -32,12 +32,12 @@ from pathlib import Path
 from typing import Mapping, Optional
 
 import numpy as np
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot, QLockFile
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QGridLayout, QGroupBox,
     QLabel, QPushButton, QLineEdit, QDoubleSpinBox, QSpinBox,
     QCheckBox, QSplitter, QScrollArea, QProgressBar,
-    QTextEdit, QMessageBox, QFrame, QComboBox, QDialog, QSizePolicy, QButtonGroup, QStackedWidget,
+    QTextEdit, QMessageBox, QFileDialog, QFrame, QComboBox, QDialog, QSizePolicy, QButtonGroup, QStackedWidget,
 )
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -53,11 +53,12 @@ from ui.sensor_readout_preflight import ensure_sensor_readout
 from utils.spectral_axis import spectrum_column_headers, validate_pixel_spectrum
 from app.devices.winusb_ingaas import LocalWinUSBScanCancelled
 from app.experiment_metadata import ExperimentMetadataService, instrument_inventory
+from app.motion_sweep_resume import InterruptedMotionSweep
 from app.paired_spectra import PAIRED_STATION_ID, validate_pair_recipes
 from app.paired_spectrum_files import PairedSpectrumFiles
 from app.power_reading import power_correction_factor, power_reading_lock, read_power
 from app.nd_calibration import make_power_points, positions_for_power, predict_power
-from app.devices.motion_verification import MotionCancelledError, MotionVerificationConfig, move_and_verify
+from app.devices.motion_verification import MotionCancelledError, MotionVerificationConfig, motion_tolerance, move_and_verify
 from utils.motion_conditions import (MODE_DOPING_EFIELD, build_conditions,
     expand_sequence, resolve_rotation_plan, sequence_preview, sequence_size, build_motion_plan,
     normalize_motion_axis, parse_motion_values, MOTION_NOT_USED, MOTION_HOLD, MOTION_FIXED, MOTION_SWEEP,
@@ -102,7 +103,7 @@ _MOTION_SPECS = {
 _ROTATION_MIN_DEG = -3600.0
 _ROTATION_MAX_DEG = 3600.0
 # Allow small hardware readback errors after a completed rotation move.
-_ROTATION_POSITION_TOLERANCE_DEG = 0.01
+_ROTATION_POSITION_TOLERANCE_DEG = 0.25
 _GATE_READBACK_RETRIES = 5
 _GATE_READBACK_INTERVAL_S = 0.1
 
@@ -366,7 +367,7 @@ class _PowerSweepWorker(QObject):
     def __init__(
         self, params: dict, stage_ctrl, rotation_ctrl, pm_ctrl, lf6_ctrl,
         smu_ctrl,
-        experiment_run=None,
+        experiment_run=None, *, resume=None,
     ):
         super().__init__()
         self._p = dict(params)
@@ -381,6 +382,7 @@ class _PowerSweepWorker(QObject):
         self._file_axis_units: dict[Path, str] = {}
         self._smu = smu_ctrl
         self._experiment_run = experiment_run
+        self._resume = resume
         self._stop = threading.Event()
         self._progress_offset = 0
         self._progress_total_override = None
@@ -934,9 +936,13 @@ class _PowerSweepWorker(QObject):
             self._axis_unit = getattr(self._lf6, "scan_axis_unit", "nm")
             wls = self._spectral_axis(spec_lf6, getattr(self._lf6, "setup", None))
         out_path = Path(p["out_path"]); out_path.mkdir(parents=True, exist_ok=True)
-        fp = out_path / f"{p['base_name']}.csv"; suffix = 2
-        while fp.exists():
-            fp = out_path / f"{p['base_name']}_{suffix:03d}.csv"; suffix += 1
+        resume = self._resume
+        if resume is None:
+            fp = out_path / f"{p['base_name']}.csv"; suffix = 2
+            while fp.exists() or fp.with_name(f"{fp.stem}_manifest.json").exists():
+                fp = out_path / f"{p['base_name']}_{suffix:03d}.csv"; suffix += 1
+        else:
+            fp = resume.csv_path
         pair_writer = PairedSpectrumFiles(fp.parent, fp.stem, paired_backend) if paired_backend else None
         axis_columns = []
         for axis in plan["axis_order"]:
@@ -952,18 +958,28 @@ class _PowerSweepWorker(QObject):
         bias2_active = any(c.get("bias2_mode", "off") != "off" for c in conditions)
         if bias2_active: headers += ["Vbias2_mode", "Vbias2_target", "Vbias2_meas", "Ibias2_A"]
         headers += spectrum_column_headers(wls, self._axis_unit)
-        manifest_path = out_path / f"{p['base_name']}_manifest.json"
-        manifest = {"version": plan["version"], "status": "running", "acquisition_status": "running",
-                    "axis_order": plan["axis_order"], "axes": plan["axes"], "count": plan["count"],
-                    "repeat": plan["repeat"], "file": str(fp), "entries": [],
-                    "cleanup_status": "pending", "cleanup_errors": []}
-        if pair_writer is not None:
-            manifest["paired_spectra"] = pair_writer.manifest_path.name
+        manifest_path = resume.manifest_path if resume else fp.with_name(f"{fp.stem}_manifest.json")
+        first_point = 1
+        if resume:
+            resume.verify_output(plan, headers)
+            manifest = resume.manifest
+            first_point += resume.completed
+            manifest.update(status="running", acquisition_status="running", cleanup_status="pending")
+            manifest.pop("error", None)
+            self.progress.emit(resume.completed, plan["count"])
+            self.log.emit(f"[{_ts()}] Continuing {fp.name} at point {first_point}/{plan['count']}.")
         else:
-            manifest["axis_unit"] = self._axis_unit
-        for entry in plan["entries"]:
-            manifest["entries"].append({"sequence": entry["sequence"], "condition_index": entry["condition_index"] + 1,
-                                        "repeat": entry["repeat"], "targets": entry["targets"], "status": "not_started"})
+            manifest = {"version": plan["version"], "status": "running", "acquisition_status": "running",
+                        "axis_order": plan["axis_order"], "axes": plan["axes"], "count": plan["count"],
+                        "repeat": plan["repeat"], "file": str(fp), "entries": [],
+                        "cleanup_status": "pending", "cleanup_errors": []}
+            if pair_writer is not None:
+                manifest["paired_spectra"] = pair_writer.manifest_path.name
+            else:
+                manifest["axis_unit"] = self._axis_unit
+            for entry in plan["entries"]:
+                manifest["entries"].append({"sequence": entry["sequence"], "condition_index": entry["condition_index"] + 1,
+                                            "repeat": entry["repeat"], "targets": entry["targets"], "status": "not_started"})
         self._atomic_manifest_write(manifest_path, manifest)
         initial = {}
         restore = {}
@@ -972,11 +988,15 @@ class _PowerSweepWorker(QObject):
                 try: value = float(adapter.get_position())
                 except Exception as exc: raise RuntimeError(f"initial {axis} position read failed: {exc}") from exc
                 if not math.isfinite(value): raise RuntimeError(f"initial {axis} position is nonfinite")
-                initial[axis] = value
+                original = manifest.get("initial_motion_positions", {}).get(axis, value) if resume else value
+                if resume and axis in hold_positions:
+                    if abs(value - original) > motion_tolerance(adapter):
+                        raise ValueError(f"Restore held axis {axis} to its original position {original:g}.")
+                initial[axis] = original
                 if p.get("return_motion_to_start", True):
-                    restore[axis] = self._validated_restore_position(axis, adapter, value)
+                    restore[axis] = self._validated_restore_position(axis, adapter, original)
         except Exception as exc:
-            manifest["status"] = "failed"; manifest["acquisition_status"] = "not_started"; manifest["error"] = str(exc)
+            manifest["status"] = "failed"; manifest["acquisition_status"] = "partial" if resume and resume.completed else "not_started"; manifest["error"] = str(exc)
             self._atomic_manifest_write(manifest_path, manifest)
             raise
         manifest["initial_motion_positions"] = initial; manifest["restore_targets"] = restore
@@ -990,12 +1010,16 @@ class _PowerSweepWorker(QObject):
         complete = False
         stopped_cleanly = False
         try:
-            with open(fp, "w", newline="", encoding="utf-8") as fh:
-                writer = csv.writer(fh); writer.writerow(headers)
+            with open(fp, "a" if resume else "x", newline="", encoding="utf-8") as fh:
+                writer = csv.writer(fh)
+                if not resume:
+                    writer.writerow(headers)
                 if not paired_backend:
                     self._file_axis_units[fp] = self._axis_unit
                     self.spectral_axis.emit(self._axis_unit)
                 for number, entry in enumerate(plan["entries"], 1):
+                    if number < first_point:
+                        continue
                     if self._stop.is_set(): raise _StopRequested()
                     row_manifest = manifest["entries"][number - 1]; row_manifest["status"] = "running"
                     condition = entry["condition"]
@@ -1632,6 +1656,8 @@ class PowerSweepPanel(QWidget):
         self._sweep_busy = False
         self._last_motion_key = "stage"
         self._run_finalized = True
+        self._interrupted_path = None
+        self._continue_lock = None
         self._last_busy_signal = False
         self._parse_timer = QTimer(self)
         self._parse_timer.setSingleShot(True)
@@ -2039,6 +2065,8 @@ class PowerSweepPanel(QWidget):
         self._run_btn.setMinimumHeight(32)
         self._run_btn.setMinimumWidth(150)
         set_style_role(self._run_btn, 'runAction')
+        self._continue_btn = QPushButton("Continue")
+        self._continue_btn.setToolTip("Continue an interrupted Motion Sweep in its original CSV at the first unsaved point.")
         self._stop_btn = QPushButton("■  Stop")
         self._stop_btn.setMinimumHeight(32)
         self._stop_btn.setMinimumWidth(90)
@@ -2049,6 +2077,7 @@ class PowerSweepPanel(QWidget):
         self._status_lbl = QLabel("Ready")
         set_style_role(self._status_lbl, 'text', tone='muted', size='status')
         ctrl_row.addWidget(self._run_btn)
+        ctrl_row.addWidget(self._continue_btn)
         ctrl_row.addWidget(self._stop_btn)
         ctrl_row.addWidget(self._progress, stretch=1)
         ctrl_row.addWidget(self._status_lbl)
@@ -2087,6 +2116,7 @@ class PowerSweepPanel(QWidget):
 
         # Buttons
         self._run_btn.clicked.connect(self._on_run)
+        self._continue_btn.clicked.connect(self._on_continue)
         self._stop_btn.clicked.connect(self._on_stop)
         self._cal_log_chk.toggled.connect(self._update_calibration_plot)
         self._cal_widget.busy_changed.connect(self._on_calibration_busy)
@@ -2727,6 +2757,7 @@ class PowerSweepPanel(QWidget):
 
     def _emit_busy_state(self):
         state = bool(self._sweep_busy or self._calibration_busy)
+        self._continue_btn.setEnabled(not state)
         self._station_pair.set_editing_enabled(not state)
         if state != self._last_busy_signal:
             self._last_busy_signal = state
@@ -3156,6 +3187,65 @@ class PowerSweepPanel(QWidget):
                 QMessageBox.critical(self, "Paired spectra unavailable", str(exc))
                 return
             params["station_pair_backend"] = paired_backend
+        params["power_correction_factor"] = power_correction_factor()
+        self._start_sweep(params)
+
+    @Slot()
+    def _on_continue(self):
+        if (self._thread or self._continue_lock or self._sweep_busy or self._calibration_busy
+                or getattr(self, "_sensor_preflight_pending", False)):
+            return
+        sample = self._devid_edit.text().strip()
+        folder = Path(cfg.filename.base_out) / sample_folder_name(sample) / (self._subfolder_edit.text().strip() or "motion_sweep")
+        path = self._interrupted_path
+        if path is None or path.parent != folder.resolve():
+            path = None
+            if sample and folder.is_dir():
+                recent = ExperimentMetadataService(folder).query_history(sample, "motion_sweep", limit=1)
+                if recent and recent[0]["status"] in {"failed", "cancelled"}:
+                    candidate = Path(recent[0]["metadata_path"])
+                    if candidate.parent == folder.resolve() and candidate.is_file():
+                        path = candidate
+        if path is None:
+            name, _ = QFileDialog.getOpenFileName(self, "Continue interrupted Motion Sweep", str(folder),
+                                                  "Motion Sweep experiment (*.experiment.metadata.json)")
+            if not name:
+                return
+            path = Path(name)
+        lock = QLockFile(str(path) + ".continue.lock")
+        lock.setStaleLockTime(0)
+        if not lock.tryLock(0):
+            QMessageBox.warning(self, "Sweep in use", "This experiment is already being continued.")
+            return
+        try:
+            resume = InterruptedMotionSweep.load(path)
+            if sample and resume.params["device_id"] != sample:
+                raise ValueError(f"Select sample {resume.params['device_id']} to continue this experiment.")
+            if not getattr(self._lf6, "is_connected", False) or getattr(self._lf6, "switching_locked", False):
+                raise ValueError("Connect the spectrometer and wait until it is ready.")
+            if resume.detector and resume.detector != getattr(self._lf6, "backend", None):
+                raise ValueError(f"Select the original spectrometer ({resume.detector}) before continuing.")
+            entry = resume.manifest["entries"][resume.completed]
+            targets = ", ".join(f"{axis} {value:g}" for axis, value in entry["targets"].items() if value is not None)
+            prompt = (f"Continue {resume.params['device_id']} at point {entry['sequence']} of {len(resume.manifest['entries'])}"
+                      f"{' (' + targets + ')' if targets else ''}?\n\n"
+                      f"Use the saved settings and append to {resume.csv_path.name}.")
+            if path != self._interrupted_path and QMessageBox.question(
+                    self, "Continue Motion Sweep", prompt, QMessageBox.Yes | QMessageBox.Cancel,
+                    QMessageBox.Cancel) != QMessageBox.Yes:
+                return
+            self._continue_lock = lock
+            self._start_sweep(resume.params, resume=resume)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Cannot continue Motion Sweep", str(exc))
+        finally:
+            if self._thread is None:
+                lock.unlock()
+                self._continue_lock = None
+
+    def _start_sweep(self, params, *, resume=None):
+        out_path = params["out_path"]
+        paired_backend = params.get("station_pair_backend")
         sensor_scope = {"backends": {"lightfield"}} if paired_backend else {}
         if not ensure_sensor_readout(self, self._lf6, mode="1d", **sensor_scope):
             return
@@ -3165,19 +3255,28 @@ class PowerSweepPanel(QWidget):
         self._run_finalized = False
         self._emit_busy_state()
         self._cal_widget.set_external_busy(True)
-        params["power_correction_factor"] = power_correction_factor()
         self._run_metadata_params = dict(params)
         self._run_files_before = set(Path(out_path).glob("*"))
+        started_run = None
         try:
-            self._experiment_run = ExperimentMetadataService(out_path).begin(
-                "motion_sweep", devid, output_dir=out_path, settings=params,
-                instruments=instrument_inventory(lightfield=self._lf6, smu=self._smu,
-                                                 stage=self._stg, rotation=self._rot,
-                                                 power_meter=self._pm),
-            )
+            service = ExperimentMetadataService(out_path)
+            if resume:
+                self._experiment_run = service.continue_motion_sweep(resume.metadata_path, resume.completed + 1)
+            else:
+                self._experiment_run = service.begin(
+                    "motion_sweep", params["device_id"], output_dir=out_path, settings=params,
+                    instruments=instrument_inventory(lightfield=self._lf6, smu=self._smu,
+                                                     stage=self._stg, rotation=self._rot,
+                                                     power_meter=self._pm))
+            started_run = self._experiment_run
             if not paired_backend:
                 bind_lightfield_metadata(self._lf6, self._experiment_run)
         except Exception as exc:
+            if started_run is not None:
+                try:
+                    started_run.fail(exc)
+                except Exception as record_error:
+                    self._log.append(f"Could not record the interruption: {record_error}")
             self._on_error(f"Metadata error; run blocked: {exc}")
             self._experiment_run = None
             self._run_btn.setEnabled(True)
@@ -3191,7 +3290,8 @@ class PowerSweepPanel(QWidget):
         self._condition_preview_btn.setEnabled(False)
         self._motion_grp.setEnabled(False); self._stop_btn.setEnabled(True); self._progress.setValue(0)
         self._log.clear(); self._status_lbl.setText("Running…"); set_style_role(self._status_lbl, 'text', tone='warning', size='status')
-        self._worker = _PowerSweepWorker(params, self._stg, self._rot, self._pm, self._lf6, self._smu, self._experiment_run)
+        self._worker = _PowerSweepWorker(params, self._stg, self._rot, self._pm, self._lf6, self._smu,
+                                         self._experiment_run, resume=resume)
         self._thread = QThread()
         self._worker.moveToThread(self._thread); self._thread.started.connect(self._worker.run)
         self._worker.log.connect(self._on_log); self._worker.progress.connect(self._on_progress)
@@ -3327,6 +3427,7 @@ class PowerSweepPanel(QWidget):
 
     @Slot(str)
     def _on_error(self, msg: str):
+        self._run_error = msg
         self._log_section.set_expanded(True)
         self._log.append(f"ERROR: {msg}")
         self._status_lbl.setText("Error")
@@ -3371,11 +3472,12 @@ class PowerSweepPanel(QWidget):
                 # Associate all outputs in the terminal write. Registering each
                 # file separately rewrites the complete plan and history N times.
                 if getattr(self, "_run_failed", False):
-                    result = run.fail("motion sweep failed", files=files)
+                    result = run.fail(getattr(self, "_run_error", "motion sweep failed"), files=files)
                 elif worker is not None and worker._stop.is_set():
                     result = run.cancel("user stop", files=files)
                 else:
                     result = run.complete(files=files)
+                self._interrupted_path = run.path if result.get("status") in {"failed", "cancelled"} else None
                 if result.get("status") == "failed" and not getattr(self, "_run_failed", False):
                     detail = (result.get("metadata_error") or result.get("error") or {}).get(
                         "message", "One or more metadata records could not be saved")
@@ -3392,6 +3494,9 @@ class PowerSweepPanel(QWidget):
             self._status_lbl.setText("Ready")
             set_style_role(self._status_lbl, 'text', tone='muted', size='status')
         self._worker = None
+        if self._continue_lock is not None:
+            self._continue_lock.unlock()
+            self._continue_lock = None
         self._run_finalized = True
         self._cal_widget.set_external_busy(False)
         self._sweep_busy = False

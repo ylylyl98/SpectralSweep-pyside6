@@ -631,7 +631,7 @@ class QuickWorkbench(QObject):
         specs = (
             ("dual_gate", window._presets, "Dual Gate", {"apply": "_apply_btn", "run": "_run_btn", "stop": "_stop_btn"}),
             ("mega_sweep", window._mega, "2D Sweep", {"run": "_run_btn", "stop": "_stop_btn"}),
-            ("power_sweep", window._power_sweep, "Motion Sweep", {"run": "_run_btn", "stop": "_stop_btn"}),
+            ("power_sweep", window._power_sweep, "Motion Sweep", {"run": "_run_btn", "continue": "_continue_btn", "stop": "_stop_btn"}),
             ("mcd", window._mcd, "MCD 1000", {"run": "_run_btn", "stop": "_stop_btn", "pause": "_pause_btn"}),
             ("mcd2100", window._mcd2100, "MCD 2100", {"run": "start_btn", "stop": "stop_btn", "prepare": "prepare_magnet_btn"}),
             ("bfp", window._bfp, "BFP acquisition", {"acquire": "_acquire_btn"}),
@@ -818,6 +818,8 @@ class QuickWorkbench(QObject):
         widget.adapter.availability = lambda key: self._command_available(page_id, key)
 
     def _command_available(self, page_id, key):
+        if key == "continue":
+            return self.runtime.workflow(page_id).canStart
         starts = key in {"run", "run2d", "acquire", "acquire2d", "prepare"} or (page_id == "spectrum" and key == "apply")
         validates = starts or key == "apply"
         return (not starts or self.runtime.workflow(page_id).canStart) and (not validates or self._parameters_valid(page_id, refresh=False))
@@ -845,7 +847,7 @@ class QuickWorkbench(QObject):
             if not commit_quick_edits(self._page_editors[page_id][0]):
                 return False
         starts = key in {"run", "run2d", "acquire", "acquire2d", "prepare"} or (page_id == "spectrum" and key == "apply")
-        if not starts:
+        if not starts and key != "continue":
             return True
         if not self.runtime.try_start(page_id):
             self.window._status.showMessage(self.runtime.workflow(page_id).blockReason, 6000)

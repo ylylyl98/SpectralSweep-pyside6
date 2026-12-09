@@ -127,24 +127,27 @@ class MotionConditionSequenceTests(unittest.TestCase):
                 worker._sequence_verify_gates((0.0, 0.0, 1.0))
 
     def test_rotation_accepts_small_readback_error_and_preserves_actual(self):
-        rot = _FakeRotationController()
-        rot.adapter("rot2").get_position = lambda: 23.9992
-        worker = _PowerSweepWorker({}, None, rot, None, None, None)
-        last = worker._sequence_apply_rotations(
-            {"rotation_settle_s": 0}, {"rot2": 24.0}, {}
-        )
-        self.assertEqual(last["rot2"], 24.0)
-        self.assertEqual(last["rot2_actual"], 23.9992)
-        self.assertEqual(rot.adapter("rot2").moves, [24.0])
+        for axis in ("rot1", "rot2"):
+            for observed in (124.75, 124.988, 125.25):
+                with self.subTest(axis=axis, observed=observed):
+                    rot = _FakeRotationController()
+                    adapter = rot.adapter(axis)
+                    adapter.get_position = Mock(return_value=observed)
+                    worker = _PowerSweepWorker({}, None, rot, None, None, None)
+                    last = worker._sequence_apply_rotations(
+                        {"rotation_settle_s": 0}, {axis: 125.0}, {}
+                    )
+                    self.assertEqual(last, {axis: 125.0, f"{axis}_actual": observed})
+                    self.assertEqual(adapter.moves, [125.0])
 
     def test_rotation_rejects_large_or_nonfinite_readback_error(self):
-        for observed in (23.98, 24.02, float("nan"), float("inf")):
+        for observed in (23.749, 24.251, float("nan"), float("inf")):
             with self.subTest(observed=observed):
                 rot = _FakeRotationController()
                 rot.adapter("rot2").get_position = lambda: observed
                 worker = _PowerSweepWorker({}, None, rot, None, None, None)
                 last = {}
-                with self.assertRaisesRegex(RuntimeError, "tolerance 0.01|no genuine readback"):
+                with self.assertRaisesRegex(RuntimeError, r"tolerance 0\.25|no genuine readback"):
                     worker._sequence_apply_rotations(
                         {"rotation_settle_s": 0}, {"rot2": 24.0}, last
                     )

@@ -1176,6 +1176,26 @@ class ExperimentMetadataService:
     def query_history(self, device_id: str, experiment_type: str, limit: int = 100) -> list[dict[str, Any]]:
         return self.history.query(device_id, experiment_type, limit)
 
+    def continue_motion_sweep(self, path: Path, next_point: int) -> ExperimentRun:
+        """Recover the original journal while the caller holds the continuation file lock."""
+        path = path.resolve()
+        path.relative_to(self.output_root)
+        with _OPEN_RUNS_LOCK:
+            owner = _OPEN_RUNS.get(str(path))
+            if owner is not None and not owner._terminal:
+                raise ValueError("This experiment is already running.")
+            metadata = self.load_metadata(path)
+            if metadata.get("experiment_type") != "motion_sweep" or metadata.get("status") not in {FAILED, CANCELLED}:
+                raise ValueError("Only an interrupted Motion Sweep can continue.")
+            metadata.setdefault("interruptions", []).append({
+                "continued_utc": utc_now(), "next_point": next_point,
+                "ended_utc": metadata.get("completed_utc"), "result": metadata.get("result"),
+            })
+            for key in ("completed_utc", "completed_at", "result", "error", "cancellation_reason"):
+                metadata.pop(key, None)
+            metadata["status"] = RUNNING
+            return ExperimentRun(self, metadata, path)
+
     def open_run(self, path: str | Path, *, allow_post_completion: bool = False,
                  index_initial_state: bool = True) -> ExperimentRun:
         """Reopen a sidecar and continue a recoverable partial event journal."""

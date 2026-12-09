@@ -651,6 +651,12 @@ Motion Sweep can use the linear stage, Rot1, or Rot2. The PM100D is optional;
 when it is disconnected, spectra are still acquired and the output omits
 optical-power values.
 
+For a single-detector motion-axis sweep that stops early, use **Continue** in
+Motion Sweep to retry the first unsaved point with the original settings.
+Later points append to the same CSV under the same experiment ID. After an
+app restart, select the same sample and click **Continue**. The app finds its
+latest interrupted sweep or lets you select the experiment metadata file.
+
 Live connections, voltage or motion targets, polling, acquired data, plots,
 progress, and logs are deliberately not restored. Connecting instruments and
 starting or applying a run always remains a manual action.
