@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEventLoop, QObject, QTimer, Qt, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QGroupBox, QHeaderView, QScrollArea, QSizePolicy, QStatusBar, QTableWidget, QTabWidget, QWidget
@@ -323,12 +323,9 @@ class MCD2100PanelTests(unittest.TestCase):
         return panel, controller, factory
 
     def wait_terminal(self, panel, timeout=2000):
-        if panel.worker is not None and panel.thread is not None and panel.thread.isRunning():
-            loop = QEventLoop()
-            panel.thread.finished.connect(loop.quit)
-            QTimer.singleShot(timeout, loop.quit)
-            loop.exec()
-        self.app.processEvents()
+        deadline = time.monotonic() + timeout / 1000
+        while panel.worker is not None and time.monotonic() < deadline:
+            QTest.qWait(1)
         self.assertIsNone(panel.worker)
 
     def test_metadata_failure_persists_after_thread_and_detach_callbacks(self):
@@ -519,6 +516,66 @@ class MCD2100PanelTests(unittest.TestCase):
         self.assertEqual(panel._condition_table.currentRow(), 4)
         self.assertLessEqual(abs(scrollbar.value() - before), 26)
 
+    def test_point_settings_round_trip_through_experiment_summary(self):
+        panel, _, factory = self.make_panel()
+        cfg.filename.base_out = self.output.name
+        panel._sample_id.setText("paired-test")
+        panel.point_pairing.setChecked(True)
+        self.assertTrue(panel.alternate_ab_order.isChecked())
+        panel.point_step.setValue(75.)
+        panel.point_tolerance.setValue(4.)
+        panel.point_stable.setValue(2.)
+        with patch.object(panel, "_handoff_worker") as handoff:
+            panel.start()
+        self.assertTrue(handoff.called, panel.error_display.toPlainText())
+        self.assertTrue(factory.calls[0][1]["alternate_ab_order"])
+        run = panel._experiment_run
+        settings = run.service.load_metadata(run.path)["settings"]["requested"]
+        panel.point_pairing.setChecked(False)
+        panel.alternate_ab_order.setChecked(False)
+        panel.point_step.setValue(50.)
+        panel.point_tolerance.setValue(10.)
+        panel.point_stable.setValue(1.)
+        panel.apply_saved_experiment_settings(settings)
+        self.assertTrue(panel.point_pairing.isChecked())
+        self.assertTrue(panel.alternate_ab_order.isChecked())
+        panel.apply_saved_experiment_settings({"point_pairing": True, "alternate_ab_order": False})
+        self.assertFalse(panel.alternate_ab_order.isChecked())
+        panel.apply_saved_experiment_settings({"point_pairing": True})
+        self.assertTrue(panel.alternate_ab_order.isChecked())
+        self.assertEqual((panel.point_step.value(), panel.point_tolerance.value(),
+                          panel.point_stable.value()), (75., 4., 2.))
+
+    def test_continuous_alternation_defaults_on_and_restores_opt_out(self):
+        panel, _, factory = self.make_panel()
+        panel.point_pairing.setChecked(False)
+        state = panel.capture_session_state()
+        self.assertTrue(state["alternate_ab_order"])
+        panel.alternate_ab_order.setChecked(False)
+        panel.restore_session_state(state)
+        self.assertTrue(panel.alternate_ab_order.isChecked())
+        with patch.object(panel, "_handoff_worker"):
+            panel.start()
+        self.assertTrue(factory.calls[0][1]["alternate_ab_order"])
+        panel.apply_saved_experiment_settings({"point_pairing": False, "alternate_ab_order": False})
+        self.assertFalse(panel.alternate_ab_order.isChecked())
+        panel.apply_saved_experiment_settings({"point_pairing": False})
+        self.assertTrue(panel.alternate_ab_order.isChecked())
+
+    def test_continuous_alternation_only_applies_to_two_angles(self):
+        panel, _, factory = self.make_panel()
+        panel.point_pairing.setChecked(False)
+        for text in ("45", "45, 135, 225", "invalid"):
+            panel.angles.setText(text)
+            self.assertFalse(panel.alternate_ab_order.isEnabled())
+        panel.angles.setText("45, 135")
+        self.assertTrue(panel.alternate_ab_order.isEnabled())
+        self.assertTrue(panel.alternate_ab_order.isChecked())
+        panel.angles.setText("45, 135, 225")
+        with patch.object(panel, "_handoff_worker"):
+            panel.start()
+        self.assertFalse(factory.calls[0][1]["alternate_ab_order"])
+
     def test_live_or_controlled_sample_temperature_updates_filename(self):
         panel, _, _ = self.make_panel()
         panel._sample_id.setText("YZ365")
@@ -607,7 +664,7 @@ class MCD2100PanelTests(unittest.TestCase):
         panel._edit_selected_condition()
         panel._gate_entry_a.setText("5")
         panel._gate_entry_b.setText("6")
-        self.assertEqual(panel._gate_entry_add.text(), "Replace selected with 1 row")
+        self.assertEqual(panel._gate_entry_add.text(), "Replace row 1 with 1 row")
         panel._commit_gate_entry()
         self.assertEqual(panel._condition_table.rowCount(), 2)
         self.assertEqual(panel._row_value(0, 3), 5)

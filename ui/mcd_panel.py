@@ -698,6 +698,38 @@ class _ContinuousMCDWorker(QObject):
             stop_event=self._stop, progress=lambda value: self._emit_progress(value),
         )
 
+    @staticmethod
+    def _ab_order(alternate: bool, completed_pairs: int) -> str:
+        return "BA" if alternate and completed_pairs % 2 else "AB"
+
+    def _position_mcd_angle(self, rotator, p, label: str, *, repeated: bool) -> float:
+        angle = float(p["angle_a_deg"] if label == "A" else p["angle_b_deg"])
+        tolerance = float(p.get("rotation_tolerance_deg", 0.25))
+
+        def in_tolerance(position: float) -> bool:
+            return (math.isfinite(position)
+                    and abs((position - angle + 180.0) % 360.0 - 180.0) <= tolerance)
+
+        self._check_stop()
+        if repeated:
+            position = float(rotator.get_position())
+            self._check_stop()
+            if not math.isfinite(position):
+                raise RuntimeError(f"Invalid rotation readback {position:.6g}°")
+            if in_tolerance(position):
+                return position
+
+        rotator.move_to(angle)
+        self._sleep_stop_aware(p["rotation_settle_s"])
+        self._check_stop()
+        position = float(rotator.get_position())
+        self._check_stop()
+        if not in_tolerance(position):
+            raise RuntimeError(
+                f"Rotation readback {position:.6g}° is not within tolerance of {angle:.6g}°"
+            )
+        return position
+
     def _run_condition(
         self, condition: dict, index: int, total: int, legs: list
     ) -> dict:
@@ -744,6 +776,8 @@ class _ContinuousMCDWorker(QObject):
             p["vtg_v"], p["vbg_v"], p["gate_ratio"]
         )
         point_pairing = p.get("acquisition_mode") == "point_pairing"
+        alternate_ab_order = bool(p.get("alternate_ab_order", True))
+        p["alternate_ab_order"] = alternate_ab_order
         scalar_columns = list(MCD_SCALAR_FIELDS)
         if point_pairing:
             scalar_columns.extend(["target_field_T", "pair_id", "angle_label"])
@@ -756,6 +790,7 @@ class _ContinuousMCDWorker(QObject):
             "mode": "continuous_two_angle_mcd",
             "measurement_mode": "continuous",
             "magnet_backend": "aps100_attodry1000",
+            "alternate_ab_order": alternate_ab_order,
             "parameters": p,
             "condition_index": index,
             "condition_count": total,
@@ -873,6 +908,7 @@ class _ContinuousMCDWorker(QObject):
                                 "leg": leg_index,
                                 "target": float(target),
                                 "direction": leg_dir,
+                                "first_angle_order": self._ab_order(alternate_ab_order, cycle),
                             }
                         )
                         self._metadata["legs"] = list(leg_log)
@@ -960,19 +996,12 @@ class _ContinuousMCDWorker(QObject):
                                     f"APS100 sweep made no measurable progress for "
                                     f"{float(p.get('sweep_progress_timeout_s', 120.0)):g} s"
                                 )
-                            order = ("A", "B") if cycle % 2 == 0 else ("B", "A")
-                            for label in order:
-                                self._check_stop()
-                                angle = p["angle_a_deg"] if label == "A" else p["angle_b_deg"]
-                                rotator.move_to(angle)
-                                self._sleep_stop_aware(p["rotation_settle_s"])
-                                measured_angle = float(rotator.get_position())
-                                angle_error = abs((measured_angle - angle + 180.0) % 360.0 - 180.0)
-                                if angle_error > float(p.get("rotation_tolerance_deg", 0.25)):
-                                    raise RuntimeError(
-                                        f"Rotation readback {measured_angle:.6g}° is not within "
-                                        f"tolerance of {angle:.6g}°"
-                                    )
+                            order = self._ab_order(alternate_ab_order, cycle)
+                            for slot, label in enumerate(order):
+                                measured_angle = self._position_mcd_angle(
+                                    rotator, p, label,
+                                    repeated=alternate_ab_order and cycle > 0 and slot == 0,
+                                )
                                 read_started = time.monotonic()
                                 before_field, before_status = self._read_field_status()
                                 field_before = self._validate_endpoint_field(
@@ -1090,6 +1119,7 @@ class _ContinuousMCDWorker(QObject):
         if not all(math.isfinite(v) for v in (tolerance, step, hold)) or tolerance <= 0 or step <= 0 or hold < 0:
             raise ValueError("Point step and tolerance must be positive and hold time non-negative")
         pair_id = 0
+        alternate_ab_order = bool(p.get("alternate_ab_order", True))
         leg_start = float(p["start_t"])
         journal_registered = False
         for leg_index, leg_target in enumerate(legs, start=1):
@@ -1133,6 +1163,7 @@ class _ContinuousMCDWorker(QObject):
                         if stability.observe(value, target, time.monotonic()):
                             return value
                         self._sleep_stop_aware(float(p.get("field_poll_s", 0.2)))
+                order = self._ab_order(alternate_ab_order, pair_id)
                 pair_id += 1
                 def pair_event(status, detail=""):
                     nonlocal journal_registered
@@ -1141,7 +1172,7 @@ class _ContinuousMCDWorker(QObject):
                     path = self._csv_path.with_suffix(".pairs.jsonl")
                     with path.open("a", encoding="utf-8") as journal:
                         journal.write(json.dumps({"pair_id": pair_id, "target_field_T": target,
-                                                  "leg": leg_index, "status": status,
+                                                  "leg": leg_index, "order": order, "status": status,
                                                   "detail": detail}) + "\n")
                         journal.flush()
                         os.fsync(journal.fileno())
@@ -1152,15 +1183,11 @@ class _ContinuousMCDWorker(QObject):
                         journal_registered = True
                 pair_event("incomplete")
                 fields = []
-                for label in ("A", "B"):
-                    self._check_stop()
-                    angle = float(p["angle_a_deg"] if label == "A" else p["angle_b_deg"])
-                    rotator.move_to(angle)
-                    self._sleep_stop_aware(p["rotation_settle_s"])
-                    measured_angle = float(rotator.get_position())
-                    error = abs((measured_angle - angle + 180.0) % 360.0 - 180.0)
-                    if not math.isfinite(measured_angle) or error > float(p.get("rotation_tolerance_deg", 0.25)):
-                        raise RuntimeError("Rotation readback outside tolerance")
+                for slot, label in enumerate(order):
+                    measured_angle = self._position_mcd_angle(
+                        rotator, p, label,
+                        repeated=alternate_ab_order and pair_id > 1 and slot == 0,
+                    )
                     stability.reset()
                     before = wait_stable()
                     timestamp_start = _utc_now()
@@ -1899,7 +1926,7 @@ class MCDPanel(QWidget):
         self._point_tolerance_mt = self._double_spin(0.001, 3000.0, 10.0, 3, " mT")
         self._point_hold_s = self._double_spin(0.0, 3600.0, 1.0, 2, " s")
         self._point_hold_s.setToolTip("Engineering default; not a manufacturer specification.")
-        add_mcd_field_settings(magnet_form, self._start_t, self._stop_t,
+        self.alternate_ab_order = add_mcd_field_settings(magnet_form, self._start_t, self._stop_t,
             self._acquisition_mode, self._point_step_mt, self._point_tolerance_mt, self._point_hold_s)
         magnet_form.addRow(mcd_control_fields("McdSweepOptions", (
             ("Sweep mode", self._sweep_mode), ("Start settle", self._start_settle))))
@@ -2357,7 +2384,6 @@ class MCDPanel(QWidget):
         workflow_layout.addWidget(filename_group)
         self._run_footer = run_group
         run_group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        root.insertWidget(0, run_group)
         controls_layout.addStretch()
 
         display = QGroupBox("Status / Progress / Log")
@@ -2424,6 +2450,7 @@ class MCDPanel(QWidget):
         self._plot_log_splitter.setSizes([520, 140])
         bind_log_toggle(self._show_log_chk, self._plot_log_splitter, self._log)
         display_layout.addWidget(self._plot_log_splitter, stretch=1)
+        display_layout.addWidget(run_group)
         self._splitter.addWidget(display)
         self._splitter.setStretchFactor(0, 1)
         self._splitter.setStretchFactor(1, 1)
@@ -3400,6 +3427,7 @@ class MCDPanel(QWidget):
             "frames": self._frames.value(),
             "sweep_mode": self._sweep_mode.currentData() or "one_way",
             "acquisition_mode": self._acquisition_mode.currentData(),
+            "alternate_ab_order": self.alternate_ab_order.isChecked(),
             "point_step_t": self._point_step_mt.value() / 1000.0,
             "point_tolerance_t": self._point_tolerance_mt.value() / 1000.0,
             "point_hold_s": self._point_hold_s.value(),
@@ -3516,6 +3544,7 @@ class MCDPanel(QWidget):
             + "Rate: Normal range-dependent APS100 rates (RATE 0–4)\n"
             f"{params['rotator'].upper()}: {params['angle_a_deg']:.3f}° / "
             f"{params['angle_b_deg']:.3f}°\n"
+            f"Angle order: {'AB, BA' if params.get('alternate_ab_order', True) else 'AB, AB'}\n"
             f"Output: {build_mcd_filename_base(params)}.csv\n"
             "The heater will remain ON. The APS100 will be paused on Stop or completion."
         )
@@ -3741,6 +3770,7 @@ class MCDPanel(QWidget):
             "rotator": self._rotator.currentText(),
             "sweep_mode": self._sweep_mode.currentData(),
             "acquisition_mode": self._acquisition_mode.currentData(),
+            "alternate_ab_order": self.alternate_ab_order.isChecked(),
             "point_step_mt": self._point_step_mt.value(),
             "point_tolerance_mt": self._point_tolerance_mt.value(),
             "point_hold_s": self._point_hold_s.value(),
@@ -3784,6 +3814,7 @@ class MCDPanel(QWidget):
     def apply_saved_experiment_settings(self, settings: dict, *, keys_only: bool = False) -> dict:
         allowed = {
             "acquisition_mode": lambda v: self._acquisition_mode.setCurrentIndex(max(0, self._acquisition_mode.findData(v))),
+            "alternate_ab_order": lambda v: self.alternate_ab_order.setChecked(bool(v)),
             "point_step_t": lambda v: self._point_step_mt.setValue(float(v) * 1000.0),
             "point_tolerance_t": lambda v: self._point_tolerance_mt.setValue(float(v) * 1000.0),
             "point_hold_s": lambda v: self._point_hold_s.setValue(float(v)),
@@ -3800,6 +3831,8 @@ class MCDPanel(QWidget):
         }
         if keys_only:
             return {"supported_keys": ["paired_recipes", *allowed]}
+        if "acquisition_mode" in settings and "alternate_ab_order" not in settings:
+            self.alternate_ab_order.setChecked(True)
         self._pair_controls.restore_measurement_mode(settings.get("paired_recipes"))
         skipped = []
         for key, value in dict(settings or {}).items():
@@ -3859,6 +3892,7 @@ class MCDPanel(QWidget):
         acquisition_mode = self._acquisition_mode.findData(state.get("acquisition_mode"))
         if acquisition_mode >= 0:
             self._acquisition_mode.setCurrentIndex(acquisition_mode)
+            self.alternate_ab_order.setChecked(bool(state.get("alternate_ab_order", True)))
         mode = state.get("sweep_mode")
         if mode is not None:
             index = self._sweep_mode.findData(mode)

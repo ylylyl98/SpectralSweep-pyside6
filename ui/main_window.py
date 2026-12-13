@@ -763,7 +763,12 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.Cancel)
         if answer == QMessageBox.StandardButton.Yes and not blocked():
             self._source_dialog.accept()
-            if self.close():
+            self._closing_for_restart = True
+            try:
+                accepted = self.close()
+            finally:
+                self._closing_for_restart = False
+            if accepted:
                 self._restart_requested = True
                 QApplication.instance().quit()
 
@@ -1818,11 +1823,72 @@ class MainWindow(QMainWindow):
         self._plan_close_retry_pending = False
         self.close()
 
+    def _resume_close_after_mcd2100_drain(self):
+        self._mcd2100_close_retry_pending = False
+        self.close()
+
+    def _wait_for_mcd2100_shutdown(self, event: QCloseEvent) -> bool:
+        try:
+            ready = self._mcd2100.poll_shutdown()
+            if ready is None:
+                # Restart and installer handoffs require an immediate close
+                # result. A deferred close would exit after they cancel.
+                updates = getattr(self, "_software_updates", None)
+                if (getattr(self, "_closing_for_restart", False)
+                        or getattr(updates, "_closing_for_update", False)):
+                    self._status.showMessage("Wait for MCD 2100 cleanup before restarting.", 5000)
+                    event.ignore()
+                    return False
+                self._mcd2100_close_retry_pending = True
+                QTimer.singleShot(50, self, self._resume_close_after_mcd2100_drain)
+                self._status.showMessage("Stopping MCD 2100 and waiting for cleanup…")
+                event.ignore()
+                return False
+            if ready:
+                return True
+            event.ignore()
+            self._ntfy_notifier.notify_warning(
+                None,
+                "MCD 2100 shutdown could not be confirmed; application remains open.",
+                key="mcd2100-shutdown-unconfirmed",
+            )
+            self._status.showMessage("MCD 2100 needs attention before closing. Check the MCD 2100 panel.")
+        except Exception as exc:
+            event.ignore()
+            try:
+                self._ntfy_notifier.notify_warning(
+                    None,
+                    "MCD 2100 shutdown failed; application remains open.",
+                    key="mcd2100-shutdown-unconfirmed",
+                )
+            except Exception:
+                pass
+            QMessageBox.critical(self, "Unable to stop MCD 2100 safely", str(exc))
+        return False
+
     def closeEvent(self, event: QCloseEvent) -> None:
+        if getattr(self, "_mcd2100_close_retry_pending", False):
+            event.ignore()
+            return
+        try:
+            __class__._close_when_ready(self, event)
+        finally:
+            if not event.isAccepted() and not getattr(self, "_mcd2100_close_retry_pending", False):
+                cancel = getattr(getattr(self, "_mcd2100", None), "cancel_shutdown", None)
+                if callable(cancel):
+                    cancel()
+
+    def _close_when_ready(self, event: QCloseEvent) -> None:
         if any(getattr(getattr(self, name, None), "paired_acquisition_pending", False)
                for name in ("_spectrum", "_bfp")):
             self._status.showMessage("Wait for the paired acquisition to finish and save.", 5000)
             event.ignore()
+            return
+        mcd2100 = getattr(self, "_mcd2100", None)
+        # The generic LightField guard would reject this close before it could
+        # ask MCD to cancel its own capture. Never bypass it for other owners.
+        mcd2100_ready = getattr(mcd2100, "workflow_closing_needed", False)
+        if mcd2100_ready and not self._wait_for_mcd2100_shutdown(event):
             return
         status = getattr(getattr(self, "_lf6", None), "capture_status", {})
         if ((isinstance(status, dict) and status.get("active")) or
@@ -1855,6 +1921,8 @@ class MainWindow(QMainWindow):
             self._status.showMessage(spectrum._status_lbl.text(), 8000)
             event.ignore()
             return
+        if not mcd2100_ready and not self._wait_for_mcd2100_shutdown(event):
+            return
         try:
             if not self._spatial_map.shutdown():
                 QMessageBox.critical(self, "Spatial map is still stopping", "The spatial map worker did not stop within 30 seconds.")
@@ -1871,32 +1939,6 @@ class MainWindow(QMainWindow):
                 return
         except Exception as exc:
             QMessageBox.critical(self, "Unable to stop motion sweep safely", str(exc))
-            event.ignore()
-            return
-        try:
-            if not self._mcd2100.shutdown():
-                self._ntfy_notifier.notify_warning(
-                    None,
-                    "MCD 2100 shutdown could not be confirmed; application remains open.",
-                    key="mcd2100-shutdown-unconfirmed",
-                )
-                QMessageBox.critical(
-                    self,
-                    "MCD 2100 acquisition is still stopping",
-                    "The application will remain open until controller and acquisition cleanup finish.",
-                )
-                event.ignore()
-                return
-        except Exception as exc:
-            try:
-                self._ntfy_notifier.notify_warning(
-                    None,
-                    "MCD 2100 shutdown failed; application remains open.",
-                    key="mcd2100-shutdown-unconfirmed",
-                )
-            except Exception:
-                pass
-            QMessageBox.critical(self, "Unable to stop MCD 2100 safely", str(exc))
             event.ignore()
             return
         try:

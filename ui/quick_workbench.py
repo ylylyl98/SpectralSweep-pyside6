@@ -256,10 +256,10 @@ class QuickWorkbench(QObject):
         if command is None:
             return False
         pane = self._command_pane(panel, page_id) if panel is not None else None
-        top_dock = page_id in {"mcd", "mcd2100", "spectrum"}
+        top_dock = page_id == "spectrum"
         # The narrow instrument view hides the entire workspace, so its
         # monitoring pane cannot host accessible commands even when idle.
-        use_header = top_dock and self._instrument_focus
+        use_header = page_id in {"spectrum", "mcd", "mcd2100"} and self._instrument_focus
         if isinstance(pane, QWidget) and not use_header:
             # A running measurement's Stop must remain reachable when the
             # workspace viewport scrolls the action area off screen.
@@ -273,6 +273,10 @@ class QuickWorkbench(QObject):
                 action_top < -4 or action_bottom > self.body_scroll.viewport().height() + 4)
         if use_header:
             pane = None
+        if page_id == "mcd2100":
+            # The 2100 readout already shows this status above the plot.
+            # Keep it with the commands when they move to the window header.
+            command.rootObject().setProperty("fullStatus", pane is None)
         if command is None or not isinstance(pane, QWidget) or pane.layout() is None:
             if command is not None and command.parentWidget() is not self.command_stack:
                 self._mount_command(command)

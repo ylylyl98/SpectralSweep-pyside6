@@ -109,6 +109,18 @@ def test_calculator_cells_keep_sources_and_voltage_columns_aligned(calculator):
     assert calc.height() == header_form.height()
 
 
+def test_calculator_definition_fields_share_left_edge_and_counts_share_row(calculator):
+    _, calc, fields, _ = calculator
+    fields[calc._toggle][1].trigger()
+    QTest.qWait(100)
+    rects = lambda *sources: [_rect_in_body(fields[source][0], calc) for source in sources]
+    assert len({r[0] for r in rects(calc._vbg_step_spin, calc._vbias_spin)}) == 1
+    sign, ratio, constant = rects(calc._op_combo, calc._ratio_spin, calc._constant_edit)
+    assert sign[1] == ratio[1] == constant[1]  # TG [sign] [r] × BG = [constant] reads as one line.
+    assert sign[0] < ratio[0] < constant[0] and constant[2] >= 64
+    assert len({r[1] for r in rects(calc._frames_spin, calc._repeat_spin)}) == 1
+
+
 def test_calculator_reflows_without_horizontal_overflow(calculator):
     panel, calc, fields, _ = calculator
     fields[calc._toggle][1].trigger()

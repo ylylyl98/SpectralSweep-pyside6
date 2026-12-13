@@ -149,17 +149,28 @@ def test_pairing_fields_are_editable_and_restore_in_both_shells(workspace):
         panel.point_pairing.setChecked(True)
     assert not step_row.isHidden() and not duration_row.isHidden()
     assert tolerance.value() == 10
+    assert panel.alternate_ab_order.isChecked()
+    panel.alternate_ab_order.setChecked(False)
     for widget, value in ((step, 75), (tolerance, 4), (hold, 2)):
         widget.setValue(value)
     snapshot = panel.capture_session_state()
+    panel.alternate_ab_order.setChecked(True)
     step.setValue(50)
     tolerance.setValue(10)
     hold.setValue(1)
     panel.restore_session_state(snapshot)
+    assert not panel.alternate_ab_order.isChecked()
+    if page_id == "mcd":
+        assert not panel._collect_params(require_sample=False)["alternate_ab_order"]
+    mode_key = "acquisition_mode" if page_id == "mcd" else "point_pairing"
+    panel.apply_saved_experiment_settings({mode_key: snapshot[mode_key]})
+    assert panel.alternate_ab_order.isChecked()
+    panel.apply_saved_experiment_settings({"alternate_ab_order": False})
+    assert not panel.alternate_ab_order.isChecked()
     assert (step.value(), tolerance.value(), hold.value()) == (75, 4, 2)
     if quick:
         fields = {source for form in coverage["forms"] for source in form.adapter._fields.values()}
-        assert {step, tolerance, hold} <= fields
+        assert {step, tolerance, hold, panel.alternate_ab_order} <= fields
 
 
 def test_dual_detector_mode_keeps_one_recipe_editor_per_detector(workspace):
@@ -216,7 +227,9 @@ def test_dragging_keeps_full_width_sections_in_the_same_order(workspace):
         for name, source in (("FieldSweep", start), ("Rotation", angle), ("LightField", optical)):
             assert panel._mcd_settings_groups[name].isAncestorOf(forms[source])
     else:
-        assert panel.layout().indexOf(panel._run_footer) < panel.layout().indexOf(panel._splitter)
+        pane = panel._splitter.widget(1)
+        assert pane.layout().indexOf(panel._run_footer) == pane.layout().count() - 1
+        assert panel._run_footer.y() > panel._plot_log_splitter.geometry().bottom()
 
 
 def test_reset_overrides_restored_width_without_changing_measurement_values(workspace):

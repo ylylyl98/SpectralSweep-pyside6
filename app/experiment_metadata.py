@@ -737,15 +737,18 @@ class ExperimentRun:
 
     @staticmethod
     def _apply_compatibility_delta(state: dict[str, Any], event: Mapping[str, Any]) -> dict[str, Any]:
-        result = dict(state)
+        """Apply a journal entry to an exclusively owned, JSON-native state."""
         for key in event.get("removed", []) or []:
-            result.pop(str(key), None)
+            state.pop(str(key), None)
         for key, value in dict(event.get("changes", {})).items():
-            result[str(key)] = _from_jsonable(value)
+            state[str(key)] = value
+        # The previous last item can change before new items are appended.
+        # Replay in place so recovery also avoids copying the entire prefix.
+        for key, value in dict(event.get("list_last", {})).items():
+            state[str(key)][-1] = value
         for key, tail in dict(event.get("list_tails", {})).items():
-            result.setdefault(str(key), [])
-            result[str(key)] = list(result[str(key)]) + list(_from_jsonable(tail))
-        return result
+            state.setdefault(str(key), []).extend(tail)
+        return state
 
     def _replay_compatibility_events(self, events: Iterable[Mapping[str, Any]]) -> None:
         for event in events:
@@ -779,6 +782,51 @@ class ExperimentRun:
             self._compatibility_states[name] = new
             return copy.deepcopy(new)
 
+    def record_compatibility_progress(
+        self, key: str, payload: Mapping[str, Any], *,
+        append_only: tuple[str, ...], mutable_last: tuple[str, ...],
+    ) -> bool:
+        """Checkpoint a projection whose growing lists have immutable prefixes.
+
+        The caller owns this invariant between full checkpoints. Only the last
+        committed element of a mutable_last list may be edited. An ordinary
+        full checkpoint remains necessary for arbitrary edits and exports.
+        """
+        with self._lock:
+            name = str(key)
+            state = self._compatibility_states.get(name, {})
+            changes, tails, last = {}, {}, {}
+            for field, value in payload.items():
+                previous = state.get(field)
+                if field in append_only or field in mutable_last:
+                    if not isinstance(value, list):
+                        raise TypeError(f"Expected a list for {field}")
+                    if isinstance(previous, list):
+                        size = len(previous)
+                        if len(value) < size:
+                            raise ValueError(f"Progress list shrank: {field}")
+                        if size and field in mutable_last:
+                            item = _jsonable(value[size - 1])
+                            if item != previous[-1]:
+                                last[field] = item
+                        if len(value) > size:
+                            tails[field] = value[size:]
+                        continue
+                encoded = _jsonable(value)
+                if field not in state or previous != encoded:
+                    changes[field] = encoded
+            removed = [field for field in state if field not in payload]
+            if name in self._compatibility_states and not (changes or tails or last or removed):
+                return True
+            event = self.record_event("compatibility_state", key=name, changes=changes,
+                                      removed=removed, list_tails=tails, list_last=last)
+            if event is None:
+                return False
+            # record_event has normalized and detached the new values. Advance
+            # only after the journal write succeeds, so a retry cannot skip data.
+            self._compatibility_states[name] = self._apply_compatibility_delta(state, event)
+            return True
+
     def reconstruct_compatibility_state(self, key: str) -> dict[str, Any]:
         state: dict[str, Any] = {}
         try:
@@ -792,7 +840,7 @@ class ExperimentRun:
                         state = self._apply_compatibility_delta(state, event)
         except OSError:
             pass
-        return state
+        return _from_jsonable(state)
 
     # Public spelling used by adapters that do not need the semantic helpers.
     append_event = record_event

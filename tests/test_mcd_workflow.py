@@ -675,6 +675,8 @@ class MCDWorkflowTests(unittest.TestCase):
         magnet._field_t = 0.03
         magnet._output_t = 0.03
         rotation = _Rotation()
+        rotation.move_to = Mock(wraps=rotation.move_to)
+        rotation.get_position = Mock(wraps=rotation.get_position)
         with tempfile.TemporaryDirectory() as temp_dir:
             params = _workflow_params(temp_dir)
             worker = _ContinuousMCDWorker(
@@ -699,6 +701,12 @@ class MCDWorkflowTests(unittest.TestCase):
             self.assertGreaterEqual(len(rows), 5)
             angles = [float(row[4]) for row in rows[1:5]]
             self.assertEqual(angles, [45.0, 135.0, 135.0, 45.0])
+            measured = [float(row[4]) for row in rows[1:]]
+            self.assertEqual(
+                [call.args[0] for call in rotation.move_to.call_args_list],
+                [measured[0]] + [angle for previous, angle in zip(measured, measured[1:]) if previous != angle],
+            )
+            self.assertEqual(rotation.get_position.call_count, len(measured))
             for row in rows[1:]:
                 self.assertEqual(len(row), len(rows[0]))
                 self.assertEqual(row[2], "forward")
@@ -713,9 +721,34 @@ class MCDWorkflowTests(unittest.TestCase):
             metadata_path = csv_path.with_suffix(".meta.json")
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             self.assertEqual(metadata["status"], "completed")
+            self.assertTrue(metadata["alternate_ab_order"])
             self.assertEqual(metadata["csv_scalar_columns"], rows[0][:17])
             self.assertIn("aps100_slow_rate_profile", metadata)
             self.assertFalse(any(csv_path.parent.glob("mcd_*.csv")))
+            self.assertEqual(magnet.get_sweep_state(), "pause")
+
+    def test_continuous_disabled_alternation_preserves_ab_order(self):
+        magnet = MockAPS100Adapter(time_scale=60.0)
+        magnet.connect()
+        rotation = _Rotation()
+        rotation.move_to = Mock(wraps=rotation.move_to)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            params = _workflow_params(temp_dir)
+            params["alternate_ab_order"] = False
+            worker = _ContinuousMCDWorker(
+                params, _MagnetController(magnet), _LF6Controller(_Spectrum(rotation)),
+                _RotationController(rotation), None,
+            )
+            result = worker._run()
+            csv_path = Path(result["csv_path"])
+            with csv_path.open(newline="", encoding="utf-8") as handle:
+                rows = list(csv.reader(handle))[1:]
+            self.assertGreaterEqual(len(rows), 4)
+            expected = [45.0, 135.0] * result["cycles"]
+            self.assertEqual([float(row[4]) for row in rows], expected)
+            self.assertEqual([call.args[0] for call in rotation.move_to.call_args_list], expected)
+            metadata = json.loads(csv_path.with_suffix(".meta.json").read_text(encoding="utf-8"))
+            self.assertFalse(metadata["alternate_ab_order"])
             self.assertEqual(magnet.get_sweep_state(), "pause")
 
     def test_dual_detector_mcd_rows_link_field_quality_to_both_spectra(self):
@@ -826,6 +859,15 @@ class MCDWorkflowTests(unittest.TestCase):
                 [leg["direction"] for leg in metadata["legs"]],
                 ["up", "down"],
             )
+            forward_cycles = sum(row[2] == "forward" for row in rows[1:]) // 2
+            self.assertEqual(
+                [leg["first_angle_order"] for leg in metadata["legs"]],
+                ["AB", "BA" if forward_cycles % 2 else "AB"],
+            )
+            expected = []
+            for cycle in range(result["cycles"]):
+                expected.extend([135.0, 45.0] if cycle % 2 else [45.0, 135.0])
+            self.assertEqual([float(row[4]) for row in rows[1:]], expected)
 
     def test_stop_during_round_trip_marks_stopped_and_pauses(self):
         magnet = MockAPS100Adapter(time_scale=60.0)

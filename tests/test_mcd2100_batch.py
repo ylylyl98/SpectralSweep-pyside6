@@ -88,13 +88,16 @@ class _Controller:
 
 class _Optical:
     wavelengths = [700.0, 701.0]
+    position = 12.0
     def __init__(self): self.events = []; self.gates = []
     def configure(self, **kwargs): self.events.append(("configure", kwargs))
     def apply_gates(self, **kwargs): self.gates.append(kwargs); self.events.append(("gate", kwargs["vtg_v"], kwargs["vbg_v"])); return {"ok": True}
-    def move_to(self, angle): self.events.append(("move", angle))
-    def get_position(self): self.events.append("position"); return 12.0
+    def move_to(self, angle):
+        self.position = angle
+        self.events.append(("move", angle))
+    def get_position(self): self.events.append("position"); return self.position
     def acquire(self, angle, label, stop_event):
-        self.events.append(("acquire", angle)); return self.wavelengths, [1.0, 2.0], 12.0
+        self.events.append(("acquire", angle)); return self.wavelengths, [1.0, 2.0], self.position
     def cleanup(self): self.events.append("cleanup")
 
 

@@ -1,6 +1,7 @@
 """Stable presentation boundaries shared by the two MCD workspaces."""
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QBoxLayout, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton,
+    QAbstractSpinBox, QBoxLayout, QCheckBox, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
@@ -89,7 +90,17 @@ def populate_mcd_gate_entry(group, mode, label_a, input_a, label_b, input_b,
 
 def add_mcd_field_settings(form, start, stop, mode, step, tolerance, hold):
     """Both magnet pages show point-specific fields when that mode is selected."""
-    form.addRow(mcd_control_fields("McdAcquisitionMode", (("Acquisition", mode),)))
+    acquisition = mcd_control_fields("McdAcquisitionMode", (("Acquisition", mode),))
+    alternate = QCheckBox("Alternate A/B order")
+    alternate.setChecked(True)
+    alternate.setToolTip(
+        "With two angles, alternate AB and BA in both modes, including the return sweep. "
+        "A is the first configured angle. Clear to repeat AB."
+    )
+    acquisition.layout().addWidget(mcd_control_actions("McdPointOrder", (alternate,)),
+                                   0, 1, Qt.AlignmentFlag.AlignBottom)
+    acquisition.layout().setColumnStretch(1, 1)
+    form.addRow(acquisition)
     form.addRow(mcd_control_fields("McdFieldEndpoints", (("Start field (T)", start), ("Stop field (T)", stop))))
     point_settings = mcd_control_fields("McdPointSettings", (("Point step", step), ("Point tolerance", tolerance)))
     stable_duration = mcd_control_fields("McdStableDuration", (("Stable for", hold),))
@@ -103,6 +114,7 @@ def add_mcd_field_settings(form, start, stop, mode, step, tolerance, hold):
 
     mode.currentIndexChanged.connect(show_point_settings)
     show_point_settings()
+    return alternate
 
 
 def _gate_pair(name, fields):

@@ -17,10 +17,12 @@ def _boundary(widget):
     return widget
 
 
-def _label(text, *, muted=False):
+def _label(text, *, muted=False, wrap=True):
     label = QLabel(text)
     label.setProperty("quickSectionBoundary", True)
-    label.setWordWrap(True)
+    label.setWordWrap(wrap)
+    if not wrap:
+        label.setMinimumWidth(1)  # Captions may clip instead of forcing horizontal overflow.
     if muted:
         set_style_role(label, 'text', tone='muted')
     return label
@@ -52,16 +54,22 @@ def _section(title, name):
     return group, layout
 
 
-def _row(layout, caption, source, name):
+def _form_grid(layout, columns=(1,)):
     grid = QGridLayout()
     grid.setContentsMargins(0, 0, 0, 0)
-    grid.setHorizontalSpacing(6)
-    label = _label(caption)
-    label.setBuddy(source)
-    grid.addWidget(label, 0, 0)
-    grid.addWidget(_field(source, name), 0, 1)
-    grid.setColumnStretch(1, 1)
+    grid.setHorizontalSpacing(8)
+    grid.setVerticalSpacing(5)
+    for column in columns:
+        grid.setColumnStretch(column, 1)
     layout.addLayout(grid)
+    return grid
+
+
+def _row(grid, row, caption, source, name):
+    label = _label(caption, wrap=False)
+    label.setBuddy(source)
+    grid.addWidget(label, row, 0)
+    grid.addWidget(_field(source, name), row, 1)
 
 
 def _matrix(layout, headings, rows, *, minimum):
@@ -104,23 +112,28 @@ class CalculatorLayout(QObject):
         self.grid.setVerticalSpacing(8)
 
         definition, definition_layout = _section("Sweep definition", "QuickCalculatorDefinition")
-        equation = _label("")
-        def update_equation(*args):
-            equation.setText(f"TG {calc._op_combo.currentText()} r × BG = constant")
-        calc._op_combo.currentTextChanged.connect(update_equation)
-        update_equation()
-        definition_layout.addWidget(equation)
-        operation = QGridLayout()
-        operation.setHorizontalSpacing(8)
-        operation.setVerticalSpacing(3)
-        for column, (title, source) in enumerate((("Sign", calc._op_combo), ("Ratio r", calc._ratio_spin))):
-            operation.addWidget(_label(title, muted=True), 0, column)
-            operation.addWidget(_field(source, title, minimum=60 if column == 0 else 110), 1, column)
-        operation.setColumnStretch(1, 1)
-        definition_layout.addLayout(operation)
-        _row(definition_layout, "Constant(s)", calc._constant_edit, "Condition constants")
-        _row(definition_layout, "Vbg step", calc._vbg_step_spin, "Vbg step")
-        _row(definition_layout, "Fixed Vbias", calc._vbias_spin, "Fixed Vbias")
+        # The controls themselves spell the condition: TG [sign] [r] × BG = D|F = [constant(s)].
+        equation = QHBoxLayout()
+        equation.setSpacing(6)
+        equation.addWidget(_label("TG", wrap=False))
+        sign = _field(calc._op_combo, "Sign", minimum=56)
+        sign.setMaximumWidth(64)
+        equation.addWidget(sign)
+        equation.addWidget(_field(calc._ratio_spin, "Ratio r", minimum=92), 2)
+        quantity = _label("", wrap=False)
+        def update_quantity(*args):
+            # D = TG + r·BG (doping), F = TG − r·BG (E-field).
+            plus = calc._op_combo.currentText() == "+"
+            quantity.setText(f"× BG = {'D' if plus else 'F'} =")
+            quantity.setToolTip("Constant doping D" if plus else "Constant E-field F")
+        calc._op_combo.currentTextChanged.connect(update_quantity)
+        update_quantity()
+        equation.addWidget(quantity)
+        equation.addWidget(_field(calc._constant_edit, "Condition constants", minimum=64), 3)
+        definition_layout.addLayout(equation)
+        form = _form_grid(definition_layout)
+        _row(form, 0, "Vbg step", calc._vbg_step_spin, "Vbg step")
+        _row(form, 1, "Fixed Vbias", calc._vbias_spin, "Fixed Vbias")
         bias = QHBoxLayout()
         bias.setSpacing(6)
         include = _field(calc._include_vbias_chk, "Include fixed Vbias", minimum=96)
@@ -130,9 +143,8 @@ class CalculatorLayout(QObject):
         calc._vbias_badge.setWordWrap(False)
         bias.addWidget(calc._vbias_badge)
         bias.addStretch(1)
-        definition_layout.addLayout(bias)
+        form.addLayout(bias, 2, 1)
         definition_layout.addWidget(calc._bias2_control)
-        definition_layout.addWidget(_label("D = TG + r·BG\nF = TG − r·BG", muted=True))
 
         limits, limits_layout = _section("Range limits", "QuickCalculatorLimits")
         self.limits_grid = _matrix(limits_layout, ("Minimum (V)", "Maximum (V)"), (
@@ -141,7 +153,7 @@ class CalculatorLayout(QObject):
             ("D", calc._doping_min_spin, calc._doping_max_spin),
             ("F", calc._efield_min_spin, calc._efield_max_spin),
         ), minimum=126)
-        limits_layout.addWidget(_label("Vtg / Vbg: gate voltages\nD / F: doping and E-field", muted=True))
+        limits_layout.addWidget(_label("D = TG + r·BG    F = TG − r·BG", muted=True))
 
         results, results_layout = _section("Calculated sweep", "QuickCalculatorResults")
         self.result_grid = QGridLayout()
@@ -160,21 +172,18 @@ class CalculatorLayout(QObject):
         ), minimum=110)
         calc._derived_range_lbl.setProperty("quickSectionBoundary", True)
         endpoint_layout.addWidget(calc._derived_range_lbl)
-        counts = QGridLayout()
-        counts.setHorizontalSpacing(8)
-        counts.setVerticalSpacing(3)
-        for column, (title, source) in enumerate((("Frames", calc._frames_spin), ("Repeat", calc._repeat_spin))):
-            counts.addWidget(_label(title, muted=True), 0, column)
-            counts.addWidget(_field(source, title, minimum=110), 1, column)
-            counts.setColumnStretch(column, 1)
-        output_layout.addLayout(counts)
-        steps = QHBoxLayout()
+        output = _form_grid(output_layout, (1, 3))
+        output.addWidget(_label("Frames", wrap=False), 0, 0)
+        output.addWidget(_field(calc._frames_spin, "Frames", minimum=90), 0, 1)
+        output.addWidget(_label("Repeat", wrap=False), 0, 2)
+        output.addWidget(_field(calc._repeat_spin, "Repeat", minimum=90), 0, 3)
         for source in (calc._vtg_step_lbl, calc._vbg_step_lbl):
             source.setProperty("quickSectionBoundary", True)
             source.setWordWrap(True)
-            steps.addWidget(source)
-        output_layout.addLayout(steps)
-        _row(output_layout, "Label", calc._condition_edit, "Condition label")
+        output.addWidget(calc._vtg_step_lbl, 1, 1)
+        output.addWidget(calc._vbg_step_lbl, 1, 2, 1, 2)
+        output.addWidget(_label("Label", wrap=False), 2, 0)
+        output.addWidget(_field(calc._condition_edit, "Condition label"), 2, 1, 1, 3)
         output_layout.addWidget(_field(calc._add_btn, "Add calculated rows to Batch"))
         calc._status_lbl.setProperty("quickSectionBoundary", True)
         output_layout.addWidget(calc._status_lbl)

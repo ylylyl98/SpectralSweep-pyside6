@@ -413,7 +413,11 @@ def _mcd_layout(panel, page_id):
         _compact_sections(scroll.widget())
         _workspace_surface(scroll.widget())
         scroll.widget().layout().setSpacing(6)
-    _workspace_surface(panel._splitter.widget(1))
+    display = panel._splitter.widget(1)
+    if page_id == "mcd":
+        _clear_group_title(display)
+        display.layout().setContentsMargins(12, 12, 12, 12)
+    _workspace_surface(display)
     # The 2100 condition table includes its input-mode selector and an index;
     # a little more width keeps every gate value on one inline band.
     panel._quick_pane_width = panel._mcd_pane_width

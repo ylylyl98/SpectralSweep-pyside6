@@ -101,19 +101,78 @@ class _ContinuousFakeController:
 class _ContinuousFakeOptical:
     wavelengths = [700.0, 701.0]
     def __init__(self, *, row_wavelengths=None, cancel_on=None):
+        self.position = 33.0
         self.events, self.acquire_count, self.cancel_on = [], 0, cancel_on
         self.row_wavelengths = row_wavelengths or self.wavelengths
     def prepare(self, stop_event): return self.wavelengths
-    def move_to(self, angle): self.events.append(("move", angle))
-    def get_position(self): self.events.append(("position",)); return 33.0
+    def move_to(self, angle):
+        self.position = angle
+        self.events.append(("move", angle))
+    def get_position(self): self.events.append(("position",)); return self.position
     def acquire(self, angle, label, stop_event):
         self.events.append(("acquire", angle)); self.acquire_count += 1
         if self.cancel_on == self.acquire_count: stop_event.set()
-        return list(self.row_wavelengths), [1.0, 3.0, 5.0] if len(self.row_wavelengths) == 3 else [1.0, 2.0], 33.0
+        return list(self.row_wavelengths), [1.0, 3.0, 5.0] if len(self.row_wavelengths) == 3 else [1.0, 2.0], self.position
     def cleanup(self): self.events.append(("cleanup",))
 
 
 class ContinuousContractTests(unittest.TestCase):
+    def test_continuous_order_and_field_records_across_turnaround(self):
+        for alternate, forward, backward in (
+            (True, "ABBA", "ABBA"), (True, "AB", "BA"), (False, "ABAB", "ABAB")
+        ):
+            with self.subTest(alternate=alternate, forward=forward), tempfile.TemporaryDirectory() as td:
+                samples = ([0.] * 5 + [.003] * (6 if len(forward) == 4 else 0)
+                           + [.006] * 5 + [.01] * 3 + [.007] * (6 if len(backward) == 4 else 0)
+                           + [.004] * 5 + [0.] * 4)
+                controller = _ContinuousFakeController([_safe_snapshot(v) for v in samples])
+                clock, optical = _ContinuousClock(), _ContinuousFakeOptical()
+                optical.position = 135.
+                events, labels = [], []
+                acquire = optical.acquire
+                def capture(angle, label, stop_event):
+                    labels.append(label)
+                    return acquire(angle, label, stop_event)
+                optical.acquire = capture
+                options = {} if alternate else {"alternate_ab_order": False}
+                worker = ContinuousWorker(controller, optical, 0., .01, [135., 45.], td,
+                                          bidirectional=True, clock=clock, sleep=clock.sleep, **options)
+                worker.set_callbacks(spectrum_event=events.append)
+                result = worker.run()
+                self.assertEqual(result["status"], "COMPLETED", result)
+                expected = forward + backward
+                angles = [135. if label == "A" else 45. for label in expected]
+                self.assertEqual("".join(labels), expected)
+                self.assertEqual("".join(e["label"] for e in events), expected)
+                self.assertEqual([e["direction"] for e in events],
+                                 ["forward"] * len(forward) + ["backward"] * len(backward))
+                self.assertEqual([e["requested_angle_deg"] for e in events], angles)
+                moves = [e[1] for e in optical.events if e[0] == "move"]
+                self.assertEqual(moves, [45., 135.] * (len(expected) // 4) if alternate else angles)
+                metadata = json.loads(Path(result["metadata_path"]).read_text(encoding="utf-8"))
+                self.assertEqual(metadata["alternate_ab_order"], alternate)
+                with open(result["csv_path"], newline="", encoding="utf-8") as stream:
+                    rows = list(csv.DictReader(stream))
+                self.assertEqual([float(row["rotation_angle_deg"]) for row in rows], angles)
+                for row, event in zip(rows, events):
+                    for key in ("B0_T", "B1_T", "Bmid_T"):
+                        self.assertEqual(float(row[key]), event[key])
+
+    def test_continuous_repeated_angle_is_rechecked_before_capture(self):
+        class DriftingOptical(_ContinuousFakeOptical):
+            def acquire(self, *args):
+                result = super().acquire(*args)
+                if self.acquire_count == 2:
+                    self.position += .5
+                return result
+
+        fields = [_safe_snapshot(v) for v in [0.] * 5 + [.003] * 6 + [.006] * 5 + [.01] * 3]
+        result, _, optical, folder = self._run_scripted(
+            fields, angles=(45., 135.), optical=DriftingOptical())
+        self.addCleanup(folder.cleanup)
+        self.assertEqual(result["status"], "COMPLETED", result)
+        self.assertEqual([e[1] for e in optical.events if e[0] == "move"], [45., 135., 135., 45.])
+
     def test_start_uses_position_budget_independently_and_publishes_preparation(self):
         from utils.config import AttoDRY2100Config
         controller = _ContinuousFakeController([_safe_snapshot(.01)] * 20)
@@ -159,6 +218,7 @@ class ContinuousContractTests(unittest.TestCase):
             ).run()
         self.assertEqual(result["status"], "FAILED")
         self.assertIn("preparation API", result["error"])
+        self.assertFalse(result["field_control_left_active"])
         self.assertEqual(constructed, [])
 
     def test_magnet_preparation_failure_is_terminal_in_metadata(self):
@@ -360,6 +420,7 @@ class ContinuousContractTests(unittest.TestCase):
         fields = [_safe_snapshot(.1)] * 100
         result, controller, optical, tempdir = self._run_scripted(fields)
         self.assertEqual(result["status"], "FAILED")
+        self.assertTrue(result["field_control_left_active"])
         self.assertEqual([event for event in controller.events if event == "stop"], [])
         self.assertNotIn("set:0.01", controller.events)
         self.assertEqual(optical.acquire_count, 0); self.assertEqual(controller.detach_calls, 0)
@@ -370,7 +431,7 @@ class ContinuousContractTests(unittest.TestCase):
 
     def test_endpoint_reached_is_accepted_before_expired_leg_watchdog(self):
         fields = ([_safe_snapshot(0.0)] * 5 +
-                  [_safe_snapshot(.002), _safe_snapshot(.003), _safe_snapshot(.01),
+                  [_safe_snapshot(.002), _safe_snapshot(.002), _safe_snapshot(.002),
                    _safe_snapshot(.01), _safe_snapshot(.01)])
         controller = _ContinuousFakeController(fields)
         clock = _ContinuousClock()
@@ -389,8 +450,43 @@ class ContinuousContractTests(unittest.TestCase):
                 sleep=clock.sleep, clock=clock,
             ).run()
         self.assertEqual(result["status"], "COMPLETED", result)
+        self.assertFalse(result["field_control_left_active"])
         self.assertGreater(clock.value, 2.0)
         self.assertNotIn("stop", controller.events)
+
+    def test_unconfirmed_endpoint_reads_do_not_bypass_leg_watchdog(self):
+        cases = (
+            ("before acquisition", (.01, .002) * 4, .75, 0),
+            ("after acquisition", (.002, .002, .002, .01, .002), 3.0, 1),
+        )
+        for phase, readings, snapshot_delay, expected_spectra in cases:
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as td:
+                clock = _ContinuousClock()
+                fields = [_safe_snapshot(0.0)] * 5
+                fields.extend(_safe_snapshot(field) for field in (*readings, .01, .01))
+                controller = _ContinuousFakeController(fields)
+                read_snapshot = controller.read_snapshot_async
+
+                def read_delayed_snapshot():
+                    if controller.target == .01:
+                        clock.sleep(snapshot_delay)
+                    return read_snapshot()
+
+                with mock.patch.object(controller, "read_snapshot_async", read_delayed_snapshot):
+                    result = ContinuousWorker(
+                        controller, _ContinuousFakeOptical(), 0.0, .01, [0.0], td,
+                        poll_interval_s=.01, gate_timeout_s=.3,
+                        operation_timeout_s=2.0, cleanup_timeout_s=1.0,
+                        sleep=clock.sleep, clock=clock,
+                    ).run()
+                metadata = json.loads(Path(result["metadata_path"]).read_text(encoding="utf-8"))
+                self.assertEqual(result["status"], "FAILED", result)
+                self.assertIn("made no progress", result["error"])
+                self.assertIn("last field 0.002 T", result["error"])
+                self.assertEqual(result["spectra_written"], expected_spectra)
+                self.assertFalse(result["field_control_left_active"])
+                self.assertTrue(metadata["magnet_stop_requested"])
+                self.assertEqual(controller.events.count("stop"), 1)
 
     def test_valid_progress_refreshes_leg_watchdog(self):
         fields = ([_safe_snapshot(0.0)] * 5 +
@@ -515,6 +611,7 @@ class ContinuousContractTests(unittest.TestCase):
         ]
         result, controller, optical, tempdir = self._run_scripted(fields, angles=(0.0, 90.0), optical=_ContinuousFakeOptical(cancel_on=2))
         self.assertIn(result["status"], {"CANCELLED", "FAILED"})
+        self.assertFalse(result["field_control_left_active"])
         self.assertEqual(optical.acquire_count, 2); self.assertEqual(controller.detach_calls, 0)
         self.assertEqual([event for event in controller.events if event == "stop"], ["stop"])
         self.assertEqual(result["spectra_written"], 1)

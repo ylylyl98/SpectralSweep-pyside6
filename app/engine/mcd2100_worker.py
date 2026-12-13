@@ -414,6 +414,7 @@ class MCD2100Worker:
         stem: str = "mcd2100_continuous",
         bidirectional: bool = False,
         point_pairing: bool = False,
+        alternate_ab_order: bool = True,
         point_step_t: float = 0.05,
         point_tolerance_t: float = 0.01,
         point_stable_s: float = 1.0,
@@ -460,6 +461,7 @@ class MCD2100Worker:
         self.stem = stem
         self.bidirectional = bool(bidirectional)
         self.point_pairing = bool(point_pairing)
+        self.alternate_ab_order = len(self.angles) == 2 and bool(alternate_ab_order)
         self.point_step_t = float(point_step_t)
         self.point_tolerance_t = float(point_tolerance_t)
         self.point_stable_s = float(point_stable_s)
@@ -992,11 +994,13 @@ class MCD2100Worker:
     def _station_pair(self):
         return getattr(self.optical, "station_pair", None)
 
-    def _capture_point(self, angle, acquisition_id, measured_angle, field_before, condition_index, leg, **scalars):
+    def _capture_point(self, angle, acquisition_id, measured_angle, field_before, condition_index, leg,
+                       *, polarization_label=None, **scalars):
         pair = self._station_pair
         if pair is None:
             try:
-                return _optical_acquire(self.optical, angle, str(angle), self.stop_event, acquisition_id)
+                return _optical_acquire(self.optical, angle, polarization_label or str(angle),
+                                        self.stop_event, acquisition_id)
             except LocalWinUSBScanCancelled as exc:
                 raise MCD2100Cancelled(str(exc)) from exc
         try:
@@ -1076,6 +1080,16 @@ class MCD2100Worker:
     def _write_legacy_metadata(self, path: Path, data: Mapping[str, Any], *, materialize=True) -> None:
         payload = {key: value for key, value in data.items() if not str(key).startswith("_")}
         if self.metadata_run is not None:
+            if not materialize and payload.get("point_pairing"):
+                # Only the active pair/file can change after it is appended.
+                # Keep every poll durable without revisiting finished points.
+                if not self.metadata_run.record_compatibility_progress(
+                    path.name, payload,
+                    append_only=("snapshots", "gate_conditions", "batch_file_paths", "gate_settling"),
+                    mutable_last=("point_pairs", "file_details"),
+                ):
+                    raise RuntimeError("shared compatibility metadata could not be recorded")
+                return
             payload = self.metadata_run.record_compatibility_state(path.name, payload)
             if payload is None:
                 raise RuntimeError("shared compatibility metadata could not be recorded")
@@ -1125,6 +1139,30 @@ class MCD2100Worker:
         )
         return min(100.0, max(0.0, 100.0 * completed_units / total_units))
 
+    @staticmethod
+    def _at_pair_angle(position: float, target: float) -> bool:
+        return math.isfinite(position) and abs((position - target + 180.0) % 360.0 - 180.0) <= 0.25
+
+    def _position_pair_angle(self, angle: float, *, check_first: bool) -> float:
+        position = getattr(self.optical, "get_position", None)
+        if not callable(position):
+            raise RuntimeError("A/B acquisition requires rotation position readback")
+        if check_first:
+            # Never assume the previous point's final angle is still valid.
+            observed = float(position())
+            if not math.isfinite(observed):
+                raise RuntimeError("Invalid rotation position readback")
+            if self._at_pair_angle(observed, angle):
+                return observed
+        self._check_cancelled()
+        move = getattr(self.optical, "move_to", None)
+        if callable(move):
+            move(angle)
+        observed = float(position())
+        if not self._at_pair_angle(observed, angle):
+            raise RuntimeError("Rotation did not reach the requested angle within 0.25 degrees")
+        return observed
+
     def _point_leg(self, *, leg, start, target, writer, stream, wavelengths, metadata,
                    condition_index=1, condition_count=1, verified_start_snapshot=None):
         points = field_points(start, target, self.point_step_t)
@@ -1165,27 +1203,26 @@ class MCD2100Worker:
             pair_id = str(uuid.uuid4())
             fields = []
             pair_records = metadata.setdefault("point_pairs", [])
+            # The run-wide count carries alternation across the turnaround.
+            # A and B always refer to the original angle slots, even on BA points.
+            order = "BA" if self.alternate_ab_order and len(pair_records) % 2 else "AB"
             pair = {"pair_id": pair_id, "target_t": point, "direction": direction,
-                    "condition_index": condition_index, "status": "incomplete", "spectra": []}
+                    "condition_index": condition_index, "planned_order": order,
+                    "status": "incomplete", "spectra": []}
             pair_records.append(pair)
-            for angle_index, angle in enumerate(self.angles):
+            for slot, label in enumerate(order):
                 self._check_cancelled()
-                move = getattr(self.optical, "move_to", None)
-                if callable(move):
-                    move(float(angle))
-                position = getattr(self.optical, "get_position", None)
-                if not callable(position):
-                    raise RuntimeError("Point pairing requires rotation position readback")
-                observed_angle = float(position())
-                if not math.isfinite(observed_angle) or abs((observed_angle - float(angle) + 180.0) % 360.0 - 180.0) > 0.25:
-                    raise RuntimeError("Rotation did not reach the requested angle within 0.25 degrees")
-                stability.reset()  # Rotation is not continuously monitored.
+                angle = self.angles[0 if label == "A" else 1]
+                observed_angle = self._position_pair_angle(
+                    angle, check_first=self.alternate_ab_order and slot == 0)
+                self._check_cancelled()
+                stability.reset()  # Require a full hold even when no move was needed.
                 sample_t0 = self._read_sample_temperature() if self.temperature_control_enabled else None
                 before = wait_stable()
                 timestamp_start = _utc_now()
                 acquisition_id = str(uuid.uuid4())
                 acquired = self._capture_point(angle, acquisition_id, observed_angle, before, condition_index, leg,
-                                               pair_id=pair_id, field_target_T=point)
+                                               polarization_label=label, pair_id=pair_id, field_target_T=point)
                 timestamp_end = _utc_now()
                 raw_wavelengths, raw_counts, measured_angle = acquired
                 if self._axis_unit == "pixel":
@@ -1224,9 +1261,8 @@ class MCD2100Worker:
                                  *([acquisition_id] if self._station_pair else counts)])
                 stream.flush(); os.fsync(stream.fileno())
                 metadata["spectra_written"] += 1
-                pair["spectra"].append({"acquisition_id": acquisition_id, "angle": angle,
+                pair["spectra"].append({"acquisition_id": acquisition_id, "angle": angle, "label": label,
                                         "field_before_t": before, "field_after_t": after})
-                label = "AB"[angle_index]
                 field = after if after is not None else before
                 self._emit_spectrum(wavelengths, counts, label, field, event={
                     "label": label, "wavelengths": list(wavelengths), "counts": list(counts),
@@ -1241,7 +1277,7 @@ class MCD2100Worker:
                     self.metadata_run.record_observation(
                         {"spectrum_index": metadata["spectra_written"], "acquisition_id": acquisition_id,
                          "pair_id": pair_id, "field_target_t": point, "B0_T": before, "B1_T": after,
-                         "label": "AB"[angle_index], "measured_angle_deg": measured_angle,
+                         "label": label, "requested_angle_deg": angle, "measured_angle_deg": measured_angle,
                          "direction": direction, "file_path": metadata.get("current_file_path")},
                         acquisition_id=acquisition_id, condition_id=f"condition-{condition_index}")
                 if error:
@@ -1251,7 +1287,7 @@ class MCD2100Worker:
                 if not isinstance(measured_angle, (int, float)) or not math.isfinite(float(measured_angle)):
                     pair.update(status="rejected", error="invalid rotation readback")
                     raise RuntimeError(pair["error"])
-                if abs((float(measured_angle) - float(angle) + 180.0) % 360.0 - 180.0) > 0.25:
+                if not self._at_pair_angle(float(measured_angle), angle):
                     pair.update(status="rejected", error="rotation readback outside tolerance")
                     raise RuntimeError(pair["error"])
                 fields.extend([before, after])
@@ -1314,8 +1350,16 @@ class MCD2100Worker:
             gate_snapshot = self._wait_gate(start, increasing=increasing)
         # Position the first polarization angle while the magnet is still at the
         # verified leg start. This prevents rotation time from consuming the ramp.
+        # Only complete cycles reach a new leg. Continue AB, BA across turns
+        # and gates using the run-wide count, without changing angle identities.
+        order = range(len(self.angles))
+        if self.alternate_ab_order and (metadata["spectra_written"] // 2) % 2:
+            order = order[::-1]
         first_angle_prepositioned = False
-        if self.angles:
+        if self.alternate_ab_order:
+            self._check_cancelled()
+            self._position_pair_angle(self.angles[order[0]], check_first=True)
+        elif self.angles:
             move = getattr(self.optical, "move_to", None)
             if callable(move):
                 move(float(self.angles[0]))
@@ -1340,6 +1384,15 @@ class MCD2100Worker:
                 best_progress_field = field
                 last_progress_at = self.clock()
 
+        def check_progress_timeout(field: float) -> None:
+            record_progress(field)
+            inactive_s = self.clock() - last_progress_at
+            if inactive_s > self.operation_timeout_s:
+                raise MCD2100FieldProgressTimeoutError(
+                    f"continuous field leg {leg} made no progress toward {target:g} T "
+                    f"for {inactive_s:.1f} s (last field {field:g} T)"
+                )
+
         while True:
             self._check_cancelled()
             field = self._read_field()
@@ -1350,6 +1403,7 @@ class MCD2100Worker:
                 snapshot = self._read_snapshot()
                 verified_field, _ = self._snapshot_values(snapshot)
                 if not self._direction_reached(verified_field, target, increasing):
+                    check_progress_timeout(verified_field)
                     previous_field = verified_field
                     continue
                 self._emit_progress(
@@ -1364,29 +1418,32 @@ class MCD2100Worker:
                 )
                 return snapshot
             self._check_direction_step(previous_field, field, target, increasing)
-            record_progress(field)
-            inactive_s = self.clock() - last_progress_at
-            if inactive_s > self.operation_timeout_s:
-                raise MCD2100FieldProgressTimeoutError(
-                    f"continuous field leg {leg} made no progress toward {target:g} T "
-                    f"for {inactive_s:.1f} s (last field {field:g} T)"
-                )
+            check_progress_timeout(field)
             previous_field = field
-            for angle_index, angle in enumerate(self.angles):
+            for slot, angle_index in enumerate(order):
                 self._check_cancelled()
-                move = getattr(self.optical, "move_to", None)
-                if first_angle_prepositioned and angle_index == 0:
-                    first_angle_prepositioned = False
-                elif callable(move):
-                    move(float(angle))
-                position = getattr(self.optical, "get_position", None)
-                measured_angle = float(position()) if callable(position) else float(angle)
+                angle = self.angles[angle_index]
+                label = chr(ord("A") + angle_index) if angle_index < 26 else str(angle_index + 1)
+                if self.alternate_ab_order:
+                    # Recheck the prepositioned or repeated angle before exposure.
+                    measured_angle = self._position_pair_angle(angle, check_first=slot == 0)
+                    self._check_cancelled()
+                else:
+                    move = getattr(self.optical, "move_to", None)
+                    if first_angle_prepositioned and slot == 0:
+                        first_angle_prepositioned = False
+                    elif callable(move):
+                        move(float(angle))
+                    position = getattr(self.optical, "get_position", None)
+                    measured_angle = float(position()) if callable(position) else float(angle)
                 sample_t0 = self._read_sample_temperature() if self.temperature_control_enabled else None
                 b0 = self._read_field()
                 timestamp_start = _utc_now()
                 acquisition_id = str(uuid.uuid4())
                 try:
-                    acquired = self._capture_point(angle, acquisition_id, measured_angle, b0, condition_index, leg)
+                    acquired = self._capture_point(
+                        angle, acquisition_id, measured_angle, b0, condition_index, leg,
+                        polarization_label=label if len(self.angles) == 2 else None)
                 except BaseException as exc:
                     if not self._local_winusb and self.stop_event.is_set() and self._station_pair is None:
                         raise MCD2100Cancelled(
@@ -1451,11 +1508,9 @@ class MCD2100Worker:
                 # immediately; durable metadata recording follows and must
                 # not delay the user's spectrum update.
                 self._emit_spectrum(
-                    wavelengths, counts,
-                    chr(ord("A") + angle_index) if angle_index < 26 else str(angle_index + 1),
-                    b1,
+                    wavelengths, counts, label, b1,
                     event={
-                        "label": chr(ord("A") + angle_index) if angle_index < 26 else str(angle_index + 1),
+                        "label": label,
                         "wavelengths": list(wavelengths), "counts": list(counts),
                         "requested_angle_deg": float(angle), "measured_angle_deg": measured_angle,
                         "acquisition_id": acquisition_id,
@@ -1469,7 +1524,7 @@ class MCD2100Worker:
                     self.metadata_run.record_observation(
                         {"spectrum_index": int(metadata["spectra_written"]),
                          "acquisition_id": acquisition_id,
-                         "label": chr(ord("A") + angle_index) if angle_index < 26 else str(angle_index + 1),
+                         "label": label,
                          "requested_angle_deg": float(angle),
                          "measured_angle_deg": measured_angle,
                          "B0_T": b0, "B1_T": b1, "Bmid_T": (b0 + b1) / 2.0,
@@ -1493,6 +1548,8 @@ class MCD2100Worker:
                     condition_count,
                 )
                 self._write_legacy_metadata(metadata["_path"], metadata, materialize=False)
+            if self.alternate_ab_order:
+                order = order[::-1]
             # Complete the angle cycle that started below the direction gate;
             # crossing during that cycle is retained as real data.  The next
             # loop performs the direction gate check.  Use the timing-critical
@@ -1504,6 +1561,7 @@ class MCD2100Worker:
                 safety_snapshot = self._read_snapshot()
                 verified_field, _ = self._snapshot_values(safety_snapshot)
                 if not self._direction_reached(verified_field, target, increasing):
+                    check_progress_timeout(verified_field)
                     previous_field = verified_field
                     continue
                 self._emit_progress(
@@ -1535,6 +1593,7 @@ class MCD2100Worker:
             "start_field_t": self.start_field_t, "stop_field_t": self.stop_field_t,
             "bidirectional": self.bidirectional, "spectra_written": 0,
             "point_pairing": self.point_pairing, "point_step_t": self.point_step_t,
+            "alternate_ab_order": self.alternate_ab_order,
             "point_tolerance_t": self.point_tolerance_t, "point_stable_s": self.point_stable_s,
             "completed_legs": 0, "snapshots": [], "_path": metadata_path,
             "requested_endpoints_t": [self.start_field_t, self.stop_field_t],
@@ -1941,5 +2000,9 @@ class MCD2100Worker:
                 "csv_path": str(csv_paths[0]), "csv_paths": list(csv_paths),
                 "file_details": file_details,
                 "metadata_path": str(metadata_path),
+                "field_control_left_active": (
+                    endpoint_timeout_only and self._magnet_command_issued
+                    and not metadata.get("magnet_stop_requested", False)
+                ),
                 "spectra_written": metadata["spectra_written"],
                 "completed_legs": metadata["completed_legs"]}

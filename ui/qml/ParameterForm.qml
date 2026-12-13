@@ -331,7 +331,8 @@ AppPane {
             Column {
                 id: stepper
                 x: number.width - width
-                width: 22
+                visible: !number.field.readOnly
+                width: visible ? 22 : 0
                 AppButton { text: "+"; width: 22; implicitHeight: input.height / 2; padding: 0; enabled: number.field.enabled && !number.field.readOnly; Accessible.name: "Increase " + number.field.fieldId; onClicked: number.field.stepBy(1) }
                 AppButton { text: "−"; width: 22; implicitHeight: input.height / 2; padding: 0; enabled: number.field.enabled && !number.field.readOnly; Accessible.name: "Decrease " + number.field.fieldId; onClicked: number.field.stepBy(-1) }
             }

@@ -1625,10 +1625,9 @@ class AttoDRY2100Controller(QObject):
             drained = None
         if drained is not None:
             result = drained
-        if result is not None:
-            self.display_temperature_updated.emit(
-                DisplayTelemetryUpdate(result, handle.completed_at, handle.generation)
-            )
+        self.display_temperature_updated.emit(
+            DisplayTelemetryUpdate(result, handle.completed_at, handle.generation)
+        )
         self._display_poll_cycle = None
         if self._display_polling_enabled:
             self._display_poll_timer.start(1000)

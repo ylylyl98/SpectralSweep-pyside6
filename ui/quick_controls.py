@@ -231,7 +231,7 @@ def install_workflow_controls(panel, title, buttons, *, status=None, legacy_foot
     if legacy_footer is not None:
         # Retain the source buttons/labels and their controller connections,
         # but release the old fixed band as soon as every command is forwarded.
-        panel.layout().removeWidget(legacy_footer)
+        legacy_footer.parentWidget().layout().removeWidget(legacy_footer)
         legacy_footer.hide()
     panel._quick_workflow_commands = widget
     return widget

@@ -30,7 +30,7 @@ from ui.mcd_workspace import (add_mcd_gate_settings, configure_mcd_workspace, mc
                               add_mcd_field_settings, populate_mcd_gate_entry)
 from ui.table_layout import batch_table_updates, fit_table_columns
 
-from app.engine.mcd2100_worker import MCD2100Worker
+from app.engine.mcd2100_worker import MCD2100Cancelled, MCD2100Worker
 from app.engine.magnet_preparation import (
     MagnetPreparationWorker, format_preparation_progress, preparation_mode_observation,
 )
@@ -58,8 +58,16 @@ from utils.mcd_common import (
 )
 
 
+def _operation_drained(handle) -> bool:
+    """Owner state can become terminal just before its futures are resolved."""
+    state = getattr(getattr(handle, "state", None), "name", "")
+    terminal = state in {"SUCCEEDED", "FAILED", "CANCELLED"}
+    return (terminal or state == "TIMED_OUT_DRAINING") and bool(
+        getattr(handle, "drained_done", terminal)
+    )
+
+
 class _LightFieldRotationService:
-    _ACQUISITION_ABORT_TIMEOUT_S = 5.0
     """Narrow optical/gate contract used by the continuous worker."""
 
     def __init__(self, lf6_controller, rotation_controller, rotator: str = "rot1", smu_controller=None):
@@ -199,7 +207,7 @@ class _LightFieldRotationService:
 
     def acquire(self, angle, _label, stop_event, acquisition_id=None):
         if stop_event.is_set():
-            raise RuntimeError("measurement cancelled")
+            raise MCD2100Cancelled("measurement cancelled")
         spectrometer = getattr(self._lf6, "adapter", None)
         if spectrometer is None:
             raise RuntimeError("LightField spectrometer is unavailable")
@@ -213,34 +221,35 @@ class _LightFieldRotationService:
                 if acquisition_id:
                     context["acquisition_id"] = str(acquisition_id)
                 set_lightfield_context(self._lf6, **context)
+                if stop_event.is_set():
+                    raise MCD2100Cancelled("measurement cancelled")
                 result["value"] = spectrometer.acquire()
             except BaseException as exc:
                 result["error"] = exc
             finally:
                 completed.set()
 
-        capture_thread = threading.Thread(
-            target=capture, name="LightFieldCapture", daemon=True
-        )
+        capture_thread = threading.Thread(target=capture, name="LightFieldCapture", daemon=False)
         capture_thread.start()
-        while not completed.wait(0.05):
-            if local_winusb or not stop_event.is_set():
-                # Local capture observes the shared stop event. Keep this worker
-                # in the run until the native request returns from draining.
-                continue
-            abort = getattr(spectrometer, "abort_acquisition", None)
-            try:
-                aborted = bool(abort()) if callable(abort) else False
-            except Exception:
-                aborted = False
-            if not completed.wait(self._ACQUISITION_ABORT_TIMEOUT_S):
-                detail = "LightField abort was not acknowledged" if aborted else (
-                    "LightField exposes no acquisition-abort operation"
-                )
-                raise RuntimeError(
-                    f"LightField acquisition did not stop after cancellation: {detail}"
-                )
-            raise RuntimeError("measurement cancelled during LightField acquisition")
+        cancelled_during_capture = False
+        if not local_winusb:
+            while not completed.wait(0.05):
+                if stop_event.is_set():
+                    cancelled_during_capture = not completed.is_set()
+                    break
+            if cancelled_during_capture:
+                abort = getattr(spectrometer, "abort_acquisition", None)
+                if callable(abort):
+                    try:
+                        abort()
+                    except Exception:
+                        # The capture guard can reject Stop while the SDK is busy.
+                        pass
+        # Stop acknowledgement alone cannot end native capture or metadata
+        # work. Retain workflow ownership until the capture thread exits.
+        capture_thread.join()
+        if cancelled_during_capture:
+            raise MCD2100Cancelled("measurement cancelled during LightField acquisition")
         if "error" in result:
             raise result["error"]
         raw = result.get("value")
@@ -347,6 +356,7 @@ class _Runner(QObject):
     def __init__(self, worker):
         super().__init__()
         self.worker = worker
+        self.work_finished = threading.Event()
         setter = getattr(worker, "set_callbacks", None)
         if callable(setter):
             callbacks = dict(progress=self.progress.emit, spectrum=self.spectrum.emit,
@@ -364,6 +374,8 @@ class _Runner(QObject):
             result = self.worker.run()
         except BaseException as exc:
             result = {"status": "FAILED", "error": str(exc), "spectra_written": 0}
+        finally:
+            self.work_finished.set()
         run = getattr(self.worker, "metadata_run", None)
         if run is not None:
             # A terminal write can itself raise after the CSV has been saved.
@@ -433,6 +445,7 @@ class MCD2100Panel(QWidget):
         self._last_telemetry_time = None
         self._last_magnet_success_at = None
         self._last_temperature_success_at = None
+        self._last_temperature_observation_at = None
         self._telemetry_cycle = None
         self._telemetry_generation = None
         self._last_sample_temperature_k: Optional[float] = None
@@ -452,6 +465,9 @@ class MCD2100Panel(QWidget):
         self._metadata_terminal_failed = False
         self._connect_handle = None
         self._disconnect_handle = None
+        self._field_stop_offer = None
+        self._field_stop_handle = None
+        self._field_stop_prompt_open = False
         self._temperature_apply_handle = None
         self._temperature_monitor_handle = None
         self._ramp_tables_handle = None
@@ -469,6 +485,8 @@ class MCD2100Panel(QWidget):
         # Once shutdown starts, queued connection/cycle callbacks must not
         # start another automatic diagnostic read.
         self._closing = False
+        self._shutdown_restore_state = None
+        self._shutdown_wait_sensor = False
         self._workflow_intent = None
         self._workflow_intent_token = 0
         self._workflow_waiting_drain = False
@@ -641,9 +659,9 @@ class MCD2100Panel(QWidget):
             lambda _index: self.point_pairing.setChecked(self._acquisition_mode.currentData() == "point_pairing"))
         self.point_pairing.toggled.connect(
             lambda checked: self._acquisition_mode.setCurrentIndex(1 if checked else 0))
-        add_mcd_field_settings(sweep_form, self.start_field, self.stop_field,
-                               self._acquisition_mode, self.point_step,
-                               self.point_tolerance, self.point_stable)
+        self.alternate_ab_order = add_mcd_field_settings(
+            sweep_form, self.start_field, self.stop_field, self._acquisition_mode,
+            self.point_step, self.point_tolerance, self.point_stable)
         sweep_form.addRow(mcd_readouts("McdSweepMode", (("Sweep mode", self.round_trip_notice),)))
 
         rotation_group = QGroupBox("Rotation")
@@ -652,6 +670,7 @@ class MCD2100Panel(QWidget):
         rotation_form.setContentsMargins(8, 6, 8, 6)
         rotation_form.setVerticalSpacing(4)
         self.angles = QLineEdit("45, 135")
+        self.angles.textChanged.connect(self._update_ab_order_enabled)
         self.rotator = QComboBox()
         slots = getattr(self._rotation, "logical_slots", None)
         if callable(slots):
@@ -977,7 +996,7 @@ class MCD2100Panel(QWidget):
         self.prepare_magnet_btn = QPushButton("Prepare magnet")
         self.prepare_magnet_btn.setToolTip("Prepare the magnet automatically before starting MCD")
         self.stop_btn = QPushButton("Stop / Cancel")
-        for button in (self.start_btn, self.stop_btn):
+        for button in (self.start_btn, self.stop_btn, self.prepare_magnet_btn):
             button.setMinimumHeight(36)
         set_style_role(self.start_btn, 'runAction')
         set_style_role(self.stop_btn, 'stopAction')
@@ -985,7 +1004,6 @@ class MCD2100Panel(QWidget):
         controls.addWidget(self.stop_btn)
         controls.addWidget(self.prepare_magnet_btn)
         self._run_footer = run_group
-        layout.insertWidget(0, run_group)
 
         status_group = QGroupBox("Status / Progress / Log")
         status_layout = QVBoxLayout(status_group)
@@ -1067,6 +1085,7 @@ class MCD2100Panel(QWidget):
         self._plot_log_splitter.setSizes([520, 140])
         bind_log_toggle(self._show_log_chk, self._plot_log_splitter, self._log)
         display_layout.addWidget(self._plot_log_splitter, 1)
+        display_layout.addWidget(run_group)
         self._splitter.addWidget(display)
         self._splitter.setStretchFactor(0, 1)
         self._splitter.setStretchFactor(1, 1)
@@ -1167,6 +1186,7 @@ class MCD2100Panel(QWidget):
         enabled = (
             self.temperature_control_enabled.isChecked()
             and self.worker is None
+            and self._field_stop_handle is None
             and self._workflow_intent is None
             and not recovery
             and not control_pending
@@ -1196,7 +1216,8 @@ class MCD2100Panel(QWidget):
 
     @Slot()
     def apply_temperature(self) -> None:
-        if (self._temperature_apply_handle is not None
+        if (self._closing or self._field_stop_handle is not None
+                or self._temperature_apply_handle is not None
                 or self._ramp_tables_handle is not None
                 or self._workflow_intent is not None):
             return
@@ -1218,6 +1239,7 @@ class MCD2100Panel(QWidget):
         target = float(self.sample_target.value())
         ramp_rate = float(self.sample_ramp_rate.value())
         if self._last_sample_setpoint_k is not None and abs(target - self._last_sample_setpoint_k) >= 25.0:
+            generation = getattr(self.controller, "generation", None)
             answer = QMessageBox.question(
                 self,
                 "Confirm large temperature change",
@@ -1226,6 +1248,10 @@ class MCD2100Panel(QWidget):
                 QMessageBox.StandardButton.No,
             )
             if answer != QMessageBox.StandardButton.Yes:
+                return
+            if (generation != getattr(self.controller, "generation", None)
+                    or self._workflow_admission_error("apply_temperature") is not None
+                    or self._pending_work_snapshot().pending):
                 return
         configure = getattr(self.controller, "configure_sample_temperature_async", None)
         if not callable(configure):
@@ -1250,9 +1276,7 @@ class MCD2100Panel(QWidget):
         handle = self._temperature_apply_handle
         if handle is None:
             return
-        state = getattr(getattr(handle, "state", None), "name", "")
-        if state not in {"SUCCEEDED", "FAILED", "CANCELLED"} and not (
-                state == "TIMED_OUT_DRAINING" and bool(getattr(handle, "drained_done", False))):
+        if not _operation_drained(handle):
             QTimer.singleShot(20, self._poll_apply_temperature)
             return
         self._temperature_apply_handle = None
@@ -1260,6 +1284,10 @@ class MCD2100Panel(QWidget):
             snapshot = handle.result(timeout=0)
             handle.wait_drained(timeout=0)
         except Exception as exc:
+            self._on_temperature_snapshot(
+                None, completed_at=getattr(handle, "completed_at", None),
+                generation=getattr(handle, "generation", None),
+            )
             self.temperature_apply_status.setText("Apply failed")
             self._show_error(f"Temperature apply failed: {exc}")
         else:
@@ -1267,7 +1295,10 @@ class MCD2100Panel(QWidget):
             invalidate = getattr(self.controller, "invalidate_display_cache", None)
             if callable(invalidate):
                 invalidate("temperature")
-            self._on_temperature_snapshot(snapshot)
+            self._on_temperature_snapshot(
+                snapshot, completed_at=getattr(handle, "completed_at", None),
+                generation=getattr(handle, "generation", None),
+            )
             self._append_log(
                 f"Sample temperature target applied immediately: "
                 f"{self._applied_sample_target_k:g} K"
@@ -1277,19 +1308,17 @@ class MCD2100Panel(QWidget):
         self._refresh_controls()
 
     def _temperature_is_stable(self, snapshot) -> bool:
-        sample = getattr(snapshot, "sample_temperature_k", None)
-        setpoint = getattr(snapshot, "sample_setpoint_k", None)
+        sample = self._valid_temperature(getattr(snapshot, "sample_temperature_k", None))
+        setpoint = self._valid_temperature(getattr(snapshot, "sample_setpoint_k", None))
         active = getattr(snapshot, "sample_control_active", None)
-        if not all(
-            isinstance(value, (int, float)) and math.isfinite(float(value))
-            for value in (sample, setpoint)
-        ) or active is not True:
+        if sample is None or setpoint is None or active is not True:
             return False
-        return abs(float(sample) - float(setpoint)) <= float(self.temperature_tolerance.value())
+        return abs(sample - setpoint) <= float(self.temperature_tolerance.value())
 
     def _monitor_applied_temperature(self) -> None:
         if (
-            not self._connected or self.worker is not None
+            self._closing or not self._connected or self.worker is not None
+            or self._field_stop_handle is not None
             or self._temperature_apply_handle is not None
             or self._temperature_monitor_handle is not None
             or self._ramp_tables_handle is not None
@@ -1304,6 +1333,7 @@ class MCD2100Panel(QWidget):
             self._temperature_monitor_handle = read(source="monitor")
         except Exception as exc:
             self._temperature_monitor_timer.stop()
+            self._on_temperature_snapshot(None)
             self._show_error(f"Temperature telemetry failed: {exc}")
             return
         QTimer.singleShot(0, self._poll_applied_temperature)
@@ -1312,9 +1342,7 @@ class MCD2100Panel(QWidget):
         handle = self._temperature_monitor_handle
         if handle is None:
             return
-        state = getattr(getattr(handle, "state", None), "name", "")
-        if state not in {"SUCCEEDED", "FAILED", "CANCELLED"} and not (
-                state == "TIMED_OUT_DRAINING" and bool(getattr(handle, "drained_done", False))):
+        if not _operation_drained(handle):
             QTimer.singleShot(20, self._poll_applied_temperature)
             return
         self._temperature_monitor_handle = None
@@ -1330,6 +1358,10 @@ class MCD2100Panel(QWidget):
                 snapshot = handle.wait_drained(timeout=0)
             except Exception:
                 self._temperature_monitor_timer.stop()
+                self._on_temperature_snapshot(
+                    None, completed_at=getattr(handle, "completed_at", None),
+                    generation=getattr(handle, "generation", None),
+                )
                 self._show_error(f"Temperature telemetry failed: {exc}")
                 return
             self._on_temperature_snapshot(
@@ -1696,6 +1728,9 @@ class MCD2100Panel(QWidget):
         return combo
 
     def _seed_condition_table(self, conditions: list[dict]) -> None:
+        if self._gate_edit_row is not None:
+            self._gate_edit_row = None
+            self._update_gate_entry()
         self._updating_table = True
         try:
             self._condition_table.setRowCount(max(1, len(conditions)))
@@ -1858,7 +1893,8 @@ class MCD2100Panel(QWidget):
             return
         self._gate_entry_rows = rows
         count = len(rows)
-        action = "Replace selected with" if self._gate_edit_row is not None else "Add"
+        edit_row = self._gate_edit_row
+        action = "Add" if edit_row is None else f"Replace row {edit_row + 1} with"
         self._gate_entry_add.setText(f"{action} {count} row{'s' if count != 1 else ''}")
         self._gate_entry_add.setEnabled(True)
         set_style_role(self._gate_entry_status, '')
@@ -2043,6 +2079,7 @@ class MCD2100Panel(QWidget):
         self._gate_edit_row = None
         self._update_condition_table_height()
         self._update_condition_preview()
+        self._update_gate_entry()
 
     def _move_condition(self, delta: int) -> None:
         table = self._condition_table
@@ -2076,6 +2113,7 @@ class MCD2100Panel(QWidget):
             table.viewport().update()
         self._gate_edit_row = None
         self._update_condition_preview()
+        self._update_gate_entry()
 
     @staticmethod
     def _finite_list(text: str, label: str) -> list[float]:
@@ -2086,6 +2124,13 @@ class MCD2100Panel(QWidget):
         if not values or any(not math.isfinite(value) for value in values):
             raise ValueError(f"{label} must be a non-empty finite list")
         return values
+
+    def _update_ab_order_enabled(self, text: str) -> None:
+        try:
+            angles = self._finite_list(text, "Angles")
+        except ValueError:
+            angles = []
+        self.alternate_ab_order.setEnabled(len(angles) == 2)
 
     def _continuous_settings(self):
         return {
@@ -2129,6 +2174,7 @@ class MCD2100Panel(QWidget):
     def apply_saved_experiment_settings(self, settings: dict, *, keys_only: bool = False) -> dict:
         allowed = {
             "point_pairing": lambda v: self.point_pairing.setChecked(bool(v)),
+            "alternate_ab_order": lambda v: self.alternate_ab_order.setChecked(bool(v)),
             "point_step_mt": lambda v: self.point_step.setValue(float(v)),
             "point_tolerance_mt": lambda v: self.point_tolerance.setValue(float(v)),
             "point_stable_s": lambda v: self.point_stable.setValue(float(v)),
@@ -2162,6 +2208,8 @@ class MCD2100Panel(QWidget):
         }
         if keys_only:
             return {"supported_keys": ["paired_recipes", *allowed]}
+        if "point_pairing" in settings and "alternate_ab_order" not in settings:
+            self.alternate_ab_order.setChecked(True)
         self._pair_controls.restore_measurement_mode(settings.get("paired_recipes"))
         skipped = []
         for key, value in dict(settings or {}).items():
@@ -2177,6 +2225,15 @@ class MCD2100Panel(QWidget):
                 skipped.append(key)
         self._update_condition_editable()
         return {"applied": [k for k in settings if k not in skipped], "skipped": skipped}
+
+    def _point_pairing_settings(self) -> dict:
+        return {
+            "point_pairing": self.point_pairing.isChecked(),
+            "alternate_ab_order": self.alternate_ab_order.isChecked(),
+            "point_step_mt": self.point_step.value(),
+            "point_tolerance_mt": self.point_tolerance.value(),
+            "point_stable_s": self.point_stable.value(),
+        }
 
     def capture_session_state(self) -> dict:
         raw_conditions = self._condition_rows_raw()
@@ -2199,10 +2256,7 @@ class MCD2100Panel(QWidget):
             "gate_conditions": conditions,
             "condition_drafts": raw_conditions,
             "gate_batches": list(self._gate_batch_provenance),
-            "point_pairing": self.point_pairing.isChecked(),
-            "point_step_mt": self.point_step.value(),
-            "point_tolerance_mt": self.point_tolerance.value(),
-            "point_stable_s": self.point_stable.value(),
+            **self._point_pairing_settings(),
             "mcd2100_settings_version": 4,
             "gate_mode": self._gate_mode.currentData(),
             "gate_ratio": ratio,
@@ -2259,6 +2313,7 @@ class MCD2100Panel(QWidget):
             pass
         if "point_pairing" in state:
             self.point_pairing.setChecked(bool(state["point_pairing"]))
+            self.alternate_ab_order.setChecked(bool(state.get("alternate_ab_order", True)))
         for widget, key in ((self.point_step, "point_step_mt"),
                             (self.point_tolerance, "point_tolerance_mt"),
                             (self.point_stable, "point_stable_s")):
@@ -2399,7 +2454,8 @@ class MCD2100Panel(QWidget):
             return "Wait for the current operation to finish"
         if self._workflow_intent is not None and self._workflow_intent is not intent:
             return "Wait for the current operation to finish"
-        if self._ramp_tables_handle is not None or self._temperature_apply_handle is not None:
+        if (self._ramp_tables_handle is not None or self._temperature_apply_handle is not None
+                or self._field_stop_handle is not None):
             return "Wait for the current operation to finish"
         if self._externally_busy:
             return "Another MCD workflow is using the shared instruments"
@@ -2541,7 +2597,7 @@ class MCD2100Panel(QWidget):
 
     @Slot()
     def connect_instrument(self):
-        if self._connect_handle is not None or self._connected:
+        if self._closing or self._connect_handle is not None or self._connected:
             return
         self.connection_status.setText(
             "Reconnecting telemetry…" if self._detached_after_completion else "Connecting…"
@@ -2563,9 +2619,7 @@ class MCD2100Panel(QWidget):
         handle = self._connect_handle
         if handle is None:
             return
-        state = getattr(getattr(handle, "state", None), "name", "")
-        if state not in {"SUCCEEDED", "FAILED", "CANCELLED"} and not (
-                state == "TIMED_OUT_DRAINING" and bool(getattr(handle, "drained_done", False))):
+        if not _operation_drained(handle):
             QTimer.singleShot(20, self._poll_connect)
             return
         self._connect_handle = None
@@ -2584,9 +2638,10 @@ class MCD2100Panel(QWidget):
     @Slot()
     def disconnect_instrument(self):
         if (
-            not self._connected or self.worker is not None
+            self._closing or not self._connected or self.worker is not None
             or self._ramp_tables_handle is not None
             or self._disconnect_handle is not None
+            or self._field_stop_handle is not None
             or self._temperature_apply_handle is not None
             or self._workflow_intent is not None
             or bool(getattr(self.controller, "mode_recovery_required", False))
@@ -2607,9 +2662,7 @@ class MCD2100Panel(QWidget):
         handle = self._disconnect_handle
         if handle is None:
             return
-        state = getattr(getattr(handle, "state", None), "name", "")
-        if state not in {"SUCCEEDED", "FAILED", "CANCELLED"} and not (
-                state == "TIMED_OUT_DRAINING" and bool(getattr(handle, "drained_done", False))):
+        if not _operation_drained(handle):
             QTimer.singleShot(20, self._poll_disconnect)
             return
         self._disconnect_handle = None
@@ -2625,12 +2678,13 @@ class MCD2100Panel(QWidget):
 
     @Slot()
     def refresh_telemetry(self):
-        if self._workflow_intent is not None:
+        if self._closing or self._workflow_intent is not None:
             return
         control_pending = self._pending_work_snapshot().control_pending
         if (
             not self._connected or self._ramp_tables_handle is not None
             or self.worker is not None or self._temperature_apply_handle is not None
+            or self._field_stop_handle is not None
             or self._telemetry_cycle is not None
             or bool(getattr(self.controller, "mode_recovery_required", False))
             or control_pending
@@ -2704,6 +2758,11 @@ class MCD2100Panel(QWidget):
                     self._on_snapshot(result, completed_at=completed_at)
                 else:
                     self._on_temperature_snapshot(result, completed_at=completed_at)
+            elif group == "temperature":
+                self._on_temperature_snapshot(
+                    None, completed_at=getattr(handle, "completed_at", None),
+                    generation=cycle["generation"],
+                )
             cycle["done"].add(group)
         if len(cycle["done"]) < 2:
             QTimer.singleShot(20, lambda: self._poll_telemetry(cycle))
@@ -2731,9 +2790,7 @@ class MCD2100Panel(QWidget):
         self._refresh_controls()
 
     def _poll_temperature_telemetry(self, handle):
-        state = getattr(getattr(handle, "state", None), "name", "")
-        if state not in {"SUCCEEDED", "FAILED", "CANCELLED"} and not (
-                state == "TIMED_OUT_DRAINING" and bool(getattr(handle, "drained_done", False))):
+        if not _operation_drained(handle):
             QTimer.singleShot(20, lambda: self._poll_temperature_telemetry(handle))
             return
         try:
@@ -2767,7 +2824,7 @@ class MCD2100Panel(QWidget):
     def _start_ramp_tables_read(self, *, auto=False):
         if self._closing or self._workflow_intent is not None or self._workflow_waiting_drain:
             return
-        if self._ramp_tables_handle is not None:
+        if self._ramp_tables_handle is not None or self._field_stop_handle is not None:
             return
         generation = getattr(self.controller, "generation", None)
         if auto and (not self._ramp_auto_pending or self._ramp_auto_attempted
@@ -3048,6 +3105,7 @@ class MCD2100Panel(QWidget):
             self._refresh_controls()
             return
         self._connected = True
+        self._field_stop_offer = None
         if (self._ramp_tables_cache_generation is not None
                 and generation != self._ramp_tables_cache_generation):
             self._ramp_tables_cache_valid = False
@@ -3058,7 +3116,7 @@ class MCD2100Panel(QWidget):
         self._detached_after_completion = False
         self._telemetry_cycle = None
         self._last_magnet_success_at = None
-        self._last_temperature_success_at = None
+        self._reset_temperature_readbacks("Awaiting temperature telemetry")
         host = getattr(identity, "host", "") if identity is not None else ""
         self.connection_status.setText(f"Connected{f' — {host}' if host else ''}")
         set_style_role(self.connection_status, 'text', tone='success')
@@ -3083,6 +3141,7 @@ class MCD2100Panel(QWidget):
         # was installed (for example, an idle worker handoff).
         self._workflow_restore_state = None
         self._connected = False
+        self._field_stop_offer = None
         self._ramp_auto_pending = False
         self._ramp_tables_cache_valid = False
         if self._ramp_tables_report is not None:
@@ -3097,12 +3156,9 @@ class MCD2100Panel(QWidget):
         polling = getattr(self.controller, "set_polling_enabled", None)
         if callable(polling):
             polling(False)
-        self._temperature_monitor_timer.stop()
-        self._temperature_monitor_handle = None
-        self.sample_temperature_setpoint_value.setText("N/A")
-        self.temperature_apply_status.setText("Disconnected")
         if self._last_magnet_success_at is not None or self._last_temperature_success_at is not None:
             self.telemetry_note.setText("Telemetry values are last-known, not live")
+        self._reset_temperature_readbacks("Disconnected")
         if self._detached_after_completion:
             self._show_completed_detach()
         else:
@@ -3146,6 +3202,7 @@ class MCD2100Panel(QWidget):
         self._restore_workflow_display_state()
 
     def _show_completed_detach(self):
+        self._reset_temperature_readbacks("Detached")
         self.connection_status.setText("Detached — magnet left at final field")
         set_style_role(self.connection_status, 'text', tone='warning')
         self.connect_btn.setText("Reconnect telemetry")
@@ -3204,8 +3261,38 @@ class MCD2100Panel(QWidget):
         if self._connected:
             self._refresh_telemetry_age()
 
+    def _reset_temperature_readbacks(self, status: str) -> None:
+        self._temperature_monitor_timer.stop()
+        self._temperature_monitor_handle = None
+        self._temperature_apply_handle = None
+        self._applied_sample_target_k = None
+        self._last_temperature_success_at = None
+        self._last_temperature_observation_at = None
+        self._set_sample_temperature_readbacks(None, None)
+        self.vti_temperature_value.setText("N/A")
+        self.sample_temperature_control_value.setText("N/A")
+        self.temperature_apply_status.setText(status)
+
+    @staticmethod
+    def _valid_temperature(value):
+        if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value) and value > 0):
+            return float(value)
+        return None
+
+    def _set_sample_temperature_readbacks(self, sample, setpoint) -> None:
+        previous_sample = self._last_sample_temperature_k
+        self._last_sample_temperature_k = sample
+        self._last_sample_setpoint_k = setpoint
+        self.sample_temperature_value.setText(f"{sample:.6g} K" if sample is not None else "N/A")
+        self.sample_temperature_setpoint_value.setText(f"{setpoint:.6g} K" if setpoint is not None else "N/A")
+        if previous_sample != sample:
+            self._update_condition_temperature()
+
     @Slot(object)
     def _on_temperature_snapshot(self, snapshot, *, completed_at=None, generation=None):
+        if self._closing or not self._connected:
+            return
         generation = generation if generation is not None else getattr(snapshot, "generation", None)
         if hasattr(snapshot, "value") and hasattr(snapshot, "completed_at"):
             completed_at = snapshot.completed_at
@@ -3214,36 +3301,34 @@ class MCD2100Panel(QWidget):
         if (generation is not None and current_generation is not None
                 and generation != current_generation):
             return
-        self._last_temperature_success_at = completed_at if completed_at is not None else time.monotonic()
-        def display(value):
-            return (
-                f"{float(value):.6g} K"
-                if isinstance(value, (int, float)) and math.isfinite(float(value)) else "N/A"
-            )
-        sample_temperature = getattr(snapshot, "sample_temperature_k", None)
-        self.sample_temperature_value.setText(display(sample_temperature))
-        if isinstance(sample_temperature, (int, float)) and math.isfinite(float(sample_temperature)):
-            self._last_sample_temperature_k = float(sample_temperature)
-            self._update_condition_temperature()
-        self.vti_temperature_value.setText(
-            display(getattr(snapshot, "vti_temperature_k", None))
-        )
-        sample_setpoint = getattr(snapshot, "sample_setpoint_k", None)
-        self.sample_temperature_setpoint_value.setText(display(sample_setpoint))
-        if isinstance(sample_setpoint, (int, float)) and math.isfinite(float(sample_setpoint)):
-            self._last_sample_setpoint_k = float(sample_setpoint)
+        observed_at = completed_at if completed_at is not None else time.monotonic()
+        if (self._last_temperature_observation_at is not None
+                and observed_at < self._last_temperature_observation_at):
+            return
+        self._last_temperature_observation_at = observed_at
+        if isinstance(snapshot, dict):
+            snapshot = SimpleNamespace(**snapshot)
+        sample_temperature = self._valid_temperature(getattr(snapshot, "sample_temperature_k", None))
+        sample_setpoint = self._valid_temperature(getattr(snapshot, "sample_setpoint_k", None))
+        if sample_temperature is not None:
+            self._last_temperature_success_at = observed_at
+        self._set_sample_temperature_readbacks(sample_temperature, sample_setpoint)
+        vti_temperature = self._valid_temperature(getattr(snapshot, "vti_temperature_k", None))
+        self.vti_temperature_value.setText(f"{vti_temperature:.6g} K" if vti_temperature is not None else "N/A")
         active = getattr(snapshot, "sample_control_active", None)
         self.sample_temperature_control_value.setText(
             "Active" if active is True else "Inactive" if active is False else "N/A"
         )
-        if active is not True:
+        if active is None:
+            self.temperature_apply_status.setText("Temperature telemetry unavailable")
+        elif active is False:
             self.temperature_apply_status.setText("Control inactive")
         elif self._temperature_is_stable(snapshot):
             self.temperature_apply_status.setText(
                 f"Stable at {float(sample_temperature):.6g} K"
             )
-        elif isinstance(sample_setpoint, (int, float)) and math.isfinite(float(sample_setpoint)):
-            self.temperature_apply_status.setText(f"Ramping to {float(sample_setpoint):.6g} K")
+        elif sample_setpoint is not None:
+            self.temperature_apply_status.setText(f"Ramping to {sample_setpoint:.6g} K")
         else:
             self.temperature_apply_status.setText("Temperature control active")
 
@@ -3328,6 +3413,7 @@ class MCD2100Panel(QWidget):
             thread.started.connect(runner.run)
             runner.finished.connect(self.terminal)
             runner.finished.connect(thread.quit, Qt.ConnectionType.DirectConnection)
+            thread.finished.connect(runner.deleteLater)
             thread.finished.connect(self._thread_finished)
             # Publish panel ownership only after all pre-start construction
             # and signal wiring has succeeded.
@@ -3355,10 +3441,13 @@ class MCD2100Panel(QWidget):
         if not self._interlock_held:
             self._interlock_held = True
             self.run_state_changed.emit(True)
+        stop_offer = self._field_stop_offer
+        self._field_stop_offer = None
         self._refresh_controls()
         try:
             self.thread.start()
         except Exception:
+            self._field_stop_offer = stop_offer
             self.worker = self.runner = self.thread = None
             runner.deleteLater()
             thread.deleteLater()
@@ -3462,12 +3551,17 @@ class MCD2100Panel(QWidget):
                 if not ensure_sensor_readout(self, self._lf6, mode="1d", **sensor_options):
                     return
             sensor_intents = deepcopy(getattr(self._lf6, "sensor_readout_intents", {}))
+            point_settings = self._point_pairing_settings()
+            # Sessions keep the checkbox preference. Runs record only the active order.
+            if len(angles) != 2:
+                point_settings["alternate_ab_order"] = False
             self._save_config_from_ui()
             self._experiment_run = None
             if device_id:
                 base_root = Path(cfg.filename.base_out)
                 settings_snapshot = {
                     "mcd2100_settings_version": 4,
+                    **point_settings,
                     "point": point,
                     "start_field_t": start_field, "stop_field_t": stop_field,
                     "angles_deg": angles, "rotator": rotator_name,
@@ -3522,10 +3616,11 @@ class MCD2100Panel(QWidget):
             worker = self._worker_factory(
                 self.controller, optical, start_field, stop_field, angles, output,
                 stem=stem, bidirectional=True,
-                point_pairing=self.point_pairing.isChecked(),
-                point_step_t=self.point_step.value() / 1000.0,
-                point_tolerance_t=self.point_tolerance.value() / 1000.0,
-                point_stable_s=self.point_stable.value(),
+                point_pairing=point_settings["point_pairing"],
+                alternate_ab_order=point_settings["alternate_ab_order"],
+                point_step_t=point_settings["point_step_mt"] / 1000.0,
+                point_tolerance_t=point_settings["point_tolerance_mt"] / 1000.0,
+                point_stable_s=point_settings["point_stable_s"],
                 rotator=rotator_name,
                 lf_center_nm=self.lf_center.value(),
                 lf_exposure_ms=self.lf_exposure.value(),
@@ -3577,6 +3672,8 @@ class MCD2100Panel(QWidget):
             if getattr(self._lf6, "sensor_preflight_pending", False) and callable(abort):
                 abort()
             return
+        if self._closing:
+            return
         if self.worker is None:
             intent = self._workflow_intent
             if intent is not None:
@@ -3590,9 +3687,88 @@ class MCD2100Panel(QWidget):
                 self._refresh_controls()
                 self._release_interlock_if_drained()
                 self._restore_workflow_display_state()
+            elif self._field_stop_offer is not None:
+                self._confirm_field_stop()
+            return
+        if not self._can_cancel_worker():
             return
         self.worker.request_cancel()
         self._on_phase("Cancellation requested — waiting for safe cleanup")
+
+    def _can_cancel_worker(self) -> bool:
+        return (
+            self.worker is not None and self._field_stop_offer is None
+            and (self.runner is None or not self.runner.work_finished.is_set())
+        )
+
+    def _can_stop_field(self) -> bool:
+        offer = self._field_stop_offer
+        return (
+            offer is not None
+            and offer.generation == getattr(self.controller, "generation", None)
+            and not self._field_stop_prompt_open
+            and not self._interlock_held
+            and not getattr(self, "_sensor_preflight_pending", False)
+            and callable(getattr(self.controller, "request_stop", None))
+            and self._workflow_admission_error("field_stop") is None
+        )
+
+    def _confirm_field_stop(self) -> None:
+        if not self._can_stop_field():
+            return
+        offer = self._field_stop_offer
+        self._field_stop_prompt_open = True
+        try:
+            answer = QMessageBox.question(
+                self, "Stop magnetic field control",
+                "The endpoint timed out while field control was enabled. "
+                "Send Stop to the attoDRY2100 now?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+        finally:
+            self._field_stop_prompt_open = False
+        if (answer != QMessageBox.StandardButton.Yes or self._field_stop_offer is not offer
+                or not self._can_stop_field()):
+            self._refresh_controls()
+            return
+        try:
+            self._field_stop_handle = self.controller.request_stop()
+        except Exception as exc:
+            self._show_error(f"Field Stop could not be requested: {exc}")
+            return
+        self._interlock_held = True
+        self.run_state_changed.emit(True)
+        self._terminal_status = "Stopping field control…"
+        self.status.setText(self._terminal_status)
+        self._append_log("Field Stop requested after endpoint timeout")
+        self._refresh_controls()
+        QTimer.singleShot(0, self, self._poll_field_stop)
+
+    def _poll_field_stop(self) -> None:
+        handle = self._field_stop_handle
+        if handle is None:
+            return
+        if not _operation_drained(handle):
+            QTimer.singleShot(20, self, self._poll_field_stop)
+            return
+        try:
+            handle.wait_drained(timeout=0)
+        except Exception as exc:
+            if isinstance(exc, concurrent.futures.TimeoutError) and not getattr(handle, "drained_done", False):
+                QTimer.singleShot(20, self, self._poll_field_stop)
+                return
+            self._terminal_status = "Field Stop failed. Check magnet status."
+            self._show_error(f"Field Stop failed: {exc}")
+        else:
+            self._field_stop_offer = None
+            self._terminal_status = "Field control stopped after endpoint timeout"
+            self._append_log(self._terminal_status)
+        self._field_stop_handle = None
+        self.status.setText(self._terminal_status)
+        self._release_interlock_if_drained()
+        self._restore_workflow_display_state()
+        self._refresh_controls()
 
     @Slot(float, float, int, int)
     def _on_progress(self, field_t: float, percent: float, condition_index: int, condition_count: int) -> None:
@@ -3721,6 +3897,9 @@ class MCD2100Panel(QWidget):
             self.run_activity.setText(f"● {self._terminal_status}")
             set_style_role(self.run_activity, 'text', tone='muted')
 
+        self.run_activity.setVisible(
+            running or preparation is not None or self._metadata_terminal_failed
+            or self.status.text() != self._terminal_status)
         if since_spectrum is None and not running:
             text = "Spectrum 0 · no spectrum yet"
         elif since_spectrum is None:
@@ -3760,6 +3939,8 @@ class MCD2100Panel(QWidget):
         if self._metadata_terminal_failed:
             terminal = "FAILED"
         standalone_prepare = result.get("operation") == "magnet_preparation"
+        if terminal == "FAILED" and result.get("field_control_left_active") is True:
+            self._field_stop_offer = SimpleNamespace(generation=getattr(self.controller, "generation", None))
         if standalone_prepare and terminal == "COMPLETED":
             self._detached_after_completion = False
             self._connected = True
@@ -3778,6 +3959,8 @@ class MCD2100Panel(QWidget):
             self._show_completed_detach()
         else:
             self._terminal_status = "FAILED — metadata finalization" if self._metadata_terminal_failed else terminal
+            if self._field_stop_offer is not None:
+                self._terminal_status = "Endpoint timed out. Field control may be active. Use Stop field to stop it."
             self.status.setText(self._terminal_status)
         spectra = int(result.get("spectra_written", 0))
         self.progress.setText(f"{spectra} spectra")
@@ -3798,14 +3981,17 @@ class MCD2100Panel(QWidget):
             self.status.setText(self._terminal_status)
             self._append_log(f"Metadata finalization failed: {result['metadata_error']}")
             self._show_error(f"Metadata finalization failed: {result['metadata_error']}")
+        self._refresh_controls()
 
     @Slot()
     def _thread_finished(self):
+        if self.thread is not None and not self.thread.wait(0):
+            # Qt emits finished before all thread-local cleanup has exited.
+            QTimer.singleShot(1, self, self._thread_finished)
+            return
         # Capture before releasing the shared interlock: its synchronous
         # callback may re-enter the panel and consume saved state.
         had_restore_state = self._workflow_restore_state is not None
-        if self.runner is not None:
-            self.runner.deleteLater()
         if self.thread is not None:
             self.thread.deleteLater()
         self.worker = self.runner = self.thread = None
@@ -3823,6 +4009,14 @@ class MCD2100Panel(QWidget):
         self._refresh_controls()
 
     def _refresh_controls(self):
+        if self._closing:
+            for control in (
+                self.start_btn, self.prepare_magnet_btn, self.stop_btn, self.connect_btn,
+                self.disconnect_btn, self.read_ramp_tables_btn, self.refresh_btn,
+                self.temperature_control_enabled, self.apply_temperature_btn,
+            ):
+                control.setEnabled(False)
+            return
         running = self.worker is not None
         applying_temperature = self._temperature_apply_handle is not None
         reading_ramp = self._ramp_tables_handle is not None
@@ -3833,26 +4027,34 @@ class MCD2100Panel(QWidget):
         control_pending = pending_snapshot.control_pending
         refreshing = self._telemetry_cycle is not None
         waiting_intent = self._workflow_intent is not None
+        stopping_field = self._field_stop_handle is not None
         previous_draining = self._workflow_waiting_drain or (
             self._interlock_held and not running and not waiting_intent)
         # An in-flight display cycle is admissible for a workflow handoff;
         # the intent pauses its continuations and waits for both owners.
-        blocked = recovery or control_pending or reading_ramp or waiting_intent
+        blocked = recovery or control_pending or reading_ramp or waiting_intent or stopping_field
         self.start_btn.setEnabled(
             self._connected and not running and not blocked and not previous_draining
             and not self._externally_busy and not applying_temperature
         )
         waiting_status = "Waiting for previous operation to finish"
-        if previous_draining and not running and not waiting_intent:
+        if previous_draining and not running and not waiting_intent and not stopping_field:
             self.status.setText(waiting_status)
         elif self.status.text() == waiting_status:
             self.status.setText(self._terminal_status)
         self.prepare_magnet_btn.setEnabled(
             self._connected and not running and not control_pending and not reading_ramp
-            and not waiting_intent and not self._externally_busy and not applying_temperature
+            and not waiting_intent and not self._externally_busy and not applying_temperature and not stopping_field
         )
-        self.stop_btn.setEnabled(running or waiting_intent)
-        self.stop_btn.setText("Cancel waiting" if waiting_intent and not running else "Stop")
+        stopping_run = running and self._field_stop_offer is None
+        self.stop_btn.setEnabled(stopping_run or waiting_intent or self._can_stop_field())
+        if waiting_intent and not running:
+            stop_text = "Cancel waiting"
+        elif self._field_stop_offer is not None:
+            stop_text = "Stop field"
+        else:
+            stop_text = "Stop"
+        self.stop_btn.setText(stop_text)
         self.connect_btn.setEnabled(not self._connected and not running and self._connect_handle is None)
         self.disconnect_btn.setEnabled(
             self._connected and not running and self._disconnect_handle is None
@@ -3878,7 +4080,7 @@ class MCD2100Panel(QWidget):
             return
         # Runner completion is a separate lifecycle from owner request drain;
         # never unlock while this panel still owns a live worker/thread.
-        if self.worker is not None:
+        if self.worker is not None or self._field_stop_handle is not None:
             return
         if self.thread is not None and self.thread.isRunning():
             return
@@ -3903,57 +4105,109 @@ class MCD2100Panel(QWidget):
         # callbacks may have refreshed controls before reaching this release.
         self._refresh_controls()
 
-    def shutdown(self, timeout_ms=30_000):
-        restore_state = self._workflow_restore_state or SimpleNamespace(
+    @property
+    def workflow_closing_needed(self) -> bool:
+        """Whether to drain this panel before checking shared LightField ownership."""
+        return (
+            self._closing or self.worker is not None or self._workflow_intent is not None
+            or getattr(self, "_sensor_preflight_pending", False)
+        )
+
+    def _begin_shutdown(self) -> None:
+        if self._closing:
+            return
+        self._shutdown_restore_state = self._workflow_restore_state or SimpleNamespace(
             polling=bool(getattr(self.controller, "_display_polling_enabled", False)),
             monitor=self._temperature_monitor_timer.isActive(),
             generation=getattr(self.controller, "generation", None),
         )
-
-        def refused():
-            # MainWindow keeps the window open when shutdown is refused.
-            # Recovery must remain available, with display work deferred until
-            # the existing owner and any uncertain mode transition are safe.
-            self._closing = False
-            self._workflow_restore_state = restore_state
-            self._telemetry_age_timer.start()
-            self._restore_workflow_display_state()
-            self._refresh_controls()
-            return False
-
         self._closing = True
         if self._workflow_intent is not None:
             intent = self._workflow_intent
             self._workflow_intent = None
             self._workflow_intent_token += 1
             self._workflow_waiting_drain = self._pending_work_snapshot().pending
-            self._finalize_workflow_intent(intent, error="workflow handoff cancelled during shutdown")
+            self._finalize_workflow_intent(intent)
         # Prevent late terminal callbacks from restoring a prior connection.
         self._workflow_restore_state = None
         self._temperature_monitor_timer.stop()
         self._telemetry_age_timer.stop()
         self._telemetry_cycle = None
+        self.refresh_btn.setText("Refresh telemetry")
         self._ramp_auto_pending = False
         self._ramp_tables_shutdown_token += 1
         polling = getattr(self.controller, "set_polling_enabled", None)
         if callable(polling):
             polling(False)
-        if self.worker is not None:
+        if self._can_cancel_worker():
             self.worker.request_cancel()
-        thread = self.thread
-        if thread is not None and thread.isRunning():
-            if not thread.wait(int(timeout_ms)):
-                return refused()
+        self._shutdown_wait_sensor = bool(getattr(self, "_sensor_preflight_pending", False))
+        if self._shutdown_wait_sensor:
+            self.stop()
         if self._ramp_tables_handle is not None:
             cancel = getattr(self.controller, "cancel_ramp_tables", None)
             if callable(cancel):
                 cancel()
-            self._show_error("Ramp-table read is still draining")
-            return refused()
+        self._release_interlock_if_drained()
+        self._refresh_controls()
+
+    def cancel_shutdown(self) -> None:
+        """Restore the panel when the main window must remain open."""
+        if not self._closing or self._shutdown_restore_state is None:
+            return
+        self._closing = False
+        self._workflow_restore_state = self._shutdown_restore_state
+        self._shutdown_restore_state = None
+        self._shutdown_wait_sensor = False
+        self._telemetry_age_timer.start()
+        self._restore_workflow_display_state()
+        self._refresh_controls()
+
+    def _shutdown_drain_message(self) -> str | None:
+        if self._shutdown_wait_sensor and (
+                getattr(self, "_sensor_preflight_pending", False)
+                or getattr(self._lf6, "sensor_preflight_pending", False)):
+            return "Sensor readout preflight is still draining"
+        if self._ramp_tables_handle is not None:
+            return "Ramp-table read is still draining"
+        if self._field_stop_handle is not None:
+            return "Magnet Stop is still draining"
+        if (self._connect_handle is not None or self._disconnect_handle is not None
+                or self._temperature_apply_handle is not None
+                or self._temperature_monitor_handle is not None
+                or self._pending_work_snapshot().pending):
+            return "attoDRY2100 owner work is still draining"
+        return None
+
+    def _shutdown_recovery_message(self) -> str | None:
         if bool(getattr(self.controller, "mode_recovery_required", False)):
-            self._show_error("Magnet mode recovery is required; use Prepare magnet before shutdown")
-            return refused()
-        if bool(getattr(self.controller, "has_pending_work", False)):
-            self._show_error("attoDRY2100 owner work is still draining")
-            return refused()
+            return "Magnet mode recovery is required; use Prepare magnet before shutdown"
+        if self._field_stop_offer is not None:
+            return "Magnet endpoint recovery is required before shutdown; use Stop field to review the request"
+        return None
+
+    def poll_shutdown(self) -> bool | None:
+        """Start cancellation and return None while Qt or device work still drains."""
+        self._begin_shutdown()
+        if self.thread is not None or self._shutdown_drain_message():
+            return None
+        recovery = self._shutdown_recovery_message()
+        if recovery:
+            self._show_error(recovery)
+            self.cancel_shutdown()
+            return False
+        return True
+
+    def shutdown(self, timeout_ms: int = 30_000) -> bool:
+        """Bounded synchronous shutdown for callers outside the main-window close path."""
+        self._begin_shutdown()
+        thread = self.thread
+        if thread is not None and thread.isRunning() and not thread.wait(int(timeout_ms)):
+            self.cancel_shutdown()
+            return False
+        message = self._shutdown_recovery_message() or self._shutdown_drain_message()
+        if message:
+            self._show_error(message)
+            self.cancel_shutdown()
+            return False
         return True

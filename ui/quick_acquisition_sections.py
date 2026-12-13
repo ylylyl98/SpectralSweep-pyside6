@@ -3,7 +3,7 @@
 These are layout boundaries around existing controls and layouts. Device,
 session, enabled-state and signal ownership remain with the source pages.
 """
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication, QBoxLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
     QSizePolicy, QVBoxLayout, QWidget,
@@ -83,45 +83,6 @@ def _split_grid_rows(grid, name):
     return tuple(owner for owner, _ in rows.values())
 
 
-class _McdSectionsFit(QObject):
-    def __init__(self, panel, display, row, status_body, progress, telemetry):
-        super().__init__(panel)
-        self.display, self.row = display, row
-        self.status_body = status_body
-        self.progress, self.telemetry = progress, telemetry
-        display.installEventFilter(self)
-        telemetry.installEventFilter(self)
-        self.fit()
-
-    def fit(self):
-        # Status and display options are stable sections at every pane width.
-        # Only the progress/readback fields within Run status may share a row.
-        horizontal = self.display.width() >= 750
-        self.row.setDirection(QBoxLayout.Direction.TopToBottom)
-        for index in range(self.row.count()):
-            self.row.setStretch(index, 0)
-        # The narrow pane already stacks the two sections. Keep its progress
-        # beside the readbacks when they fit, rather than paying for a third
-        # full-width header row above the plot. Below that natural minimum,
-        # restore the vertical arrangement instead of clipping telemetry.
-        margins = (self.display.layout().contentsMargins(),
-                   self.telemetry.parentWidget().contentsMargins(),
-                   self.status_body.parent().contentsMargins())
-        available = self.display.width() - sum(m.left() + m.right() for m in margins)
-        inline = not horizontal and available >= (
-            self.progress.minimumWidth() + self.telemetry.minimumSizeHint().width()
-            + self.status_body.spacing())
-        self.status_body.setDirection(QBoxLayout.Direction.LeftToRight if inline
-                                      else QBoxLayout.Direction.TopToBottom)
-        self.status_body.setStretch(0, 1 if inline else 0)
-        self.status_body.setStretch(1, 4 if inline else 0)
-
-    def eventFilter(self, watched, event):
-        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.LayoutRequest):
-            self.fit()
-        return False
-
-
 def _spectrum(panel):
     # Keep identity, frame rate and state together instead of stretching their
     # native labels to opposite edges of the desktop header.
@@ -168,7 +129,6 @@ def _mcd(panel, page_id):
     layout = display.layout()
     if page_id == "mcd":
         # The existing outer work area retains plot/splitter ownership.
-        display.setTitle("Live acquisition")
         progress, field_row, status_row, title, header = [layout.takeAt(0) for _ in range(5)]
         status, status_layout = _section("Run status", display)
         progress_row, progress_layout = _row("QuickMcdProgress", status)
@@ -219,25 +179,27 @@ def _mcd(panel, page_id):
         activity_layout.addLayout(activity_line)
         action_layout.addWidget(activity)
         layout.insertWidget(1, actions)
-    progress_row.setMinimumWidth(64)
-    status_body = QBoxLayout(QBoxLayout.Direction.TopToBottom)
+    # Give the progress bar its own full line at every width. Changing a
+    # gate count or field readback should not move the plot while acquiring.
+    status_layout.setContentsMargins(6, 0, 6, 2)
+    metrics_layout.setSpacing(3)
+    status_body = QVBoxLayout()
     status_body.setContentsMargins(0, 0, 0, 0)
-    status_body.setSpacing(6)
+    status_body.setSpacing(2)
     status_body.addWidget(progress_row, 0, Qt.AlignmentFlag.AlignTop)
     status_body.addWidget(metrics, 0, Qt.AlignmentFlag.AlignTop)
     status_layout.insertLayout(0, status_body)
     layout.removeWidget(status)
     layout.removeWidget(actions)
-    header_row = QHBoxLayout()
+    header_row = QVBoxLayout()
     header_row.setContentsMargins(0, 0, 0, 0)
-    header_row.setSpacing(12)
+    header_row.setSpacing(4)
     header_row.setProperty("quickSectionColumns", True)
-    header_row.addWidget(status, 1, Qt.AlignmentFlag.AlignTop)
-    header_row.addWidget(actions, 1, Qt.AlignmentFlag.AlignTop)
+    header_row.addWidget(status, 0, Qt.AlignmentFlag.AlignTop)
+    header_row.addWidget(actions, 0, Qt.AlignmentFlag.AlignTop)
     layout.insertLayout(0, header_row)
-    fit = _McdSectionsFit(panel, display, header_row, status_body, progress_row, metrics)
     return dict(status=status, progress=progress_row, telemetry=metrics,
-                display_options=actions, header_row=header_row, status_body=status_body, fit=fit)
+                display_options=actions, header_row=header_row, status_body=status_body)
 
 
 def configure_acquisition_sections(panel, page_id):

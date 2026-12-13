@@ -260,8 +260,9 @@ def test_narrow_mcd_header_keeps_progress_readbacks_and_actions_compact(quick_ap
         panel._splitter.setSizes([650, 350])
         QTest.qWait(150)
         assert sections["header_row"].direction() == QBoxLayout.Direction.TopToBottom
-        assert sections["status_body"].direction() == QBoxLayout.Direction.LeftToRight
-        assert sections["progress"].geometry().right() < sections["telemetry"].geometry().left()
+        assert sections["status_body"].direction() == QBoxLayout.Direction.TopToBottom
+        assert sections["progress"].geometry().bottom() < sections["telemetry"].geometry().top()
+        assert sections["progress"].width() == sections["telemetry"].width()
         assert readback.text() == "+1.23456 T"
         assert readback.width() >= readback.minimumSizeHint().width()
         assert sections["status"].height() < 120
@@ -287,8 +288,8 @@ def test_narrow_mcd_header_keeps_progress_readbacks_and_actions_compact(quick_ap
                    and item.mapToScene(QPointF()).x() + item.width() <= action_form.width() + 1
                    for item in items)
         if page_id == "mcd2100":
-            # A longer gate count must reclaim the progress row. This is
-            # driven by label geometry updates, without a window resize.
+            # A longer gate count must leave the full progress row in place.
+            bar_rect = sections["progress"].geometry()
             panel.progress.setText("Gate 99999999/100000000 · 73.5%")
             QTest.qWait(100)
             assert sections["status_body"].direction() == QBoxLayout.Direction.TopToBottom, (
@@ -297,7 +298,7 @@ def test_narrow_mcd_header_keeps_progress_readbacks_and_actions_compact(quick_ap
             assert readback.width() >= readback.minimumSizeHint().width()
             panel.progress.setText("0 spectra")
             QTest.qWait(100)
-            assert sections["status_body"].direction() == QBoxLayout.Direction.LeftToRight
+            assert sections["progress"].geometry() == bar_rect
     finally:
         _close(panel)
         quick_app.setFont(previous_font)

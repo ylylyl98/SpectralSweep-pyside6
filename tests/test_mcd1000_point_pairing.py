@@ -1,4 +1,5 @@
 import csv
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -35,7 +36,12 @@ def setup_worker():
     worker._validate_magnet_snapshot = lambda s: s.field_t
     worker._sleep_stop_aware = lambda _: None
     worker._acquire_spectrum = lambda _: (np.array([1., 2.]), np.array([3., 4.]))
-    rotator = SimpleNamespace(move_to=Mock(), get_position=Mock(side_effect=[0., 90.] * 20))
+    get_position = Mock(return_value=0.)
+
+    def move_to(angle):
+        get_position.return_value = angle
+
+    rotator = SimpleNamespace(move_to=Mock(side_effect=move_to), get_position=get_position)
     params = dict(start_t=0., move_timeout_s=10, field_poll_s=.01, rotation_settle_s=0,
                   point_step_t=.05, point_tolerance_t=.01, point_hold_s=0,
                   angle_a_deg=0., angle_b_deg=90., vtg_v=0., vbg_v=0., vbias_v=0.)
@@ -57,10 +63,55 @@ def test_points_paused_and_paired(tmp_path):
     result, rows = run(worker, magnet, rotator, params, tmp_path)
     assert result == 3
     assert magnet.moves == [.05, .1]
-    assert (tmp_path / "raw.pairs.jsonl").read_text().count("accepted") == 3
-    assert [row[18] for row in rows] == ["A", "B"] * 3
+    events = [json.loads(line) for line in (tmp_path / "raw.pairs.jsonl").read_text().splitlines()]
+    assert [event["order"] for event in events if event["status"] == "accepted"] == ["AB", "BA", "AB"]
+    assert [row[18] for row in rows] == list("ABBAAB")
+    assert [float(row[4]) for row in rows] == [0., 90., 90., 0., 0., 90.]
+    assert [call.args[0] for call in rotator.move_to.call_args_list] == [0., 90., 0., 90.]
+    assert rotator.get_position.call_count == len(rows)
     assert [float(rows[i][16]) for i in (0, 2, 4)] == [0., .05, .1]
     assert [rows[i][17] for i in (0, 2, 4)] == ["1", "2", "3"]
+
+
+def test_disabled_alternation_keeps_ab_order(tmp_path):
+    worker, magnet, rotator, params = setup_worker()
+    params["alternate_ab_order"] = False
+    _, rows = run(worker, magnet, rotator, params, tmp_path)
+    assert [row[18] for row in rows] == list("ABABAB")
+    assert [call.args[0] for call in rotator.move_to.call_args_list] == [0., 90.] * 3
+    events = [json.loads(line) for line in (tmp_path / "raw.pairs.jsonl").read_text().splitlines()]
+    assert {event["order"] for event in events} == {"AB"}
+
+
+@pytest.mark.parametrize("readback, corrects", [(450.125, False), (90.5, True)])
+def test_repeated_angle_requires_a_fresh_in_tolerance_position(tmp_path, monkeypatch, readback, corrects):
+    worker, magnet, rotator, params = setup_worker()
+    now = 0.
+    exposure_times = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr("ui.mcd_panel.time", SimpleNamespace(monotonic=lambda: now))
+    worker._sleep_stop_aware = Mock(side_effect=sleep)
+    capture = worker._acquire_spectrum
+
+    def record_capture(spec):
+        exposure_times.append(now)
+        if len(exposure_times) == 2:
+            rotator.get_position.return_value = readback
+        return capture(spec)
+
+    worker._acquire_spectrum = record_capture
+    params.update(point_hold_s=.125, field_poll_s=.03125, rotation_settle_s=.5)
+    _, rows = run(worker, magnet, rotator, params, tmp_path)
+    assert [row[18] for row in rows] == list("ABBAAB")
+    assert float(rows[2][4]) == (90. if corrects else readback)
+    expected_moves = [0., 90., 90., 0., 90.] if corrects else [0., 90., 0., 90.]
+    assert [call.args[0] for call in rotator.move_to.call_args_list] == expected_moves
+    assert sum(call.args[0] == .5 for call in worker._sleep_stop_aware.call_args_list) == len(expected_moves)
+    assert exposure_times[2] - exposure_times[1] == (.625 if corrects else .125)
 
 
 def test_dual_detector_rows_follow_each_field_and_angle(tmp_path):
@@ -81,7 +132,7 @@ def test_dual_detector_rows_follow_each_field_and_angle(tmp_path):
         with (tmp_path / f"dual_{detector}.csv").open(newline="") as handle:
             results = list(csv.DictReader(handle))
         assert [row["point_id"] for row in results] == ids
-        assert [row["polarization"] for row in results] == ["A", "B"] * 3
+        assert [row["polarization"] for row in results] == list("ABBAAB")
     assert {call.args[0].name for call in metadata.register_file.call_args_list} == {
         "dual_pairs.jsonl", "dual_PIXIS.csv", "dual_Andor_Si.csv"}
 
@@ -109,7 +160,9 @@ def test_round_trip_repeats_turning_point_as_distinct_pairs(tmp_path):
     assert result == 6
     assert magnet.moves == [.05, .1, .05, 0.]
     assert rows[4][16:19] == ["0.1", "3", "A"]
-    assert rows[6][16:19] == ["0.1", "4", "A"]
+    assert rows[6][16:19] == ["0.1", "4", "B"]
+    assert [row[18] for row in rows] == list("ABBA" * 3)
+    assert [call.args[0] for call in rotator.move_to.call_args_list] == [0., 90., 0., 90., 0., 90., 0.]
     assert rows[4][3] == "increasing" and rows[6][3] == "decreasing"
 
 
@@ -159,6 +212,17 @@ def test_nonfinite_angle_prevents_exposure(tmp_path):
     with pytest.raises(RuntimeError, match="Rotation readback"):
         run(worker, magnet, rotator, params, tmp_path)
     worker._acquire_spectrum.assert_not_called()
+
+
+@pytest.mark.parametrize("readback", [float("nan"), float("inf")])
+def test_nonfinite_repeated_angle_prevents_movement_and_exposure(tmp_path, readback):
+    worker, magnet, rotator, params = setup_worker()
+    rotator.get_position.side_effect = [0., 90., readback]
+    worker._acquire_spectrum = Mock(wraps=worker._acquire_spectrum)
+    with pytest.raises(RuntimeError, match="Invalid rotation readback"):
+        run(worker, magnet, rotator, params, tmp_path)
+    assert worker._acquire_spectrum.call_count == 2
+    assert [call.args[0] for call in rotator.move_to.call_args_list] == [0., 90.]
 
 
 @pytest.mark.parametrize("field", [-.001, .001])

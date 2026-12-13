@@ -523,6 +523,12 @@ keeps device mutations and shutdown blocked until a strict `Prepare magnet`
 retry confirms recovery. No physical commissioning or hardware validation is
 performed by the application tests.
 
+During a continuous sweep, an endpoint positioning timeout can leave field
+control active. The panel reports this condition and offers **Stop field**
+after the acquisition worker releases the instruments. The command requires
+confirmation. Closing the window waits for pending acquisition and controller
+work and leaves the panel open if recovery requires attention.
+
 The MCD 2100 sidebar provides a read-only **Refresh ramp tables** action and a
 local **View ramp tables** action. After a complete display telemetry cycle,
 one automatic read is arranged for the current connection generation; it does
@@ -538,6 +544,33 @@ automatically more than once per connection, or during preparation/acquisition.
 Disconnects retain the previous report as historical/stale data; a failed new
 read does not make that old report current.
 
+### MCD 1000 and MCD 2100 acquisition order
+
+Both pages place **Start** and **Stop** below the live plot and log, alongside
+**Pause magnet** on MCD 1000 or **Prepare magnet** on MCD 2100. In the Quick
+workbench, active Stop controls move to the header if scrolling hides the buttons.
+
+In **Field Sweep**, **Alternate A/B order** defaults to on for both **Continuous**
+and **Point-paired A/B**. A and B identify the first and second angles in
+**Rotation**. Successive cycles use AB, BA, AB, BA, including across a sweep
+reversal. Clear the checkbox to repeat AB. For a continuous MCD 2100 sweep with
+one angle or more than two angles, the configured sequence is used unchanged.
+
+Before skipping a repeated move, the worker reads the current position and
+checks the angular tolerance (0.25° by default). If the rotator has drifted,
+the worker repositions it and checks again. In continuous mode, use each
+spectrum's recorded field for analysis. Adjacent exposures can have the same
+angle at different fields. In point-paired mode, both exposures still require
+the full **Stable for** interval and field checks before and after capture.
+
+CSV rows remain in acquisition order. For MCD 1000 point pairs, use
+`pair_id` and `angle_label` within each file. The `.pairs.jsonl` journal lists
+the order of each pair. For MCD 2100 point pairs, group by `pair_id` and use
+`rotation_angle_deg` to identify the angle. The first row can be B. The
+`point_pairs` entries in `.meta.json` record the planned order and the actual
+`spectra` entries in capture order, each with its label and acquisition ID.
+For dual detectors, match the acquisition ID to `point_id` in both detector files.
+
 ### MCD 2100 display telemetry
 
 The connection panel shares display-only magnet and temperature reads between
@@ -547,6 +580,11 @@ reused for 0.5 seconds in the same connection generation. The background cycle
 reads magnet then temperature and schedules its next cycle one second after
 both requests drain. Safety preflight and acquisition verification continue to
 use fresh reads and never consume this cache.
+
+Disconnecting or reconnecting clears the previous sample temperature and
+setpoint. With temperature control off, the filename requires a valid sample
+reading from the current connection. A failed temperature read clears the
+cached value until a new reading arrives.
 
 The panel shows magnet and temperature values as soon as each group arrives,
 with separate last-success ages. A client timeout keeps the display request
@@ -749,7 +787,14 @@ MCD, Motion Sweep, and MegaSweep batch their final output associations into
 one terminal manifest/history update. MCD performs that update in its existing
 worker after hardware cleanup. Shared-run MCD2100 progress uses synchronous,
 fsynced journal deltas; its legacy JSON is materialized at phase and terminal
-boundaries. MegaSweep's per-map compatibility state stores point counts while
+boundaries. For point-paired MCD 2100 runs, use the experiment sidecar for a
+short summary and the final `.meta.json` for all field snapshots and A/B pairs.
+To recover an interrupted run, use `run.reconstruct_compatibility_state(key)`
+with the legacy metadata filename as the key. Journal readers must apply
+`list_last` replacements to the last stored items before appending `list_tails`.
+Older entries without `list_last` still replay unchanged.
+
+MegaSweep's per-map compatibility state stores point counts while
 the complete exact plan remains in requested settings. BFP skips duplicate
 metadata updates when the output path and exported bytes have not changed.
 These changes do not queue pending writes in memory. Dual Gate uses the

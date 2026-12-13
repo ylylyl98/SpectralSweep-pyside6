@@ -8,7 +8,7 @@ from ui.mcd2100_panel import MCD2100Panel
 
 def test_temperature_readback_updates_filename_without_rebuilding_gate_table(monkeypatch):
     quick_application()
-    panel = MCD2100Panel(SimpleNamespace(state=SimpleNamespace(name='DISCONNECTED'), generation=0))
+    panel = MCD2100Panel(SimpleNamespace(state=SimpleNamespace(name='IDLE'), generation=0))
     try:
         panel.temperature_control_enabled.setChecked(False)
         panel._seed_condition_table([
