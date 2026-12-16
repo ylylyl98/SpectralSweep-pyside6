@@ -164,6 +164,36 @@ class MainWindowLayoutTests(unittest.TestCase):
         self.assertEqual(states[-1]['active_tab'], 'spectrum')
         self.assertEqual(commits, ['new-sample'])
 
+    def test_startup_restores_matching_recipes_once_and_keeps_global_defaults(self):
+        from types import SimpleNamespace
+        from utils.config import AppConfig
+
+        host = MainWindow.__new__(MainWindow)
+        QMainWindow.__init__(host)
+        self.addCleanup(host.deleteLater)
+        host._tabs = QTabWidget(host)
+        host._tab_ids = {}
+        host._sample_id_binder = _SharedSampleIdBinder([], "A", host)
+        host._sample_store = SampleSettingsStore()
+        host._refresh_sample_selector = lambda: None
+        session = AppConfig().session
+        session.panels = {"dual_gate": {"rows": [1, 2]}, "bfp": {"point": "A"},
+                          "settings": {"output": {"base_out": "global", "mode": "one"}}}
+        restores = {key: [] for key in session.panels}
+        host._session_panels = {key: SimpleNamespace(restore_session_state=values.append)
+                                for key, values in restores.items()}
+        with patch.object(cfg, "session", session):
+            host._restore_session()
+            self.assertEqual(restores, {key: [value] for key, value in session.panels.items()})
+            for values in restores.values():
+                values.clear()
+            host._sample_store.save("A", {"panels": {
+                "dual_gate": {"rows": [1, 2]}, "settings": {"output": {"mode": "two"}}}})
+            host._restore_session()
+        self.assertEqual(restores["dual_gate"], [session.panels["dual_gate"]])
+        self.assertEqual(restores["bfp"], [session.panels["bfp"]])
+        self.assertEqual(restores["settings"], [session.panels["settings"], {"output": {"mode": "two"}}])
+
     def test_new_sample_keeps_current_draft_and_saves_independent_profiles(self):
         host = MainWindow.__new__(MainWindow)
         QMainWindow.__init__(host)

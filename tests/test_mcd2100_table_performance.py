@@ -1,9 +1,37 @@
 import os
 from types import SimpleNamespace
+from unittest.mock import Mock
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtCore import Qt
 from tests.quick_helpers import quick_application, drain_qt_deletions
 from ui.mcd2100_panel import MCD2100Panel
+
+
+def test_periodic_readouts_skip_hidden_page_and_refresh_on_show(monkeypatch):
+    quick_application()
+    panel = MCD2100Panel(SimpleNamespace(state=SimpleNamespace(name="IDLE"), generation=0))
+    activity, age = Mock(), Mock()
+    monkeypatch.setattr(panel, "_refresh_activity", activity)
+    monkeypatch.setattr(panel, "_refresh_telemetry_age", age)
+    try:
+        panel._tick_activity()
+        panel._tick_telemetry_age()
+        activity.assert_not_called()
+        age.assert_not_called()
+        panel.worker = object()
+        panel._preparation_progress = {"stage": "mode readiness"}
+        panel._tick_activity()
+        activity.assert_called_once()
+        panel.worker = panel._preparation_progress = None
+        activity.reset_mock()
+        panel.show()
+        activity.assert_called_once()
+        age.assert_called_once()
+    finally:
+        panel.shutdown(timeout_ms=0)
+        panel.close()
+        panel.deleteLater()
+        drain_qt_deletions()
 
 
 def test_temperature_readback_updates_filename_without_rebuilding_gate_table(monkeypatch):

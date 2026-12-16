@@ -14,12 +14,13 @@ def _surface(widget):
     widget.setProperty("quickWorkspaceSurface", True)
     # Existing source groups have already been polished before this Quick-only
     # hook. Refresh the semantic selector after changing the property.
-    widget.style().unpolish(widget)
-    widget.style().polish(widget)
+    if widget.testAttribute(Qt.WidgetAttribute.WA_WState_Polished):
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
 
 
-def _group(title, name, *, surface=True):
-    group = QGroupBox(title)
+def _group(parent, title, name, *, surface=True):
+    group = QGroupBox(title, parent)
     group.setObjectName(name)
     if surface:
         _surface(group)
@@ -80,9 +81,10 @@ class _SettingsFit(QObject):
             if row.direction() != direction:
                 row.setDirection(direction)
             for index in range(row.count()):
-                row.setStretch(index, 1 if horizontal else 0)
-        if width >= 1100:
-            self.rows[0].setStretch(1, 2)
+                stretch = 2 if row is self.rows[0] and index == 1 else 1
+                target = stretch if horizontal else 0
+                if row.stretch(index) != target:
+                    row.setStretch(index, target)
 
 
 def configure_quick_settings(panel):
@@ -103,11 +105,10 @@ def configure_quick_settings(panel):
     body_layout.removeWidget(mff)
     # Keep unused legacy captions/layouts alive without placing them in the
     # visible hierarchy. Original controls are moved below, never cloned.
-    old_defaults.setParent(panel)
     old_defaults.hide()
     note = panel._acquisition_defaults_note
 
-    acquisition, form = _group("Acquisition defaults", "QuickSettingsAcquisition")
+    acquisition, form = _group(body, "Acquisition defaults", "QuickSettingsAcquisition")
     for label, name, width in (
         ("Exposure:", "_exposure", 145), ("Centre λ:", "_center", 140),
         ("Accumulations:", "_accum", 145),
@@ -120,14 +121,16 @@ def configure_quick_settings(panel):
     note.setParent(acquisition)
     note.show()
 
-    connection, form = _group("Device connection", "QuickSettingsConnection")
+    connection, form = _group(body, "Device connection", "QuickSettingsConnection")
     _field(form, "Andor SDK2 DLL folder:", panel._andor_sdk_dir, width=400, above=True)
     _field(form, "Shamrock DLL folder:", panel._andor_shamrock_dir, width=400, above=True)
     _field(form, "Shamrock index:", panel._andor_spec_index, width=120)
 
+    profile_holder = QWidget(body)
+    _surface(profile_holder)
     profiles = []
     for role, label in (("si", "Si"), ("ingaas", "InGaAs")):
-        profile, form = _group(f"{label} camera profile", f"QuickSettingsCamera_{role}", surface=False)
+        profile, form = _group(profile_holder, f"{label} camera profile", f"QuickSettingsCamera_{role}", surface=False)
         # The shared surface supplies the outer inset. Keep subsection titles
         # and their editors on the same 12px content edge as adjacent panes.
         form.setContentsMargins(0, 4, 0, 4)
@@ -140,7 +143,7 @@ def configure_quick_settings(panel):
         form.addRow(cooler)
         profiles.append(profile)
 
-    shared, form = _group("Spectrograph and acquisition safety", "QuickSettingsShared")
+    shared, form = _group(body, "Spectrograph and acquisition safety", "QuickSettingsShared")
     for label, name, width in (
         ("Camera shutter:", "_andor_shutter", 120),
         ("Shamrock shutter:", "_andor_shamrock_shutter", 130),
@@ -160,15 +163,10 @@ def configure_quick_settings(panel):
         field.setProperty("quickLabelAbove", True)
     for field in (panel._mff101_andor_position, panel._mff101_lightfield_position):
         field.setProperty("quickPreferredWidth", 130)
-    profile_holder = QWidget()
-    _surface(profile_holder)
     profile_row = _columns(*profiles)
     profile_row.setContentsMargins(12, 8, 12, 8)
     profile_holder.setLayout(profile_row)
     device_row = _columns(connection, profile_holder)
-    # Device paths get one column and each camera gets one equivalent column.
-    device_row.setStretch(0, 1)
-    device_row.setStretch(1, 2)
     lower_row = _columns(shared, mff)
     body_layout.insertWidget(0, acquisition)
     body_layout.insertLayout(1, device_row)

@@ -469,8 +469,7 @@ def _motion_layout(panel):
         def update_preview_title(*args):
             count = panel._pos_count_lbl.text()
             preview.toggle.setText("Position preview · " + (count or "check motion input"))
-        for edit in panel._axis_value_edits.values():
-            edit.textChanged.connect(update_preview_title)
+        panel.position_preview_changed.connect(update_preview_title)
         update_preview_title()
         # The disclosure title already carries this live count. Keep the
         # source label for the controller, without a duplicate standalone row.

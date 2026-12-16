@@ -30,7 +30,7 @@ import json
 import os
 import sys
 import tempfile
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -485,6 +485,13 @@ class SessionConfig:
     sample_profiles: Dict[str, Dict[str, Any]] = field(default_factory=dict)
 
 
+def _config_json_fields(value):
+    """Encode declared fields without recursively copying the session's JSON data."""
+    if is_dataclass(value) and not isinstance(value, type):
+        return {item.name: getattr(value, item.name) for item in fields(value)}
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 @dataclass
 class AppConfig:
     """Top-level config object.  Holds all sub-configs plus misc app settings."""
@@ -532,7 +539,7 @@ class AppConfig:
                 delete=False,
             ) as fh:
                 tmp_path = Path(fh.name)
-                json.dump(asdict(self), fh, indent=2)
+                fh.write(json.dumps(self, default=_config_json_fields, indent=2))
                 fh.write("\n")
                 fh.flush()
                 os.fsync(fh.fileno())

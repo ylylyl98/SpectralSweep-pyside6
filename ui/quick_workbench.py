@@ -41,8 +41,9 @@ class QuickWorkbench(QObject):
     changed = Signal()
     pagesChanged = Signal()
     sampleEditorChanged = Signal()
+    sampleIdsChanged = Signal()
 
-    def __init__(self, window):
+    def __init__(self, window, *, content=None):
         super().__init__(window)
         from PySide6.QtWidgets import QApplication
         app = QApplication.instance()
@@ -65,9 +66,11 @@ class QuickWorkbench(QObject):
         self._sample_source_edit = None
         self._sample_source_binder = None
         self._sample_editor_state = None
+        self._sample_model = None
+        self._sample_model_connections = []
+        self._sample_ids = ()
+        self._sample_ids_dirty = True
         self._dispatching = set()
-        from ui.quick_dialogs import install_dialog_migration
-        self._dialog_migration = install_dialog_migration(window)
         for panel, page_id in window._tab_ids.items():
             index = window._tabs.indexOf(panel)
             title = window._tabs.tabText(index)
@@ -89,7 +92,9 @@ class QuickWorkbench(QObject):
         self._install_commands()
         for page_id, widget in self._commands.items():
             self._bind_admission(page_id, widget)
-        central = window.takeCentralWidget()
+        # Production supplies the unattached content directly. Existing hosts
+        # may already have installed their tabs or splitter as a central widget.
+        central = content if content is not None else window.takeCentralWidget()
         self._content_splitter = getattr(window, "_sidebar_splitter", central if isinstance(central, QSplitter) else None)
         self._instrument_focus = False
         self._narrow = None
@@ -98,6 +103,9 @@ class QuickWorkbench(QObject):
         # defaults follow the viewport until the user moves the splitter.
         self._auto_sidebar_width = self._wide_sidebar_width <= 330
         if self._content_splitter is not None and self._content_splitter.count():
+            # A live drag reshapes every embedded editor and the active plot
+            # for every mouse move. Use Qt's divider preview and reflow once.
+            self._content_splitter.setOpaqueResize(False)
             self._content_splitter.splitterMoved.connect(self._remember_wide_sidebar_width)
             sidebar = self._content_splitter.widget(0)
             sidebar.setProperty("quickSidebar", True)
@@ -149,6 +157,8 @@ class QuickWorkbench(QObject):
         self._timer.timeout.connect(self.refresh)
         self._timer.start()
         self.refresh()
+        from ui.quick_dialogs import install_dialog_migration
+        self._dialog_migration = install_dialog_migration(window)
 
     def _mount_command(self, widget):
         old_parent = widget.parentWidget()
@@ -500,8 +510,9 @@ class QuickWorkbench(QObject):
             self._ensure_page_editors(panel, "instruments")
         if self._sidebar_forms is None:
             from ui.quick_sidebar import install_sidebar_forms
+            # The new forms inherit the current Quick theme. Instruments
+            # were already themed by _build_page_editors above.
             self._sidebar_forms = install_sidebar_forms(self.window)
-            self._apply_surface_theme(self.window)
 
     def _apply_surface_theme(self, panel):
         from ui.quick_scientific_plot import QuickScientificPlot
@@ -544,10 +555,25 @@ class QuickWorkbench(QObject):
         selector = getattr(self.window, "_sample_selector", None)
         return selector.currentText() if selector is not None else self.runtime.sampleId
 
-    @Property("QVariantList", notify=sampleEditorChanged)
+    @Property("QVariantList", notify=sampleIdsChanged)
     def sampleIds(self):
-        selector = getattr(self.window, "_sample_selector", None)
-        return [selector.itemText(i) for i in range(selector.count())] if selector is not None else []
+        return list(self._sample_ids)
+
+    def _invalidate_sample_ids(self, *_):
+        self._sample_ids_dirty = True
+
+    def _bind_sample_model(self, model):
+        if model is self._sample_model:
+            return
+        for connection in self._sample_model_connections:
+            QObject.disconnect(connection)
+        self._sample_model_connections.clear()
+        self._sample_model = model
+        self._sample_ids_dirty = True
+        if model is not None:
+            for signal in (model.rowsInserted, model.rowsRemoved, model.rowsMoved,
+                           model.dataChanged, model.layoutChanged, model.modelReset):
+                self._sample_model_connections.append(signal.connect(self._invalidate_sample_ids))
 
     @Property(str, notify=sampleEditorChanged)
     def sampleSaveStatus(self):
@@ -584,8 +610,17 @@ class QuickWorkbench(QObject):
                 # The selector blocks its own signals while restoring a sample;
                 # its line edit still notifies both presentations of that reset.
                 edit.textChanged.connect(self._sync_sample_editor)
-        state = (self.sampleDraft, self.sampleEditable, tuple(self.sampleIds),
-                 self.sampleSaveStatus, self.sampleOperationsEnabled)
+        # Rebuilding the combo blocks selector signals, but its model still
+        # reports insertions, removals and in-place changes. Coalesce them until
+        # refresh, keeping large sample catalogs out of the typing/idle path.
+        self._bind_sample_model(selector.model() if selector is not None else None)
+        if self._sample_ids_dirty:
+            self._sample_ids_dirty = False
+            ids = tuple(selector.itemText(i) for i in range(selector.count())) if selector is not None else ()
+            if ids != self._sample_ids:
+                self._sample_ids = ids
+                self.sampleIdsChanged.emit()
+        state = (self.sampleDraft, self.sampleEditable, self.sampleSaveStatus, self.sampleOperationsEnabled)
         if state != self._sample_editor_state:
             self._sample_editor_state = state
             self.sampleEditorChanged.emit()
@@ -755,8 +790,8 @@ class QuickWorkbench(QObject):
         active_panel = window._tabs.currentWidget()
         if active_panel is not None and active:
             self._ensure_page_editors(active_panel, active)
-            window._tabs.setMinimumWidth(max(0, active_panel.minimumSizeHint().width()))
-            window._tabs.setMinimumHeight(max(0, active_panel.minimumSizeHint().height()))
+            hint = active_panel.minimumSizeHint()
+            window._tabs.setMinimumSize(max(0, hint.width()), max(0, hint.height()))
         command = self._commands.get(active)
         docked = self._dock_page_commands(active_panel, active)
         self.command_stack.setVisible(command is not None and not docked
@@ -766,7 +801,7 @@ class QuickWorkbench(QObject):
             self.command_stack.setCurrentWidget(command)
             self._resize_commands()
         instruments = getattr(window, "_inst_panel", None)
-        if instruments is not None and instruments.isVisible():
+        if self._sidebar_forms is None and instruments is not None and instruments.isVisible():
             self._ensure_sidebar_editors()
         if self._history_context is not None:
             panel, kind, sample = self._history_context
@@ -982,6 +1017,7 @@ class QuickWorkbench(QObject):
         if self._sample_source_edit is not None and isValid(self._sample_source_edit):
             self._sample_source_edit.textChanged.disconnect(self._sync_sample_editor)
         self._sample_source_edit = None
+        self._bind_sample_model(None)
         self._disconnect_sample_binder()
         self._history_context = None
         self._timer.stop()

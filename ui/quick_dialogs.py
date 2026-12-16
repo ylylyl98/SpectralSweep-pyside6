@@ -171,10 +171,21 @@ class DialogMigration(QObject):
         return identity in ADMITTED_DIALOGS or type(dialog) is QDialog and dialog.windowTitle() in ADMITTED_PLAIN_TITLES
 
     def eventFilter(self, watched, event):
-        if self._closed or not isinstance(watched, QWidget):
+        if self._closed:
             return False
-        dialog = watched if isinstance(watched, QDialog) else watched.window()
-        if not isinstance(dialog, QDialog) or not self._admitted(dialog):
+        if isinstance(watched, QDialog):
+            dialog = watched
+        else:
+            # The initial Show of a dialog schedules a full scan. Only check
+            # child windows for later additions to already migrated dialogs.
+            if not self._entries or not isinstance(watched, QWidget):
+                return False
+            if event.type() not in (QEvent.Type.Show, QEvent.Type.ChildAdded):
+                return False
+            dialog = watched.window()
+            if not isinstance(dialog, QDialog):
+                return False
+        if not self._admitted(dialog):
             return False
         if event.type() == QEvent.Type.Show and watched is dialog:
             entry = self._entries.get(id(dialog))

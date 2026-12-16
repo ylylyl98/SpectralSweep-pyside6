@@ -123,9 +123,9 @@ class QuickMotionSequencePreviewDialog(QDialog):
 
     @Slot()
     def applySelection(self):
-        self.apply_selection()
+        self._accept_selection()
 
-    def apply_selection(self):
+    def _accept_selection(self):
         if not self.sequence_model.selectedCount:
             self._set_status("Select at least one sequence entry before applying.")
             return None
@@ -134,7 +134,10 @@ class QuickMotionSequencePreviewDialog(QDialog):
         self._selected_source_indices = [row["_source_index"] for row in rows]
         self.selectionApplied.emit()
         self.accept()
-        return copy.deepcopy(rows)
+        return rows
+
+    def apply_selection(self):
+        return copy.deepcopy(self._accept_selection())
 
     @Slot()
     def cancelSelection(self):

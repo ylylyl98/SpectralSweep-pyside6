@@ -23,7 +23,12 @@ def test_motion_preview_displays_full_sensor_then_1d(quick):
     try:
         wavelengths = 700. + np.arange(1024) * 0.25
         counts = np.arange(256 * 1024, dtype=float).reshape(256, 1024)
+        panel._on_spectrum(wavelengths, counts[0])
+        panel._set_plot_axis_unit("pixel")
+        assert panel._sensor_image_view is None
         panel._on_spectrum(wavelengths, counts)
+        assert panel._sensor_image.view.getAxis("bottom").labelText == "Pixel"
+        panel._set_plot_axis_unit("nm")
 
         heatmap = panel._sensor_image
         assert panel._spectrum_stack.currentWidget() is heatmap

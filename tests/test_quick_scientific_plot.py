@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt
-from PySide6.QtGui import QPen
+from PySide6.QtGui import QImage, QPainter, QPen
 from PySide6.QtQuickWidgets import QQuickWidget
 from PySide6.QtTest import QTest
 
@@ -87,6 +87,82 @@ def test_nonmonotone_scientific_routes_are_not_decimated():
     y = np.arange(x.size, dtype=float)
     run = np.arange(x.size)
     np.testing.assert_array_equal(envelope_indices(x, y, run, [0, 1], 20), run)
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_envelope_preserves_clipping_neighbors_and_first_tied_extrema(descending):
+    x = np.repeat(np.arange(5.), 10)
+    y = np.zeros(x.size)
+    y[[11, 13, 22, 23, 34, 35]] = 3
+    y[[15, 17, 26, 28, 37, 39]] = -3
+    expected = np.array([9, 11, 15, 19, 20, 22, 26, 29, 30, 34, 37, 40])
+    if descending:
+        x, y = x[::-1], y[::-1]
+        expected = x.size - 1 - expected[::-1]
+    selected = envelope_indices(x, y, np.arange(x.size), [1, 3], 4)
+    np.testing.assert_array_equal(selected, expected)
+
+
+def test_dense_constant_x_curve_keeps_vertical_extrema():
+    x = np.ones(100)
+    y = np.zeros(x.size)
+    y[15], y[80] = 2, -2
+    selected = envelope_indices(x, y, np.arange(x.size), [0, 2], 20)
+    np.testing.assert_array_equal(selected, [0, 15, 80, 99])
+
+
+def test_live_repaints_reuse_only_current_reference_geometry(monkeypatch):
+    quick_application()
+    model = ScientificPlotModel()
+    model.set_ranges([0, 8], [0, 16], manual=True)
+    x = np.arange(1., 9.)
+    reference = model.set_curve("ref", x, x)
+    live = model.set_curve("live", x, x + 1)
+    renderer = ScientificPlotItem()
+    renderer.setWidth(640)
+    renderer.setHeight(400)
+    renderer.plotModel = model
+    image = QImage(640, 400, QImage.Format.Format_ARGB32_Premultiplied)
+    measurements = []
+    data_rect = renderer.data_rect
+
+    def measure():
+        measurements.append(renderer.width())
+        return data_rect()
+
+    monkeypatch.setattr(renderer, "data_rect", measure)
+    original = renderer._line_polygons
+    calls = []
+
+    def line_polygons(curve, rect):
+        calls.append("ref" if curve is reference else "live")
+        return original(curve, rect)
+
+    def paint():
+        painter = QPainter(image)
+        try:
+            renderer.paint(painter)
+        finally:
+            painter.end()
+
+    monkeypatch.setattr(renderer, "_line_polygons", line_polygons)
+    paint()
+    assert calls == ["ref", "live"]
+    calls.clear()
+    model.set_curve("live", live.x, live.y + 1)
+    paint()
+    assert calls == ["live"]
+    calls.clear()
+    model.set_ranges([1, 8], [0, 16], manual=True)
+    paint()
+    assert calls == ["ref", "live"]
+    calls.clear()
+    model.remove_curve("ref")
+    paint()
+    assert not calls
+    assert "ref" not in renderer._draw_cache
+    # Axes, ticks and curves all use the same margins for a given frame.
+    assert measurements == [640] * 4
 
 
 def test_model_zoom_keeps_anchor_and_pauses_following():

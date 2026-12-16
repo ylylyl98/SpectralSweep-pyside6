@@ -35,6 +35,7 @@ class ScientificPlotItem(QQuickPaintedItem):
         self._colors = {"background": QColor("white"), "foreground": QColor("#202024"), "grid": QColor("#dedee3")}
         self.setAntialiasing(True)
         self._draw_cache = {}
+        self._draw_view = None
         self._paint_rect = None
 
     @Property(QObject, notify=modelChanged)
@@ -48,13 +49,13 @@ class ScientificPlotItem(QQuickPaintedItem):
         if self._model is not None and isValid(self._model):
             self._model.changed.disconnect(self._changed)
         self._model = value
+        self._draw_cache.clear()
         if value:
             value.changed.connect(self._changed)
         self._changed()
         self.modelChanged.emit()
 
     def _changed(self):
-        self._draw_cache.clear()
         self.update()
 
     def _color_property(name, changed):
@@ -112,11 +113,27 @@ class ScientificPlotItem(QQuickPaintedItem):
         return self.map_display_point(x, y, rect)
 
     def map_display_point(self, x, y, rect=None):
-        model, rect = self._model, rect if rect is not None else self.data_rect()
+        rect = rect if rect is not None else self.data_rect()
+        return QPointF(*self._display_to_pixels(x, y, rect))
+
+    def _display_to_pixels(self, x, y, rect):
+        model = self._model
         fx = (x - model.x_range[0]) / (model.x_range[1] - model.x_range[0])
         fy = (y - model.y_range[0]) / (model.y_range[1] - model.y_range[0])
-        return QPointF(rect.right() - fx * rect.width() if model.reverse_x else rect.left() + fx * rect.width(),
-                       rect.top() + fy * rect.height() if model.reverse_y else rect.bottom() - fy * rect.height())
+        px = rect.right() - fx * rect.width() if model.reverse_x else rect.left() + fx * rect.width()
+        py = rect.top() + fy * rect.height() if model.reverse_y else rect.bottom() - fy * rect.height()
+        return px, py
+
+    def _line_polygons(self, curve, rect):
+        model = self._model
+        displayed_x, displayed_y = model.display_arrays(curve.x, curve.y)
+        width = max(1, int(rect.width()))
+        polygons = []
+        for run in curve.runs:
+            indices = envelope_indices(displayed_x, displayed_y, run, model.x_range, width)
+            px, py = self._display_to_pixels(displayed_x[indices], displayed_y[indices], rect)
+            polygons.append(QPolygonF([QPointF(x, y) for x, y in zip(px.tolist(), py.tolist())]))
+        return polygons
 
     @Slot(float, float, float, bool, bool)
     def zoomAt(self, x, y, factor, horizontal=True, vertical=True):
@@ -195,7 +212,7 @@ class ScientificPlotItem(QQuickPaintedItem):
         xticks = nice_ticks(*model.x_range, max(2, int(rect.width() / 100)))
         yticks = nice_ticks(*model.y_range, max(2, int(rect.height() / 55)))
         for value in xticks:
-            px = self.map_display_point(value, model.y_range[0]).x()
+            px = self.map_display_point(value, model.y_range[0], rect).x()
             if model.grid:
                 painter.setPen(QPen(grid, .7))
                 painter.drawLine(QPointF(px, rect.top()), QPointF(px, rect.bottom()))
@@ -208,7 +225,7 @@ class ScientificPlotItem(QQuickPaintedItem):
                 label = self._horizontal_tick_rect(energy, px, rect.top() - metrics.height() * 1.4, metrics.height(), metrics)
                 painter.drawText(label, Qt.AlignmentFlag.AlignHCenter, energy)
         for value in yticks:
-            py = self.map_display_point(model.x_range[0], value).y()
+            py = self.map_display_point(model.x_range[0], value, rect).y()
             if model.grid:
                 painter.setPen(QPen(grid, .7))
                 painter.drawLine(QPointF(rect.left(), py), QPointF(rect.right(), py))
@@ -239,12 +256,25 @@ class ScientificPlotItem(QQuickPaintedItem):
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
             painter.drawImage(QPointF(0, 0), model.raster)
             painter.restore()
-        for curve in sorted(model.curves.values(), key=lambda c: c.z):
+        draw_view = (tuple(model.x_range), tuple(model.y_range), rect.getRect(),
+                     model.reverse_x, model.reverse_y, model.log_x, model.log_y)
+        if draw_view != self._draw_view:
+            self._draw_cache.clear()
+            self._draw_view = draw_view
+        drawn_curves = {}
+        for key, curve in sorted(model.curves.items(), key=lambda item: item[1].z):
             if not curve.visible:
                 continue
             painter.setPen(visible_pen(curve.pen))
             painter.setBrush(visible_brush(curve.brush))
-            displayed_x, displayed_y = model.display_arrays(curve.x, curve.y)
+            polygons = None
+            if curve.line_visible and curve.pen.style() != Qt.PenStyle.NoPen:
+                cached = self._draw_cache.get(key)
+                # Publishing new curve data or connections replaces its runs.
+                if cached is None or cached[0] is not curve.runs:
+                    cached = (curve.runs, self._line_polygons(curve, rect))
+                drawn_curves[key] = cached
+                polygons = cached[1]
             for run_index, run in enumerate(curve.runs):
                 if curve.symbol:
                     painter.setPen(visible_pen(curve.symbol_pen if curve.symbol_pen is not None else curve.pen))
@@ -262,20 +292,15 @@ class ScientificPlotItem(QQuickPaintedItem):
                             painter.drawRect(QRectF(point.x() - radius, point.y() - radius, curve.size, curve.size))
                         else:
                             painter.drawEllipse(point, radius, radius)
-                if curve.line_visible and curve.pen.style() != Qt.PenStyle.NoPen:
+                if polygons is not None:
                     painter.setPen(visible_pen(curve.pen))
                     painter.setBrush(Qt.BrushStyle.NoBrush)
-                    cache_key = (id(curve), run_index, tuple(model.x_range), tuple(model.y_range),
-                                 rect.width(), rect.height(), rect.left(), rect.top(), model.reverse_x, model.reverse_y)
-                    points = self._draw_cache.get(cache_key)
-                    if points is None:
-                        indices = envelope_indices(displayed_x, displayed_y, run, model.x_range, max(1, int(rect.width())))
-                        points = QPolygonF([self.map_point(curve.x[i], curve.y[i]) for i in indices])
-                        self._draw_cache[cache_key] = points
+                    points = polygons[run_index]
                     if points.size() > 1:
                         painter.drawPolyline(points)
                     elif points.size():
                         painter.drawPoint(points[0])
+        self._draw_cache = drawn_curves
         for annotation in model.annotations.values():
             if not annotation.get("visible", True):
                 continue

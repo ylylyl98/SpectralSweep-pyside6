@@ -253,6 +253,7 @@ def test_legacy_sidebar_default_grows_with_window_until_dragged(workbench):
     shell, window = workbench
     splitter = window._sidebar_splitter
     sidebar = splitter.widget(0)
+    assert not splitter.opaqueResize()
     for width, expected in ((1400, 350), (1920, 460), (1400, 350)):
         window.resize(width, 850)
         QTest.qWait(30)
@@ -1490,6 +1491,37 @@ def test_display_refresh_uses_published_validation_but_dispatch_reads_sources(wo
     assert not shell._before_command("spectrum", "apply")
     assert True in calls
     assert window._lf6._pending is None
+
+
+def test_sample_list_reads_only_on_model_changes(sample_navigation, monkeypatch):
+    shell, window, *_ = sample_navigation
+    selector = window._sample_selector
+    calls = []
+    original = selector.itemText
+
+    def read(index):
+        calls.append(index)
+        return original(index)
+
+    monkeypatch.setattr(selector, "itemText", read)
+    for _ in range(3):
+        shell.refresh()
+    selector.setEditText("draft")
+    assert calls == []
+    selector.blockSignals(True)
+    try:
+        selector.setItemText(0, "renamed")
+        selector.addItem("another")
+    finally:
+        selector.blockSignals(False)
+    shell.refresh()
+    assert shell.sampleIds == ["renamed", "another"]
+    calls.clear()
+    shell.refresh()
+    assert calls == []
+    selector.removeItem(0)
+    shell.refresh()
+    assert shell.sampleIds == ["another"]
 
 
 def test_sample_header_search_filters_and_selects_saved_profile(sample_navigation):

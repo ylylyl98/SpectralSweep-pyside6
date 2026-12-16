@@ -434,15 +434,15 @@ class MainWindow(QMainWindow):
         self._session_change_watcher = _SessionChangeWatcher(
             self, self._schedule_session_observation, self
         )
-        if app is not None:
-            app.installEventFilter(self._session_change_watcher)
-        self._tabs.currentChanged.connect(self._schedule_session_observation)
-        self._session_poll_timer.start()
         self._initialize_source_tracking()
         self._quick_workbench = None
         if ui_mode == "quick":
             from ui.quick_workbench import QuickWorkbench
-            self._quick_workbench = QuickWorkbench(self)
+            self._quick_workbench = QuickWorkbench(self, content=self._sidebar_splitter)
+        if app is not None:
+            app.installEventFilter(self._session_change_watcher)
+        self._tabs.currentChanged.connect(self._schedule_session_observation)
+        self._session_poll_timer.start()
         # Restore QMainWindow layout/state only after the Quick workbench has
         # installed its final central widget. Restoring/maximizing the old
         # central layout before reparenting it can crash Qt when first shown.
@@ -949,7 +949,6 @@ class MainWindow(QMainWindow):
         self._history_next.clicked.connect(lambda: self._change_history_page(1))
         self._event_prev.clicked.connect(lambda: self._change_event_page(-20))
         self._event_next.clicked.connect(lambda: self._change_event_page(20))
-        self._refresh_history()
         self._bfp._tabs.currentChanged.connect(lambda _i: self._history_type_for_active_tab(self._tabs.currentIndex()))
 
         # Sample settings are the primary sidebar workflow.  Run history is
@@ -994,7 +993,7 @@ class MainWindow(QMainWindow):
         self._run_history_btn.setToolTip("Open completed and failed acquisition records.")
         sample_layout.addWidget(self._run_history_btn)
         self._sample_settings_panel = sample_panel
-        self._refresh_sample_selector()
+        # _restore_session populates the selector after migrating saved profiles.
         self._sample_selector.lineEdit().editingFinished.connect(
             lambda: self._commit_sample_id_edit(self._sample_selector.lineEdit())
         )
@@ -1086,8 +1085,19 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(dialog)
         layout.addWidget(self._history_panel)
         self._run_history_dialog = dialog
-        dialog.finished.connect(lambda _code: setattr(self, "_run_history_dialog", None))
+        dialog.finished.connect(self._history_closed)
         dialog.show()
+        self._refresh_history()
+
+    def _history_closed(self, _result):
+        self._run_history_dialog = None
+        for timer_name in ("_history_query_timer", "_history_event_timer"):
+            timer = getattr(self, timer_name, None)
+            if timer is not None:
+                timer.stop()
+        runner = getattr(self, "_history_task_runner", None)
+        if runner is not None:
+            runner.cancel_all()
 
     def _build_sidebar_splitter(self) -> None:
         """Host instruments and sample settings in one responsive sidebar."""
@@ -1142,7 +1152,7 @@ class MainWindow(QMainWindow):
         )
         self._set_history_collapsed(history_collapsed, persist=False)
 
-        self._sidebar_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._sidebar_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self._sidebar_splitter.setObjectName("MainSidebarSplitter")
         self._sidebar_splitter.setChildrenCollapsible(True)
         self._sidebar_splitter.addWidget(sidebar)
@@ -1156,7 +1166,9 @@ class MainWindow(QMainWindow):
         self._sidebar_width = saved_width
         self._sidebar_splitter.setSizes([saved_width, max(500, self.width() - saved_width)])
         self._sidebar_splitter.splitterMoved.connect(self._remember_sidebar_width)
-        self.setCentralWidget(self._sidebar_splitter)
+        # Quick mounts this subtree directly in its scrolling workspace.
+        if self._ui_mode != "quick":
+            self.setCentralWidget(self._sidebar_splitter)
 
         self._sidebar_toggle_action = QAction("Hide sidebar", self)
         self._sidebar_toggle_action.setObjectName("ToggleInstrumentSidebar")
@@ -1260,6 +1272,11 @@ class MainWindow(QMainWindow):
             self._history_sample = device
             self._history_page = 0
             self._event_offset = 0
+        # The Quick history window has its own model. In Widgets mode the
+        # detached browser refreshes on opening, including after tab changes.
+        panel = getattr(self, "_history_panel", None)
+        if panel is not None and not panel.isVisible():
+            return
         self._history_device.setText(f"Device: {device}")
         self._history_list.clear()
         self._history_preview.clear()
@@ -1550,10 +1567,18 @@ class MainWindow(QMainWindow):
         # Restore global connection/UI controls once at startup.  Sample
         # switching later uses the scoped profile and deliberately leaves
         # these identities untouched.
-        self._restore_panels(cfg.session.panels)
         profile = self._sample_store.load(sample_id) if sample_id else None
         if profile is not None:
-            self._restore_state(self._sample_scoped_state(profile))
+            scoped = self._sample_scoped_state(profile)
+            # Apply global defaults for missing/partial panels first. Large
+            # saved recipes identical to the profile only need one restore.
+            overrides = scoped.get("panels")
+            if isinstance(overrides, dict):
+                self._restore_panels({key: state for key, state in cfg.session.panels.items()
+                                      if state != overrides.get(key)})
+            else:
+                self._restore_panels(cfg.session.panels)
+            self._restore_state(scoped)
         else:
             # A sample without its own profile inherits the last session.
             self._restore_state({

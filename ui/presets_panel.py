@@ -7616,12 +7616,13 @@ class PresetsPanel(QWidget):
         selected = self._manual_filename_parts | self._auto_filename_parts_from_loop_table()
         return [key for key, _label in PART_SPECS if key in selected]
 
-    def _auto_filename_parts_from_loop_table(self) -> set[str]:
+    def _auto_filename_parts_from_loop_table(self, loop_df=None) -> set[str]:
         auto_parts: set[str] = set()
-        try:
-            loop_df = _normalize_loop(_read_loop_table(self._loop_table))
-        except Exception:
-            return auto_parts
+        if loop_df is None:
+            try:
+                loop_df = _normalize_loop(_read_loop_table(self._loop_table))
+            except Exception:
+                return auto_parts
         if loop_df.empty:
             return auto_parts
         active = loop_df[loop_df["Enable"]]
@@ -7631,8 +7632,8 @@ class PresetsPanel(QWidget):
                 auto_parts.add(key)
         return auto_parts
 
-    def _sync_filename_parts_from_loop_table(self):
-        auto_parts = self._auto_filename_parts_from_loop_table()
+    def _sync_filename_parts_from_loop_table(self, loop_df=None) -> List[str]:
+        auto_parts = self._auto_filename_parts_from_loop_table(loop_df)
         selected = self._manual_filename_parts | auto_parts
         for r, (key, _label) in enumerate(PART_SPECS):
             widget = self._filename_parts_table.cellWidget(r, 0)
@@ -7648,6 +7649,7 @@ class PresetsPanel(QWidget):
                 cb.setToolTip("Auto-included because this parameter is enabled in the loop table.")
             else:
                 cb.setToolTip("")
+        return [key for key, _label in PART_SPECS if key in selected]
 
     def _on_filename_parts_changed(self, *_args):
         auto_parts = self._auto_filename_parts_from_loop_table()
@@ -7672,9 +7674,10 @@ class PresetsPanel(QWidget):
             self._sweep_calc._recalculate()
         self._refresh_readiness()
 
-    def _draft_loop_and_batch(self) -> Tuple[pd.DataFrame, pd.DataFrame, Optional[List[dict]], pd.DataFrame]:
+    def _draft_loop_and_batch(self, loop_df=None) -> Tuple[pd.DataFrame, pd.DataFrame, Optional[List[dict]], pd.DataFrame]:
         """Reuse resolved preview data; defer large drafts before planning them."""
-        loop_df = _normalize_loop(_read_loop_table(self._loop_table))
+        if loop_df is None:
+            loop_df = _normalize_loop(_read_loop_table(self._loop_table))
         batch_df = _normalize_batch(_read_batch_table(self._batch_table))
         mode = self._mode_combo.currentText()
         grouping = self._current_acquisition_grouping()
@@ -7798,11 +7801,12 @@ class PresetsPanel(QWidget):
         if not hasattr(self, "_filename_preview_lbl"):
             return
         self._filename_selection_independent = False
-        self._sync_filename_parts_from_loop_table()
-
+        loop_df = None
         try:
-            loop_df, batch_df, seq, _batch = self._draft_loop_and_batch()
+            loop_df = _normalize_loop(_read_loop_table(self._loop_table))
+            loop_df, batch_df, seq, _batch = self._draft_loop_and_batch(loop_df)
         except Exception as exc:
+            self._sync_filename_parts_from_loop_table(loop_df if loop_df is not None else pd.DataFrame())
             self._filename_selection_independent = True
             self._filename_preview_lbl.setText(f"Filename: invalid draft ({exc})")
             self._save_path_preview_lbl.setText("Folder: -")
@@ -7810,6 +7814,7 @@ class PresetsPanel(QWidget):
             self._upcoming_preview.setPlainText("")
             return
 
+        selected_parts = self._sync_filename_parts_from_loop_table(loop_df)
         if seq is None:
             self._filename_selection_independent = True
             message = "Apply this large draft to preview filenames."
@@ -7837,7 +7842,7 @@ class PresetsPanel(QWidget):
                 run_meta,
                 ctx,
                 selected_row,
-                enabled_parts=self._selected_filename_parts(),
+                enabled_parts=selected_parts,
             )
             if power_pending:
                 base_name += "_PowerPending"
@@ -7848,7 +7853,7 @@ class PresetsPanel(QWidget):
                 pixis_base, andor_base = (
                     _build_run_filename_base(
                         run_meta, detector_ctx, selected_row,
-                        enabled_parts=self._selected_filename_parts(), andor_token=False,
+                        enabled_parts=selected_parts, andor_token=False,
                     )[0] + ("_PowerPending" if power_pending else "")
                     for detector_ctx in (ctx, _andor_filename_ctx(ctx)))
                 filename = f"{pixis_base}_PIXIS.csv\n{andor_base}_{andor_name}.csv\n{base_name}_pairs.jsonl"
@@ -7908,7 +7913,7 @@ class PresetsPanel(QWidget):
                     run_meta,
                     task["ctx"],
                     task["row"],
-                    enabled_parts=self._selected_filename_parts(),
+                    enabled_parts=selected_parts,
                 )
                 if _to_bool(task["row"].get("MeasurePower", False)):
                     base_name += "_PowerPending"

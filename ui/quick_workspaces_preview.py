@@ -276,7 +276,7 @@ def build_preview_window(root, app, *, hidden=False):
     window._save_current_sample = save_sample
     window._new_sample = lambda: new_sample(False)
     window._duplicate_current_sample = lambda: new_sample(True)
-    splitter = QSplitter(Qt.Orientation.Horizontal)
+    splitter = QSplitter(Qt.Orientation.Horizontal, window)
     window._sidebar_splitter = splitter
     splitter.addWidget(sidebar)
     splitter.addWidget(window._tabs)
@@ -284,7 +284,6 @@ def build_preview_window(root, app, *, hidden=False):
     splitter.setSizes([260, 1140])
     window._toggle_sidebar = lambda: sidebar.setVisible(sidebar.isHidden())
     window._sidebar_hide.clicked.connect(window._toggle_sidebar)
-    window.setCentralWidget(splitter)
 
     disabled = []
     guard = PreviewOperationGuard(window)
@@ -311,6 +310,6 @@ def build_preview_window(root, app, *, hidden=False):
             guard.block(button)
             disabled.append("preview." + button.text())
     window.preview_disabled_operations = disabled
-    window.quick_workbench = QuickWorkbench(window)
+    window.quick_workbench = QuickWorkbench(window, content=splitter)
     window.resize(1400, 900)
     return window

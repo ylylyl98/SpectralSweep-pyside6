@@ -93,6 +93,18 @@ def test_form_and_table_clear_color_matches_host_role(editors, property_name, ro
     _assert_color(views, root.palette().color(role) if property_name else app.palette().color(role))
 
 
+def test_shared_ancestor_uses_one_event_filter_for_both_editors(editors):
+    from ui.quick_engine import _HostEvents
+
+    _, root, middle, panel, _, _, views = editors
+    _settle(*views)
+    for host in (root, middle, panel):
+        filters = [child for child in host.children() if isinstance(child, _HostEvents)]
+        assert len(filters) == 1
+    root.setProperty("quickSidebar", True)
+    _assert_color(views, root.palette().color(QPalette.ColorRole.AlternateBase))
+
+
 def test_nearest_surface_and_theme_changes_update_both_editors(editors):
     app, root, middle, _, _, _, views = editors
     root.setProperty("quickSidebar", True)

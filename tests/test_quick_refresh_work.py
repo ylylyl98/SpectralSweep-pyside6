@@ -38,6 +38,7 @@ def test_collapsed_form_loads_on_first_show_and_reuses_scene_with_fresh_values()
     coverage = install_parameter_forms(panel, "settings")
     surface = next(form for form in coverage["forms"] if source in form.adapter._fields.values())
     try:
+        panel.resize(450, 150)
         panel.show()
         QTest.qWait(20)
         assert surface.rootObject() is None
@@ -48,7 +49,12 @@ def test_collapsed_form_loads_on_first_show_and_reuses_scene_with_fresh_values()
         assert root is not None
         field = next(field for field, widget in surface.adapter._fields.items() if widget is source)
         assert field.text == "12.50"
+        editor = find_item(root, "parameter_" + field.fieldId)
+        original_width = editor.width()
+        assert original_width > 0
         section.hide()
+        # Effective visibility must not zero the hidden scene's field widths.
+        assert editor.width() == original_width
         source.blockSignals(True)
         source.setValue(37.5)
         source.blockSignals(False)

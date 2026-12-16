@@ -230,11 +230,30 @@ class _ESP32ImagingStageSection(QWidget):
         self._status.setText("⚠ " + str(message)[:120]); self._update_gates()
     def _on_state(self, state):
         self._state = dict(state or {})
-        s = self._state; valid = bool(s.get("valid")); moving = bool(s.get("moving"));
-        if s.get("legacy"): self._status.setText("⚠ Firmware update required (stage-v2)")
-        else: self._status.setText(("● Moving" if moving else ("⏳ Command pending" if s.get("pending") else ("● Ready" if valid else "○ Position unknown"))) + (" — confirm imaging end" if valid and not s.get("homed") else "") + (f"  {s.get('message', '')}" if s.get("message") else ""))
+        s = self._state
+        valid = bool(s.get("valid"))
+        legacy = bool(s.get("legacy"))
+        if legacy:
+            status = "⚠ Firmware update required (stage-v2)"
+        else:
+            if s.get("moving"):
+                status = "● Moving"
+            elif s.get("pending"):
+                status = "⏳ Command pending"
+            else:
+                status = "● Ready" if valid else "○ Position unknown"
+            if valid and not s.get("homed"):
+                status += " — confirm imaging end"
+            if s.get("message"):
+                status += f"  {s['message']}"
+
         scale = int(s.get("stepsPerMm", 200) or 200) if isinstance(s.get("stepsPerMm", 200), int) else 200
-        if not (valid and s.get("protocol") == "stage-v2" and not s.get("legacy")):
+        current_protocol = valid and s.get("protocol") == "stage-v2" and not legacy
+        if current_protocol:
+            status += f"  [{scale} pulses/mm]"
+        self._status.setText(status)
+
+        if not current_protocol:
             legacy = bool(s.get("legacy")) or (valid and isinstance(s.get("protocol"), str) and s.get("protocol") != "stage-v2")
             suffix = "unavailable until firmware update" if legacy else "unknown"
             self._position.setText(f"Estimated distance from imaging end: {suffix}")
@@ -243,7 +262,6 @@ class _ESP32ImagingStageSection(QWidget):
             self._frequency_readout.setText(f"Firmware frequency: {s['frequencyHz']} Hz" if isinstance(s.get("frequencyHz"), int) else "Speed: unknown")
             self._update_gates()
             return
-        if valid: self._status.setText(self._status.text() + f"  [{scale} pulses/mm]")
         if valid and s.get("homed") and isinstance(s.get("steps"), int): self._position.setText(f"Estimated distance from imaging end: {s['steps'] / scale:g} mm")
         else: self._position.setText("Estimated distance from imaging end: unknown")
         self._reference.setText("Reference: " + ("set" if valid and s.get("homed") else "not set / position unknown"))
@@ -2939,10 +2957,7 @@ class _ManualControlSection(QWidget):
 
     def _show_current(self, role: str, current: Optional[float]) -> None:
         label = self._current_lbl[role]
-        if current is None:
-            label.setText("Current: —")
-        else:
-            label.setText(f"Current: {current * 1e9:.4g} nA")
+        current_text = "Current: —" if current is None else f"Current: {current * 1e9:.4g} nA"
         limit = None
         getter = getattr(self._ctrl, "applied_current_limit", None)
         if current is not None and callable(getter):
@@ -2952,16 +2967,17 @@ class _ManualControlSection(QWidget):
             except Exception:
                 limit = None
         fraction = float(getattr(cfg.smu, "compliance_trip_fraction", 0.95))
-        if current is not None and limit and abs(current) >= fraction * limit:
-            label.setText(label.text() + " (at limit)")
-            label.setToolTip(
-                f"The {role} SMU is current-limited, so the sample is not at "
-                "the requested voltage."
-            )
-            set_style_role(label, 'text', tone='danger')
+        at_limit = current is not None and limit and abs(current) >= fraction * limit
+        if at_limit:
+            current_text += " (at limit)"
+            tooltip = (f"The {role} SMU is current-limited, so the sample is not at "
+                       "the requested voltage.")
         else:
-            label.setToolTip(f"Last measured {role} current.")
-            set_style_role(label, '')
+            tooltip = f"Last measured {role} current."
+        label.setText(current_text)
+        if label.toolTip() != tooltip:
+            label.setToolTip(tooltip)
+        set_style_role(label, 'text' if at_limit else '', tone='danger' if at_limit else '')
 
     @Slot(list)
     def _on_smu_connected(self, _opened: list) -> None:

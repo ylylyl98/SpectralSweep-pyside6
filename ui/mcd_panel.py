@@ -20,7 +20,7 @@ from typing import Optional
 import numpy as np
 import pyqtgraph as pg
 from ui.plot_factory import create_plot, create_image_view
-from PySide6.QtCore import QEvent, QObject, QThread, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
 from ui.workflow_sections import CompactRow, bind_log_toggle, disclosure_toggle, inline_divider
 from ui.mcd_workspace import (add_mcd_gate_settings, configure_mcd_workspace, mcd_settings_pane,
                               mcd_control_actions, mcd_control_fields, mcd_readouts, add_mcd_field_settings,
@@ -141,8 +141,10 @@ class _ElidedLabel(QLabel):
         self.setWordWrap(False)
 
     def setText(self, text: str) -> None:
-        self._full_text = str(text)
-        self._apply_elision()
+        text = str(text)
+        if text != self._full_text:
+            self._full_text = text
+            self._apply_elision()
 
     def text(self) -> str:
         return self._full_text
@@ -159,7 +161,7 @@ class _ElidedLabel(QLabel):
         elided = metrics.elidedText(
             self._full_text, Qt.TextElideMode.ElideMiddle, max(1, width - 4)
         )
-        if elided != self.text():
+        if elided != super().text():
             super().setText(elided)
         if elided != self._full_text:
             self.setToolTip(self._full_text)
@@ -1610,6 +1612,7 @@ class MCDPanel(QWidget):
         self._safe_move_incomplete = ""
         self._last_snapshot = None
         self._updating_table = False
+        self._filename_gate_context = None
         self._syncing_gate_ratio = False
         self._voltage_limit = abs(float(cfg.smu.volt_compliance_V))
         self._build_ui()
@@ -2463,23 +2466,11 @@ class MCDPanel(QWidget):
         }, (self._row_a,), 620)
         self._update_gate_entry()
         self._update_coordinates_and_filename()
-        self._apply_responsive_layout()
-        self._scroll.viewport().installEventFilter(self)
-
-    def eventFilter(self, watched, event):
-        if watched is self._scroll.viewport() and event.type() == QEvent.Type.Resize:
-            self._apply_responsive_layout()
-        return super().eventFilter(watched, event)
 
     def _apply_responsive_layout(self) -> None:
-        # Width changes belong inside a section, never between sections.
         self._row_a.setDirection(QBoxLayout.Direction.TopToBottom)
         self._row_a.setStretch(0, 0)
         self._row_a.setStretch(1, 0)
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._apply_responsive_layout()
 
     @staticmethod
     def _compact(widget, minimum: int, maximum: int) -> None:
@@ -3041,6 +3032,7 @@ class MCDPanel(QWidget):
         self._write_condition_rows(0, conditions)
 
     def _write_condition_rows(self, first_row: int, conditions: list) -> None:
+        self._filename_gate_context = None
         self._updating_table = True
         try:
             with batch_table_updates(self._condition_table):
@@ -3109,6 +3101,7 @@ class MCDPanel(QWidget):
         self._condition_table.setFixedHeight(height)
 
     def _update_condition_editable(self, *, first_row: int = 0) -> None:
+        self._filename_gate_context = None
         editable = abs(self._gate_ratio.value()) > 1e-9
         self._updating_table = True
         try:
@@ -3136,6 +3129,7 @@ class MCDPanel(QWidget):
     def _on_condition_item_changed(self, item) -> None:
         if self._updating_table or item is None:
             return
+        self._filename_gate_context = None
         row = item.row()
         column = item.column()
         if column in (1, 2):
@@ -3180,6 +3174,7 @@ class MCDPanel(QWidget):
         row = self._condition_table.currentRow()
         if row < 0:
             row = self._condition_table.rowCount() - 1
+        self._filename_gate_context = None
         self._condition_table.removeRow(row)
         self._update_condition_table_height()
         self._update_coordinates_and_filename()
@@ -3349,22 +3344,25 @@ class MCDPanel(QWidget):
     @Slot()
     def _update_coordinates_and_filename(self, *_args) -> None:
         try:
-            params = self._collect_params(require_sample=False)
-            preview_params = dict(params)
-            preview_params["sample_id"] = params["sample_id"] or "SampleID"
+            preview_params = self._filename_params(require_sample=False)
+            preview_params["sample_id"] = preview_params["sample_id"] or "SampleID"
+            if self._filename_gate_context is None:
+                try:
+                    enabled = self._validate_conditions(self._condition_rows())
+                    self._filename_gate_context = (enabled[0], len(enabled))
+                except ValueError as exc:
+                    self._filename_gate_context = str(exc)
+            if isinstance(self._filename_gate_context, str):
+                raise ValueError(self._filename_gate_context)
+            first, count = self._filename_gate_context
+            preview_params.update({key: first[key] for key in ("vbg_v", "vtg_v", "vbias_v")})
             stem = build_mcd_filename_base(preview_params)
             folder = (
-                Path(params["base_output_dir"])
+                Path(preview_params["base_output_dir"])
                 / _safe_name(preview_params["sample_id"])
-                / _safe_name(params["subfolder"])
+                / _safe_name(preview_params["subfolder"])
             )
-            conditions = params.get("conditions") or []
-            enabled = [c for c in conditions if c.get("enabled", True)]
-            suffix = (
-                f"  ·  {len(enabled)} conditions"
-                if len(enabled) > 1
-                else ""
-            )
+            suffix = f"  ·  {count} conditions" if count > 1 else ""
             self._filename_preview.setText(f"{stem}.csv{suffix}")
             self._path_preview.setText(str(folder))
         except Exception as exc:
@@ -3376,7 +3374,7 @@ class MCDPanel(QWidget):
         for widget in (self._center, self._exposure, self._frames):
             widget.setEnabled(not backend)
 
-    def _collect_params(self, *, require_sample: bool = True) -> dict:
+    def _filename_params(self, *, require_sample: bool) -> dict:
         start = self._start_t.value()
         stop = self._stop_t.value()
         if math.isclose(start, stop, abs_tol=1e-12):
@@ -3388,9 +3386,33 @@ class MCDPanel(QWidget):
         sample_id = self._sample_id.text().strip()
         if require_sample and not sample_id:
             raise ValueError("Sample ID is required")
-        base_output = str(cfg.base_out)
-        subfolder = "mcd"
-        conditions = self._condition_rows()
+        return {
+            "start_t": start,
+            "stop_t": stop,
+            "rotator": self._rotator.currentText(),
+            "angle_a_deg": self._angle_a.value(),
+            "angle_b_deg": self._angle_b.value(),
+            "exposure_ms": self._exposure.value(),
+            "center_nm": self._center.value(),
+            "frames": self._frames.value(),
+            "gate_ratio": self._gate_ratio.value(),
+            "sample_id": sample_id,
+            "point": self._point.text().strip(),
+            "condition_label": self._condition.text().strip(),
+            "temperature": self._temperature.text().strip(),
+            "measurement_mode": self._mode.currentText(),
+            "laser_nm": self._laser.text().strip(),
+            "power_uw": self._power.text().strip(),
+            "power_coefficient": self._power_coefficient.value(),
+            "decimal_style": "dot",
+            "filename_parts": [
+                key for key, checkbox in self._filename_part_checks.items() if checkbox.isChecked()
+            ],
+            "base_output_dir": str(cfg.base_out),
+            "subfolder": "mcd",
+        }
+
+    def _validate_conditions(self, conditions: list[dict]) -> list[dict]:
         enabled = [c for c in conditions if c["enabled"]]
         if not enabled:
             raise ValueError("At least one enabled voltage condition is required")
@@ -3402,12 +3424,16 @@ class MCDPanel(QWidget):
                         f"{key} is outside the ±{limit:g} V compliance limit"
                     )
         validate_gate_conditions(enabled, limit)
-        first = enabled[0]
-        params = {
+        return enabled
+
+    def _collect_params(self, *, require_sample: bool = True) -> dict:
+        params = self._filename_params(require_sample=require_sample)
+        # Validate the current table before handing settings to a worker.
+        conditions = self._condition_rows()
+        first = self._validate_conditions(conditions)[0]
+        params.update({
             "paired_backend": self._pair_controls.andor_backend,
             "paired_recipes": self._pair_controls.recipes(),
-            "start_t": start,
-            "stop_t": stop,
             "field_tolerance_t": cfg.magnet.field_tolerance_t,
             "move_timeout_s": 1800.0,
             "field_poll_s": cfg.mcd.field_poll_s,
@@ -3418,13 +3444,7 @@ class MCDPanel(QWidget):
             "rotation_tolerance_deg": cfg.mcd.rotation_tolerance_deg,
             "lightfield_ready_timeout_s": cfg.mcd.lightfield_ready_timeout_s,
             "start_settle_s": self._start_settle.value(),
-            "rotator": self._rotator.currentText(),
-            "angle_a_deg": self._angle_a.value(),
-            "angle_b_deg": self._angle_b.value(),
             "rotation_settle_s": self._rotation_settle.value(),
-            "exposure_ms": self._exposure.value(),
-            "center_nm": self._center.value(),
-            "frames": self._frames.value(),
             "sweep_mode": self._sweep_mode.currentData() or "one_way",
             "acquisition_mode": self._acquisition_mode.currentData(),
             "alternate_ab_order": self.alternate_ab_order.isChecked(),
@@ -3433,34 +3453,15 @@ class MCDPanel(QWidget):
             "point_hold_s": self._point_hold_s.value(),
             "apply_voltages": True,
             "conditions": conditions,
-            "vbg_v": first["vbg_v"],
-            "vtg_v": first["vtg_v"],
-            "vbias_v": first["vbias_v"],
-            "gate_ratio": self._gate_ratio.value(),
+            **{key: first[key] for key in ("vbg_v", "vtg_v", "vbias_v")},
             "voltage_ramp_step_v": cfg.ramp.step_V,
             "voltage_vbias_step_v": cfg.ramp.vbias_step_V,
             "voltage_step_delay_s": cfg.ramp.delay_s,
             "initial_voltage_settle_s": self._initial_voltage_settle.value(),
             "voltage_settle_s": self._voltage_settle.value(),
-            "sample_id": sample_id,
-            "point": self._point.text().strip(),
-            "condition_label": self._condition.text().strip(),
-            "temperature": self._temperature.text().strip(),
-            "measurement_mode": self._mode.currentText(),
-            "laser_nm": self._laser.text().strip(),
-            "power_uw": self._power.text().strip(),
-            "power_coefficient": self._power_coefficient.value(),
-            "decimal_style": "dot",
-            "filename_parts": [
-                key
-                for key, checkbox in self._filename_part_checks.items()
-                if checkbox.isChecked()
-            ],
-            "base_output_dir": base_output,
-            "subfolder": subfolder,
-        }
+        })
         build_mcd_filename_base(
-            {**params, "sample_id": sample_id or "SampleID"}
+            {**params, "sample_id": params["sample_id"] or "SampleID"}
         )
         return params
 

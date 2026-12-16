@@ -111,10 +111,10 @@ def main():
     watchdog_timer.timeout.connect(watchdog.beat)
     watchdog_timer.start()
 
+    win = MainWindow(notifier=notifier, watch_styles=args.watch_styles, ui_mode=args.ui)
+    # Install before first show, after the widget construction event burst.
     from ui.input_safety import install_input_wheel_guard
     install_input_wheel_guard(app)
-
-    win = MainWindow(notifier=notifier, watch_styles=args.watch_styles, ui_mode=args.ui)
     win.notification_configured.connect(watchdog.enable)
     if not icon.isNull():
         win.setWindowIcon(icon)

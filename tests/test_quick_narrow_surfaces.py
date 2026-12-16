@@ -106,6 +106,8 @@ def test_real_spectrum_reference_pane_at_70px_keeps_compact_controls_and_rename_
         editor.model.refresh()
         QTest.qWait(60)
         assert editor.width() <= 80
+        assert panel._header_readbacks.isAncestorOf(panel._status_lbl)
+        assert panel._status_lbl.isVisibleTo(panel)
         root = editor.rootObject()
         name = visual(root, "referenceLabel_" + reference["id"])
         status = visual(root, "referenceStatus_" + reference["id"])
@@ -132,6 +134,10 @@ def test_real_spectrum_reference_pane_at_70px_keeps_compact_controls_and_rename_
         QTest.keyClick(editor, Qt.Key.Key_Return)
         assert reference["name"] == "narrow-reference"
         assert reference["_row_name"].text() == "narrow-reference"
+        panel._content_splitter.setSizes([550, 350])
+        QTest.qWait(40)
+        assert panel._sidebar_readbacks.isAncestorOf(panel._status_lbl)
+        assert panel._status_lbl.isVisibleTo(panel)
     finally:
         for form in forms["forms"]:
             form.shutdown()

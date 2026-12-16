@@ -72,6 +72,26 @@ class MegaSweepLayoutTests(unittest.TestCase):
         self.assertEqual(current_x.tolist(), [1.0, 1.0])
         self.assertEqual(current_y.tolist(), [0.0, 2.0])
 
+    def test_progress_geometry_keeps_descending_axes_and_derived_voltage_coordinates(self):
+        preview = _PreviewPlot()
+        self.addCleanup(preview.close)
+        preview._coord = CoordSystem.RAW
+        preview._ratio = 2.0
+        preview._axis_a_vals = np.array([1.0, 0.0, -1.0])
+        preview._valid_points = [
+            {"axis_a": outer, "axis_b": inner, "raw": (outer, inner, 0.0)}
+            for outer, inner in [(1.0, 3.0), (1.0, 2.0), (2e-10, 2.0), (-1.0, 3.0), (9.0, 2.0)]
+        ]
+
+        preview._cache_progress_geometry()
+        preview.update_progress(3, 2)
+
+        np.testing.assert_array_equal(preview._progress_stripe_indices, [0, 0, 1, 2, -1])
+        self.assertEqual(preview._completed_segment_offsets, [0, 3, 6, 9])
+        completed_x, completed_y = preview._completed_v_pts.getData()
+        np.testing.assert_allclose(completed_x, [7.0, 5.0, 4.0])
+        np.testing.assert_allclose(completed_y, [-5.0, -3.0, -4.0])
+
     @staticmethod
     def _wheel_event(
         *,

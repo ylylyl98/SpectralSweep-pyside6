@@ -45,7 +45,7 @@ def _preview_double():
         _tables_dirty=True, _tree=SimpleNamespace(_last_plan={}),
         _filename_preview_lbl=_Text(), _save_path_preview_lbl=_Text(),
         _preview_note_lbl=_Text(), _upcoming_preview=_Text(),
-        _sync_filename_parts_from_loop_table=lambda: None,
+        _sync_filename_parts_from_loop_table=lambda _loop: [],
     )
     fake._draft_loop_groups = MethodType(panel.PresetsPanel._draft_loop_groups, fake)
     fake._draft_loop_and_batch = MethodType(panel.PresetsPanel._draft_loop_and_batch, fake)
@@ -142,7 +142,9 @@ def widget(app):
 def test_small_panel_preview_uses_first_when_match_of_selected_paired_values(widget):
     widget._set_loop_run_selection(0, [1])
     widget._batch_table.item(0, panel.BATCH_SCHEMA.index("When")).setText("Exposure_Time == 200")
-    widget._refresh_filename_preview()
+    with patch.object(panel, "_read_loop_table", wraps=panel._read_loop_table) as read:
+        widget._refresh_filename_preview()
+    assert read.call_count == 1
     assert "1150" in widget._filename_preview_lbl.text()
     assert "0.2s" in widget._filename_preview_lbl.text()
     upcoming = widget._upcoming_preview.toPlainText().splitlines()

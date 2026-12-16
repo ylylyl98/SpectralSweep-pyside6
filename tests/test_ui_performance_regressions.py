@@ -78,17 +78,21 @@ class UIPerformanceTests(unittest.TestCase):
         widget = mega.MegaSweepPanel()
         self.addCleanup(widget.close)
         widget._refresh_preview()
-        with patch.object(mega, "build_sweep_points", wraps=mega.build_sweep_points) as build, patch.object(widget._preview, "update_plan", wraps=widget._preview.update_plan) as draw:
+        with (patch.object(mega, "build_sweep_points", wraps=mega.build_sweep_points) as build,
+              patch.object(widget._preview, "update_plan", wraps=widget._preview.update_plan) as draw,
+              patch.object(mega, "_get_linear_array", wraps=mega._get_linear_array) as axis):
             widget._sample_edit.setText("geometry-cache")
             widget._refresh_preview()
             widget._exp_spin.setValue(widget._exp_spin.value() + 1)
             widget._refresh_preview()
             self.assertEqual(build.call_count, 0)
             self.assertEqual(draw.call_count, 0)
+            self.assertEqual(axis.call_count, 0)
             widget._axis_a._stop.setValue(widget._axis_a._stop.value() + 1)
             widget._refresh_preview()
             self.assertEqual(build.call_count, 1)
             self.assertEqual(draw.call_count, 1)
+            self.assertEqual(axis.call_count, 2)
 
     def test_full_sequence_pages_details_and_keeps_manual_page_during_progress(self):
         batch = panel._DEFAULT_BATCH.copy(deep=True)

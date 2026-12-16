@@ -18,6 +18,13 @@ class ParameterSourceRow(list):
 
 class ParameterField(QObject):
     changed = Signal()
+    visibilityChanged = Signal()
+    sizingChanged = Signal()
+    _sizing_keys = frozenset({
+        "minimum", "maximum", "decimals", "prefix", "suffix", "specialText",
+        "labelAbove", "preferredWidth", "compactDisclosure", "strong",
+        "editable", "options", "optionEnabled",
+    })
 
     def __init__(self, key, kind, parent=None):
         super().__init__(parent)
@@ -37,29 +44,37 @@ class ParameterField(QObject):
     kind = Property(str, lambda s: s._kind, constant=True)
 
     def publish(self, **state):
-        if any(self._state.get(key) != value for key, value in state.items()):
-            self._state.update(state)
-            self.changed.emit()
+        changes = {key for key, value in state.items() if self._state.get(key) != value}
+        if not changes:
+            return
+        self._state.update(state)
+        # Visibility and caption sizing bindings scan other groups in a band.
+        # A draft or readback update should only touch its own editor.
+        if "visible" in changes:
+            self.visibilityChanged.emit()
+        if not self._sizing_keys.isdisjoint(changes):
+            self.sizingChanged.emit()
+        self.changed.emit()
 
     text = Property(str, lambda s: s._state["text"], notify=changed)
     enabled = Property(bool, lambda s: s._state["enabled"], notify=changed)
-    visible = Property(bool, lambda s: s._state["visible"], notify=changed)
+    visible = Property(bool, lambda s: s._state["visible"], notify=visibilityChanged)
     readOnly = Property(bool, lambda s: s._state["readOnly"], notify=changed)
     tooltip = Property(str, lambda s: s._state["tooltip"], notify=changed)
     accessibleName = Property(str, lambda s: s._state["accessibleName"], notify=changed)
     placeholder = Property(str, lambda s: s._state["placeholder"], notify=changed)
-    options = Property("QStringList", lambda s: s._state["options"], notify=changed)
-    optionEnabled = Property("QVariantList", lambda s: s._state["optionEnabled"], notify=changed)
+    options = Property("QStringList", lambda s: s._state["options"], notify=sizingChanged)
+    optionEnabled = Property("QVariantList", lambda s: s._state["optionEnabled"], notify=sizingChanged)
     currentIndex = Property(int, lambda s: s._state["currentIndex"], notify=changed)
     checked = Property(bool, lambda s: s._state["checked"], notify=changed)
-    minimum = Property(float, lambda s: s._state["minimum"], notify=changed)
-    maximum = Property(float, lambda s: s._state["maximum"], notify=changed)
+    minimum = Property(float, lambda s: s._state["minimum"], notify=sizingChanged)
+    maximum = Property(float, lambda s: s._state["maximum"], notify=sizingChanged)
     step = Property(float, lambda s: s._state["step"], notify=changed)
-    decimals = Property(int, lambda s: s._state["decimals"], notify=changed)
-    prefix = Property(str, lambda s: s._state["prefix"], notify=changed)
-    suffix = Property(str, lambda s: s._state["suffix"], notify=changed)
-    specialText = Property(str, lambda s: s._state["specialText"], notify=changed)
-    editable = Property(bool, lambda s: s._state["editable"], notify=changed)
+    decimals = Property(int, lambda s: s._state["decimals"], notify=sizingChanged)
+    prefix = Property(str, lambda s: s._state["prefix"], notify=sizingChanged)
+    suffix = Property(str, lambda s: s._state["suffix"], notify=sizingChanged)
+    specialText = Property(str, lambda s: s._state["specialText"], notify=sizingChanged)
+    editable = Property(bool, lambda s: s._state["editable"], notify=sizingChanged)
     invalid = Property(bool, lambda s: s._state["invalid"], notify=changed)
     error = Property(str, lambda s: s._state["error"], notify=changed)
     inputMask = Property(str, lambda s: s._state["inputMask"], notify=changed)
@@ -68,12 +83,12 @@ class ParameterField(QObject):
     actions = Property("QVariantList", lambda s: s._actions, notify=changed)
     cancels = Property(bool, lambda s: s._state["cancels"], notify=changed)
     corrects = Property(bool, lambda s: s._state["corrects"], notify=changed)
-    preferredWidth = Property(float, lambda s: s._state["preferredWidth"], notify=changed)
-    labelAbove = Property(bool, lambda s: s._state["labelAbove"], notify=changed)
-    compactDisclosure = Property(bool, lambda s: s._state["compactDisclosure"], notify=changed)
+    preferredWidth = Property(float, lambda s: s._state["preferredWidth"], notify=sizingChanged)
+    labelAbove = Property(bool, lambda s: s._state["labelAbove"], notify=sizingChanged)
+    compactDisclosure = Property(bool, lambda s: s._state["compactDisclosure"], notify=sizingChanged)
     appearance = Property(str, lambda s: s._state["appearance"], notify=changed)
     textTone = Property(str, lambda s: s._state["textTone"], notify=changed)
-    strong = Property(bool, lambda s: s._state["strong"], notify=changed)
+    strong = Property(bool, lambda s: s._state["strong"], notify=sizingChanged)
     logNotice = Property(str, lambda s: s._state["logNotice"], notify=changed)
 
     @Slot(result=bool)

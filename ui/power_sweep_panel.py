@@ -1737,6 +1737,7 @@ class _SensorWavelengthAxis(pg.AxisItem):
 
 class PowerSweepPanel(QWidget):
     busy_changed = Signal(bool)
+    position_preview_changed = Signal()
     """Motion-dependent measurement tab.
 
     Usage:
@@ -1787,8 +1788,7 @@ class PowerSweepPanel(QWidget):
         self._local_exposure = ExposureEditor(self._exp_spin, self._lf6)
         self._local_exposure.adjusted.connect(self._update_position_preview)
         self._on_motion_changed()
-        self._update_motion_axis_visibility()
-        self._update_position_preview()
+        self._set_axis_editors_enabled()
 
     # ── build ─────────────────────────────────────────────────────────────────
 
@@ -1865,7 +1865,6 @@ class PowerSweepPanel(QWidget):
             self._axis_mode_combos[axis] = mode_combo; self._axis_value_edits[axis] = value_edit
             axis_grid.addWidget(mode_combo, row, 1); axis_grid.addWidget(value_edit, row, 2)
             mode_combo.currentIndexChanged.connect(self._update_motion_axis_visibility)
-            value_edit.textChanged.connect(self._update_position_preview)
         pos_form.addRow("Motion axes:", axis_grid)
         self._axis_order_combo = QComboBox(); self._axis_order_combo.setObjectName("MotionScanOrder")
         for order in (("stage", "rot1", "rot2"), ("stage", "rot2", "rot1"),
@@ -1973,7 +1972,6 @@ class PowerSweepPanel(QWidget):
         # The shared widget is the sole owner of calibration/reference acquisition.
         self._cal_widget = NDCalibrationWidget(self._stg, self._pm, self)
         self._cal_widget.setObjectName("NDCalibrationWidget")
-        self._cal_widget.changed.connect(self._update_calibration_plot)
         self._cal_widget.changed.connect(self._update_position_preview)
         self._cal_section = DisclosureSection("Shared ND calibration", self._cal_widget)
         self._cal_grp = self._cal_section.toggle
@@ -2166,14 +2164,7 @@ class PowerSweepPanel(QWidget):
         empty.setWordWrap(True)
         self._spectrum_stack.addWidget(empty)
         self._spectrum_stack.addWidget(self._plot)
-        self._sensor_image = create_image_view(view=pg.PlotItem(axisItems={"bottom": _SensorWavelengthAxis()}))
-        self._sensor_image.ui.roiBtn.hide()
-        self._sensor_image.ui.menuBtn.hide()
-        self._sensor_image.getView().setAspectLocked(False)
-        self._sensor_image.view.setLabel("bottom", "Wavelength", units="nm")
-        self._sensor_image.view.setLabel("left", "Detector row")
-        self._sensor_image.setColorMap(pg.colormap.get("viridis"))
-        self._spectrum_stack.addWidget(self._sensor_image)
+        self._sensor_image_view = None
         self._paired_plot_page = None
         right_lay.addWidget(self._spectrum_stack, stretch=1)
         self._cal_plot = create_plot(); self._cal_plot.setLabel("bottom", "Stage position"); self._cal_plot.setLabel("left", "Predicted sample power", units="µW")
@@ -2214,11 +2205,10 @@ class PowerSweepPanel(QWidget):
 
     def _wire(self):
         # Input changes → debounced preview
-        self._pos_input.textChanged.connect(
-            lambda _: self._parse_timer.start()
-        )
         self._pos_input.textChanged.connect(self._on_position_text_changed)
-        self._power_range_edit.textChanged.connect(lambda _: self._parse_timer.start())
+        for edit in (*self._axis_value_edits.values(), self._power_range_edit):
+            if edit is not self._pos_input:
+                edit.textChanged.connect(lambda _: self._parse_timer.start())
         self._input_mode.currentIndexChanged.connect(self._on_input_mode_changed)
         self._power_kind.currentIndexChanged.connect(self._on_plan_setting_changed)
         self._power_kind.currentIndexChanged.connect(self._update_power_input_visibility)
@@ -2245,11 +2235,12 @@ class PowerSweepPanel(QWidget):
         self._run_btn.clicked.connect(self._on_run)
         self._continue_btn.clicked.connect(self._on_continue)
         self._stop_btn.clicked.connect(self._on_stop)
-        self._cal_log_chk.toggled.connect(self._update_calibration_plot)
+        self._cal_log_chk.toggled.connect(lambda checked: self._cal_plot.setLogMode(False, checked))
         self._cal_widget.busy_changed.connect(self._on_calibration_busy)
         self._condition_editor.changed.connect(self._on_condition_editor_changed)
         self._condition_preview_btn.clicked.connect(self._show_condition_preview)
         self._conditions_grp.toggled.connect(self._update_gate_target_visibility)
+        self._conditions_grp.toggled.connect(self._update_condition_preview)
         self._update_gate_target_visibility(self._conditions_grp.isChecked())
         # A session reference is wavelength-specific. Keep the sweep setting
         # and the calibration/reference setting in one synchronized context so
@@ -2547,10 +2538,13 @@ class PowerSweepPanel(QWidget):
         self._update_position_preview()
         self._update_filename_preview()
 
-    def _update_motion_axis_visibility(self, *_):
+    def _set_axis_editors_enabled(self):
         """Enable value editors only for modes which accept a target."""
         for axis, combo in self._axis_mode_combos.items():
             self._axis_value_edits[axis].setEnabled(combo.currentData() in (MOTION_FIXED, MOTION_SWEEP))
+
+    def _update_motion_axis_visibility(self, *_):
+        self._set_axis_editors_enabled()
         self._update_position_preview()
 
     def _motion_axes_from_ui(self) -> dict[str, dict[str, object]]:
@@ -2590,12 +2584,7 @@ class PowerSweepPanel(QWidget):
             self._condition_preview_lbl.setText("Disabled")
             return
         try:
-            conditions = self._condition_editor.conditions()
-            plans = self._condition_editor.rotation_plans() if hasattr(self._condition_editor, "rotation_plans") else {}
-            values = {axis: list(plan.get("values", [])) for axis, plan in plans.items() if plan.get("values")}
-            planned_count = sequence_size(len(conditions), values,
-                                          order=self._condition_editor.order.currentData(),
-                                          repeats=self._condition_editor.repeats.value())
+            planned_count = self._condition_editor.preview_sequence_count()
             count = len(self._custom_condition_sequence) if self._custom_condition_sequence else planned_count
             if not self._positions.size:
                 count = 0
@@ -2621,20 +2610,24 @@ class PowerSweepPanel(QWidget):
         self._gate_targets_row.setVisible(visible)
 
     def _planned_condition_sequence(self):
+        if self._parse_timer.isActive():
+            self._update_position_preview()
         conditions = self._condition_editor.conditions()
         plans = self._condition_editor.rotation_plans() if hasattr(self._condition_editor, "rotation_plans") else {}
         values = {axis: list(plan.get("values", [])) for axis, plan in plans.items() if plan.get("values")}
-        sequence = self._condition_editor.sequence(values)
+        sequence = expand_sequence(conditions, values, order=self._condition_editor.order.currentData(),
+                                   repeats=self._condition_editor.repeats.value())
         rows = sequence_preview(sequence, conditions, values)
+        labels = [str(c.get("label") or c.get("condition_label") or
+                      f"D={c.get('doping_v', NAN):g}, F={c.get('efield_v', NAN):g}")
+                  for c in conditions]
         for index, row in enumerate(rows):
             # Keep the human-facing one-based condition/rotation numbers from
             # sequence_preview while retaining the planner indexes for the
             # custom selection mapping.
             row.update({key: value for key, value in sequence[index].items()
                         if key not in {"condition_index", "rotation_index", "rotation_index2"}})
-            condition = conditions[int(sequence[index]["condition_index"])]
-            row["label"] = str(condition.get("label") or condition.get("condition_label") or
-                                  (f"D={condition.get('doping_v', NAN):g}, F={condition.get('efield_v', NAN):g}"))
+            row["label"] = labels[sequence[index]["condition_index"]]
             row["point_count"] = len(self._positions)
             row["_source_index"] = index
         return conditions, values, sequence, rows
@@ -2646,37 +2639,28 @@ class PowerSweepPanel(QWidget):
             self._condition_preview_lbl.setText(f"Invalid condition plan: {exc}")
             return
         if self._custom_condition_sequence:
-            by_source = {int(row.get("_source_index", -1)): row for row in rows}
+            # Fresh preview rows are in source order and aren't shared with the worker.
             selected_sources = set()
             reopened = []
             for item in self._custom_condition_sequence:
                 source = int(item.get("_source_index", -1))
-                if source in by_source:
-                    # Reuse the human-facing preview row.  The stored worker
-                    # sequence uses zero-based condition indexes, whereas the
-                    # dialog displays the one-based index from sequence_preview.
-                    preview_row = dict(by_source[source])
-                    preview_row["_source_index"] = source
-                    preview_row["enabled"] = True
-                    preview_row["use"] = True
-                    reopened.append(preview_row)
+                if 0 <= source < len(rows):
+                    row = rows[source]
+                    row["enabled"] = row["use"] = True
+                    reopened.append(row)
                     selected_sources.add(source)
-            excluded = []
-            for row in rows:
-                source = int(row.get("_source_index", -1))
+            for source, row in enumerate(rows):
                 if source not in selected_sources:
-                    preview_row = dict(row)
-                    preview_row["enabled"] = False
-                    preview_row["use"] = False
-                    excluded.append(preview_row)
-            rows = reopened + excluded
+                    row["enabled"] = row["use"] = False
+                    reopened.append(row)
+            rows = reopened
+            del reopened, selected_sources
         dialog = MotionSequencePreviewDialog(rows, point_count=len(self._positions), parent=self)
+        del rows  # The dialog now owns its copy of the expanded preview.
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted:
-                selected_rows = dialog.result_rows()
                 self._custom_condition_sequence = []
-                for row in selected_rows:
-                    source = int(row.get("_source_index", -1))
+                for source in dialog.result_indices():
                     if 0 <= source < len(sequence):
                         selected = dict(sequence[source]); selected["_source_index"] = source
                         self._custom_condition_sequence.append(selected)
@@ -2782,6 +2766,7 @@ class PowerSweepPanel(QWidget):
 
     @Slot()
     def _update_position_preview(self):
+        self._parse_timer.stop()
         self._target_powers = None
         try:
             is_power = self._input_mode.currentData() == "power" and self._motion_combo.currentData() == "stage"
@@ -2821,26 +2806,31 @@ class PowerSweepPanel(QWidget):
             self._pos_preview_lbl.setText(f"⚠ {exc}"); set_style_role(self._pos_preview_lbl, 'text', tone='danger', size='caption')
             self._pos_count_lbl.setText(""); self._est_lbl.setText(""); self._power_preview_lbl.setText(f"⚠ {exc}")
             self._update_condition_preview()
+            self.position_preview_changed.emit()
             return
         self._pos_preview_lbl.setText(_describe_positions(self._positions)); set_style_role(self._pos_preview_lbl, 'text', tone='secondary', size='caption')
         n = len(self._positions); self._pos_count_lbl.setText(f"{n} value{'s' if n != 1 else ''}")
+        planned = None
         try:
             cal = cfg.nd_calibration
             if self._motion_combo.currentData() == "stage" and len(cal.positions) >= 2:
-                vals = predict_power(self._positions, cal.positions, cal.powers, reference_position=ref[0] if ref else None, reference_power=ref[1] if ref else None)
+                planned = predict_power(self._positions, cal.positions, cal.powers, reference_position=ref[0] if ref else None, reference_power=ref[1] if ref else None)
                 unit = "corrected µW" if ref else "relative transmission"
-                self._power_preview_lbl.setText(f"{unit}: {_describe_positions(np.asarray(vals))}")
+                self._power_preview_lbl.setText(f"{unit}: {_describe_positions(np.asarray(planned))}")
             else:
                 self._power_preview_lbl.setText("No shared ND calibration loaded; power preview unavailable.")
         except Exception as exc:
             self._power_preview_lbl.setText(f"⚠ {exc}")
-        self._update_est(); self._update_filename_preview(); self._update_calibration_plot(); self._update_condition_preview()
+        self._update_est()
+        self._update_filename_preview()
+        self._update_calibration_plot(planned=planned)
+        self._update_condition_preview()
+        self.position_preview_changed.emit()
 
     def _freeze_generated_positions(self):
         """Freeze the currently generated stage list while retaining target provenance."""
         # A text edit is debounced for responsive typing. Resolve all current
         # controls before copying so the button can never freeze stale values.
-        self._parse_timer.stop()
         self._update_position_preview()
         if self._motion_combo.currentData() != "stage" or self._positions.size == 0:
             return
@@ -3219,23 +3209,35 @@ class PowerSweepPanel(QWidget):
                                        for axis, plan in plans.items() if plan.get("values")}
                     rotation_axes = list(rotation_values)
                     rotation_axis = rotation_axes[0] if rotation_axes else ""
-                    condition_sequence = self._condition_editor.sequence(rotation_values)
-                    if self._custom_condition_sequence is not None:
-                        condition_sequence = [dict(item) for item in self._custom_condition_sequence]
                 else:
                     rotation_axis = self._condition_editor.rot_axis.currentData() or ""
                     plan = resolve_rotation_plan(self._condition_editor.rot_plan.text(), {}, axis=rotation_axis) if rotation_axis else {"values": []}
                     rotation_values = {rotation_axis: plan["values"]} if plan.get("values") else {}
                     rotation_axes = list(rotation_values)
-                    condition_sequence = self._condition_editor.sequence(rotation_values)
-                preview_rows = sequence_preview(condition_sequence, conditions, rotation_values)
+                order = self._condition_editor.order.currentData()
+                repeats = self._condition_editor.repeats.value()
+                if self._custom_condition_sequence is None:
+                    condition_sequence = expand_sequence(conditions, rotation_values, order=order, repeats=repeats)
+                else:
+                    # Preserve the expansion limit without building an unused default plan.
+                    sequence_size(len(conditions), rotation_values, order=order, repeats=repeats)
+                    for item in self._custom_condition_sequence:
+                        # Restored selections can be stale beyond the visible summary.
+                        if not 0 <= int(item["condition_index"]) < len(conditions):
+                            raise ValueError("Condition index is out of range")
+                        if int(item.get("repeat", 1)) < 1:
+                            raise ValueError("Invalid repeat in condition sequence")
+                        for axis in rotation_axes:
+                            _PowerSweepWorker._requested_rotation(item, axis, rotation_axes, rotation_values)
+                        condition_sequence.append(dict(item))
+                preview_rows = sequence_preview(condition_sequence[:24], conditions, rotation_values)
                 preview_text = [f"{len(condition_sequence)} sweeps × {len(self._positions)} points = {len(condition_sequence) * len(self._positions)} spectra"]
-                for row in preview_rows[:24]:
+                for row in preview_rows:
                     rotations_text = ", ".join(f"{axis}={row[axis]:g}" for axis in ("rot1", "rot2") if row.get(axis) is not None)
                     coords = f"D={row.get('D'):g}, F={row.get('F'):g}" if row.get('D') is not None else f"Vtg={row.get('Vtg'):g}, Vbg={row.get('Vbg'):g}"
                     preview_text.append(f"{row['sequence']}: {coords}" + (f", {rotations_text}" if rotations_text else "") + f", repeat {row['repeat']}")
-                if len(preview_rows) > 24:
-                    preview_text.append(f"… {len(preview_rows) - 24} more")
+                if len(condition_sequence) > 24:
+                    preview_text.append(f"… {len(condition_sequence) - 24} more")
                 self._condition_preview_lbl.setText("\n".join(preview_text))
                 # Retain compatibility gate fields in the run settings for
                 # older metadata readers, while the sequence owns the actual
@@ -3450,7 +3452,7 @@ class PowerSweepPanel(QWidget):
         self._cal_plot.setVisible(visible)
         self._cal_log_chk.setVisible(visible)
 
-    def _update_calibration_plot(self):
+    def _update_calibration_plot(self, *, planned=None):
         cal = cfg.nd_calibration
         try:
             x = np.asarray(cal.positions, dtype=float).ravel()
@@ -3460,19 +3462,15 @@ class PowerSweepPanel(QWidget):
                 return
             order = np.argsort(x); x, y = x[order], y[order]
             dense = np.linspace(float(x[0]), float(x[-1]), max(100, x.size * 20))
-            curve = predict_power(dense, x, y, reference_position=None, reference_power=None)
-            # Plot relative values without a reference; measured references scale
-            # both the curve and the planned points to corrected sample µW.
             ref = self._session_reference()
-            if ref:
-                curve = predict_power(dense, x, y, reference_position=ref[0], reference_power=ref[1])
-                knots = predict_power(x, x, y, reference_position=ref[0], reference_power=ref[1])
-            else:
-                knots = predict_power(x, x, y)
+            reference = {"reference_position": ref[0], "reference_power": ref[1]} if ref else {}
+            curve = predict_power(dense, x, y, **reference)
+            knots = predict_power(x, x, y, **reference)
             self._cal_curve.setData(dense, curve)
             self._cal_points.setData(x, knots)
             if self._positions.size:
-                planned = predict_power(self._positions, x, y, reference_position=ref[0] if ref else None, reference_power=ref[1] if ref else None)
+                if planned is None:
+                    planned = predict_power(self._positions, x, y, **reference)
                 self._cal_planned_points.setData(self._positions, planned)
             else:
                 self._cal_planned_points.clear()
@@ -3510,6 +3508,23 @@ class PowerSweepPanel(QWidget):
             self._progress.setValue(int(100.0 * done / total))
         self._status_lbl.setText(f"{done}/{total}")
 
+    @property
+    def _sensor_image(self):
+        """Defer the 2D renderer until a full sensor preview is requested."""
+        if self._sensor_image_view is not None:
+            return self._sensor_image_view
+        image = create_image_view(view=pg.PlotItem(axisItems={"bottom": _SensorWavelengthAxis()}))
+        image.ui.roiBtn.hide()
+        image.ui.menuBtn.hide()
+        image.getView().setAspectLocked(False)
+        label, units = ("Pixel", "") if self._plot_axis_unit == "pixel" else ("Wavelength", "nm")
+        image.view.setLabel("bottom", label, units=units)
+        image.view.setLabel("left", "Detector row")
+        image.setColorMap(pg.colormap.get("viridis"))
+        self._spectrum_stack.addWidget(image)
+        self._sensor_image_view = image
+        return image
+
     @Slot(object, object)
     def _on_spectrum(self, wl: np.ndarray, cts: np.ndarray):
         axis = np.asarray(wl, dtype=float)
@@ -3538,15 +3553,16 @@ class PowerSweepPanel(QWidget):
                 def coordinate_map(values):
                     return np.interp(values, detector_x, calibration, left=np.nan, right=np.nan)
 
-            if hasattr(self._sensor_image, "set_image"):
-                self._sensor_image.model.x_coordinate_map = coordinate_map
-                self._sensor_image.set_image(counts, rect=rect)
+            image = self._sensor_image
+            if hasattr(image, "set_image"):
+                image.model.x_coordinate_map = coordinate_map
+                image.set_image(counts, rect=rect)
             else:
-                self._sensor_image.view.getAxis("bottom").set_coordinate_map(coordinate_map)
-                self._sensor_image.setImage(counts.T, autoRange=False)
-                self._sensor_image.getImageItem().setRect(rect)
-                self._sensor_image.getView().autoRange()
-            self._spectrum_stack.setCurrentWidget(self._sensor_image)
+                image.view.getAxis("bottom").set_coordinate_map(coordinate_map)
+                image.setImage(counts.T, autoRange=False)
+                image.getImageItem().setRect(rect)
+                image.getView().autoRange()
+            self._spectrum_stack.setCurrentWidget(image)
         elif counts.ndim == 1:
             self._curve.setData(axis, counts)
             if axis.size and counts.size:
@@ -3558,7 +3574,8 @@ class PowerSweepPanel(QWidget):
             self._curve.clear()
             label, units = ("Pixel", "") if axis_unit == "pixel" else ("Wavelength", "nm")
             self._plot.setLabel("bottom", label, units=units)
-            self._sensor_image.view.setLabel("bottom", label, units=units)
+            if self._sensor_image_view is not None:
+                self._sensor_image_view.view.setLabel("bottom", label, units=units)
             self._plot_axis_unit = axis_unit
 
     @Slot(object)

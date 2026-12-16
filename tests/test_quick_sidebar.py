@@ -7,7 +7,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel,
-                               QLineEdit, QPushButton, QSplitter, QVBoxLayout, QWidget)
+                               QLineEdit, QPushButton, QScrollArea, QSplitter, QVBoxLayout, QWidget)
 
 from tests.quick_helpers import quick_application, drain_qt_deletions
 from tests.test_quick_parameter_forms import find_item
@@ -95,6 +95,91 @@ def test_outer_sidebar_preserves_sample_callbacks_without_copying_instrument_fie
             view.shutdown()
         window.close()
         window.deleteLater()
+        drain_qt_deletions()
+
+
+def test_instrument_polling_follows_scroll_collapse_and_reopen():
+    quick_application()
+    splitter = QSplitter(Qt.Orientation.Horizontal)
+    sidebar = QWidget()
+    sidebar.setMinimumWidth(300)
+    panel = QScrollArea()
+    QVBoxLayout(sidebar).addWidget(panel)
+    splitter.addWidget(sidebar)
+    splitter.addWidget(QWidget())
+    splitter.resize(900, 260)
+    splitter.setSizes([360, 540])
+    panel.setWidgetResizable(True)
+    panel._scroll_area = area = QScrollArea()
+    panel.setWidget(area)
+    area.setWidgetResizable(True)
+    content = QWidget()
+    rows = QVBoxLayout(content)
+    sources = []
+    for i in range(12):
+        section = QWidget(content)
+        section.setProperty("quickSectionBoundary", True)
+        section.setMinimumHeight(90)
+        row = QHBoxLayout(section)
+        label = QLabel(f"Reading {i}")
+        spin = QDoubleSpinBox()
+        row.addWidget(label)
+        row.addWidget(spin)
+        sources.append((label, spin))
+        rows.addWidget(section)
+    area.setWidget(content)
+    forms = install_parameter_forms(panel, "instruments")["forms"]
+    by_source = {source: (form, field) for form in forms
+                 for field, source in form.adapter._fields.items()}
+
+    def settle():
+        for _ in range(30):
+            QTest.qWait(20)
+            if not panel._quick_instrument_viewport._timer.isActive():
+                break
+        assert all(form._refresh.isActive() == (form.isVisible() and not form.visibleRegion().isEmpty())
+                   for form in forms)
+
+    try:
+        splitter.show()
+        settle()
+        top, _ = by_source[sources[0][1]]
+        label, spin = sources[-1]
+        bottom, field = by_source[spin]
+        assert top._refresh.isActive() and top._readback.isActive()
+        assert not bottom._refresh.isActive() and not bottom._readback.isActive()
+        # No signal is available for these changes. Reconcile on exposure.
+        spin.blockSignals(True)
+        spin.setValue(37.5)
+        spin.blockSignals(False)
+        label.setText("Latest reading")
+        area.verticalScrollBar().setValue(area.verticalScrollBar().maximum())
+        settle()
+        assert not top._refresh.isActive() and not top._readback.isActive()
+        assert bottom._refresh.isActive() and bottom._readback.isActive()
+        assert field.text == spin.cleanText()
+        assert by_source[label][1].text == "Latest reading"
+        splitter.setSizes([0, 900])
+        settle()
+        assert not any(form._refresh.isActive() or form._readback.isActive() for form in forms)
+        spin.setEnabled(False)
+        splitter.setSizes([360, 540])
+        settle()
+        assert bottom._refresh.isActive() and not field.enabled
+        splitter.hide()
+        settle()
+        assert not any(form._refresh.isActive() or form._readback.isActive() for form in forms)
+        for form in forms:
+            form.shutdown()
+        splitter.show()
+        QTest.qWait(35)
+        assert not any(form._refresh.isActive() or form._readback.isActive() for form in forms)
+    finally:
+        for form in forms:
+            if not form.adapter._closed:
+                form.shutdown()
+        splitter.close()
+        splitter.deleteLater()
         drain_qt_deletions()
 
 

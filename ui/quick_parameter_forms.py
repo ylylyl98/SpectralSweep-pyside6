@@ -773,6 +773,7 @@ class QuickParameterForm(QuickSurface):
     def __init__(self, adapter, parent=None, *, defer_load=False):
         super().__init__(parent, match_host_background=True)
         self.adapter = adapter
+        self._instrument_viewport = None
         adapter.setParent(self)
         self._height_timer = QTimer(self)
         self._height_timer.setSingleShot(True)
@@ -803,7 +804,8 @@ class QuickParameterForm(QuickSurface):
         if self.status() == QQuickWidget.Status.Error:
             raise RuntimeError("\n".join(error.toString() for error in self.errors()))
         self.rootObject().implicitHeightChanged.connect(self._schedule_height)
-        self.rootObject().widthChanged.connect(self._schedule_height)
+        if self._instrument_viewport is None:
+            self.rootObject().widthChanged.connect(self._schedule_height)
         self._resize_height()
 
     def _resize_height(self):
@@ -814,7 +816,9 @@ class QuickParameterForm(QuickSurface):
             return
         self.setFixedHeight(height)
         owner = self.parentWidget()
-        if owner is not None:
+        # In the instrument stack, setFixedHeight already posts the layout
+        # request. Let Qt batch sibling changes after the Quick flows settle.
+        if owner is not None and self._instrument_viewport is None:
             if owner.layout() is not None:
                 owner.layout().invalidate()
                 owner.layout().activate()
@@ -827,21 +831,34 @@ class QuickParameterForm(QuickSurface):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._schedule_height()
+        if self._instrument_viewport is None:
+            self._schedule_height()
 
     def showEvent(self, event):
         super().showEvent(event)
         if not self.adapter._closed:
             self._ensure_loaded()
             self.adapter.set_active(True)
+            if self._instrument_viewport is None:
+                self.set_polling(True)
+            else:
+                self._instrument_viewport.schedule()
+
+    def set_polling(self, exposed):
+        # Source signals stay connected even when scrolled out of view.
+        if self.adapter._closed or exposed == self._refresh.isActive():
+            return
+        if exposed:
             self.adapter.refresh()
             self._refresh.start()
             if self.adapter._readback_fields:
                 self._readback.start()
+        else:
+            self._refresh.stop()
+            self._readback.stop()
 
     def hideEvent(self, event):
-        self._refresh.stop()
-        self._readback.stop()
+        self.set_polling(False)
         self.adapter.set_active(False)
         super().hideEvent(event)
 
@@ -961,7 +978,7 @@ def _rows(layout, identifiers, prefix):
     return rows
 
 
-def install_parameter_forms(panel, page_id, *, refresh=False):
+def install_parameter_forms(panel, page_id, *, refresh=False, exclude=None):
     """Replace maximal supported scalar layouts; return a coverage manifest.
 
     Called only for the explicitly admitted application pages. Tables, plot
@@ -1011,6 +1028,8 @@ def install_parameter_forms(panel, page_id, *, refresh=False):
         # QWidget layout ownership includes scroll/tab pages and ordinary row
         # containers; nested layouts themselves are visited by the helper.
         if type(container) in CONTAINER_TYPES:
+            if exclude is not None and (container is exclude or exclude.isAncestorOf(container)):
+                continue
             mark_parallel_groups(container.layout())
 
     def supported_item(item):
@@ -1178,7 +1197,7 @@ def install_parameter_forms(panel, page_id, *, refresh=False):
                 descend(item.widget())
 
     def descend(widget):
-        if isinstance(widget, QQuickWidget):
+        if widget is exclude or isinstance(widget, QQuickWidget):
             return
         if type(widget).__module__ == "ui.quick_table_editor" and type(widget).__name__ == "QuickTableEditor":
             return
@@ -1279,6 +1298,11 @@ def install_parameter_forms(panel, page_id, *, refresh=False):
     result = dict(page_id=page_id, forms=forms, migrated_fields=previous_count + len(migrated),
                   boundaries=sorted(boundaries))
     panel._quick_parameter_forms = result
+    if page_id == "instruments" and isinstance(getattr(panel, "_scroll_area", None), QScrollArea):
+        from ui.quick_sidebar import InstrumentViewport
+        if not hasattr(panel, "_quick_instrument_viewport"):
+            panel._quick_instrument_viewport = InstrumentViewport(panel)
+        panel._quick_instrument_viewport.attach(forms)
     return result
 
 

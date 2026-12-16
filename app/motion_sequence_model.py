@@ -24,6 +24,17 @@ _ALIASES = {"D": "doping_v", "F": "efield_v", "Vtg": "vtg_v", "Vbg": "vbg_v",
             "Vbias": "vbias_v", "rot1": "rotation"}
 
 
+_SCALAR_TYPES = {str, int, float, bool, type(None)}
+
+
+def _copy_row(source: Mapping[str, Any]) -> dict[str, Any]:
+    """Planner rows are flat scalars. Preserve deep isolation for custom payloads."""
+    row = dict(source)
+    if all(type(key) is str and type(value) in _SCALAR_TYPES for key, value in row.items()):
+        return row
+    return copy.deepcopy(row)
+
+
 def _display(value: Any) -> str:
     if value is None or value == "":
         return "—"
@@ -60,7 +71,7 @@ class MotionSequenceModel(QAbstractTableModel):
         self._rows = []
         self._selected_count = 0
         for index in range(min(len(rows), MAX_SEQUENCE_ROWS)):
-            row = copy.deepcopy(dict(rows[index]))
+            row = _copy_row(rows[index])
             row.setdefault("sequence", index + 1)
             row.setdefault("condition_index", row.get("condition", index + 1))
             row.setdefault("label", row.get("condition_label", ""))
@@ -215,7 +226,7 @@ class MotionSequenceModel(QAbstractTableModel):
                 for column, (title, _key) in enumerate(self._columns)]
 
     def selected_rows(self) -> list[dict[str, Any]]:
-        return [copy.deepcopy(row) for row in self._rows if row["enabled"]]
+        return [_copy_row(row) for row in self._rows if row["enabled"]]
 
     def selected_indices(self) -> list[int]:
         return [row["_source_index"] for row in self._rows if row["enabled"]]

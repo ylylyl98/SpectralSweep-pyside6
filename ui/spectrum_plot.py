@@ -344,7 +344,6 @@ class _SpectrumPlot(QWidget):
     def update_spectrum(self, wl, cts):
         self._wl = np.asarray(wl, dtype=float)
         self._cts = np.asarray(cts, dtype=float)
-        self._curve.setData(self._wl, self._cts, connect=self._connections(self._wl))
         self._refresh(live_changed=True)
         self._update_info()
 
@@ -361,15 +360,20 @@ class _SpectrumPlot(QWidget):
 
     def _update_info(self):
         good = np.isfinite(self._cts) & np.isfinite(self._wl)
-        self._peak_lbl.setText("Peak: —")
-        self._range_lbl.setText("Range: —")
+        peak_text = "Peak: —"
+        range_text = "Range: —"
         if good.any():
             indices = np.flatnonzero(good)
             peak = indices[np.argmax(self._cts[good])]
             position = f"pixel {self._wl[peak]:g}" if self.axis_unit == "pixel" else _wavelength_energy_text(self._wl[peak])
             intensity = f"{self._cts[peak]:.3g}" + (" (normalized)" if self._normalized else " cts")
-            self._peak_lbl.setText(f"Peak: {intensity} @ {position}")
-            self._range_lbl.setText(f"Range: {self._wl[good].min():.1f} – {self._wl[good].max():.1f} {self.axis_unit}")
+            peak_text = f"Peak: {intensity} @ {position}"
+            wavelengths = self._wl[good]
+            range_text = f"Range: {wavelengths.min():.1f} – {wavelengths.max():.1f} {self.axis_unit}"
+        if self._peak_lbl.text() != peak_text:
+            self._peak_lbl.setText(peak_text)
+        if self._range_lbl.text() != range_text:
+            self._range_lbl.setText(range_text)
 
     def _visible_series(self):
         series = [(self._wl, self._cts)] if self._wl.size else []
@@ -393,12 +397,16 @@ class _SpectrumPlot(QWidget):
         self._refresh_empty_state()
         series = self._range_series()
         arrays = [x for x, _ in series]
-        segments = wavelength_segments(arrays)
         fold = self.axis_unit == "nm" and (self._fold_overlay_gaps or
                 (self._compare and self._hide_gaps and self._range_mode == "visible"))
-        if segments and not fold:
-            segments = [(segments[0][0], segments[-1][1])]
-        elif (len(segments) > 1 and self._fold_overlay_gaps and self._range_mode == "live"
+        if fold:
+            segments = wavelength_segments(arrays)
+        else:
+            finite = [x[np.isfinite(x)] for x in arrays]
+            finite = [x for x in finite if x.size]
+            segments = ([(min(float(x.min()) for x in finite), max(float(x.max()) for x in finite))]
+                        if finite else [])
+        if (len(segments) > 1 and self._fold_overlay_gaps and self._range_mode == "live"
               and any(key != self._secondary_live_id and curve.isVisible()
                       for key, curve in self._reference_curves.items())):
             # Fit live sets the outer limits. A visible reference can cover
@@ -414,7 +422,7 @@ class _SpectrumPlot(QWidget):
             if geometry_changed:
                 self._rebuild_segments(segments)
             self._segments = segments
-            if connections_changed:
+            if live_changed or connections_changed:
                 self._curve.setData(self._wl, self._cts, connect=self._connections(self._wl))
             for key, curve in self._reference_curves.items():
                 if connections_changed or (key == changed_reference and len(self._segments) > 1):
@@ -458,25 +466,22 @@ class _SpectrumPlot(QWidget):
     def _rebuild_segments(self, segments):
         previous_ranges = dict(zip(self._segments, (plot.viewRange() for plot in self.segment_plots)))
         shared_y = self._plot.viewRange()[1]
-        for plot in self.segment_plots[1:]:
+        # Moving a band changes the coordinates and gap label. Reuse the axes
+        # and traces while the number of visible bands stays the same.
+        extra_count = max(0, len(segments) - 1)
+        while len(self._extra_curves) > extra_count:
+            plot = self.segment_plots.pop()
             self._plot_row.removeWidget(plot)
             plot.hide()
             plot.deleteLater()
-        for widget in self._break_widgets:
-            self._plot_row.removeWidget(widget)
-            widget.deleteLater()
-        self._extra_curves = []
-        self._break_widgets = []
-        self.segment_plots = [self._plot]
-        for index in range(1, len(segments)):
-            left, right = segments[index - 1][1], segments[index][0]
-            marker = QLabel("//" if self._fold_overlay_gaps else f"//\n{right - left:g} nm\nomitted")
-            if self._fold_overlay_gaps:
-                marker.setMargin(2)
-                marker.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+            marker = self._break_widgets.pop()
+            self._plot_row.removeWidget(marker)
+            marker.hide()
+            marker.deleteLater()
+            self._extra_curves.pop()
+        while len(self._extra_curves) < extra_count:
+            marker = QLabel()
             marker.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            marker.setToolTip(f"Unsampled range omitted: {left:g}–{right:g} nm")
-            marker.setAccessibleName(marker.toolTip())
             self._plot_row.addWidget(marker)
             self._break_widgets.append(marker)
             plot = self._make_plot()
@@ -485,6 +490,14 @@ class _SpectrumPlot(QWidget):
             self._plot_row.addWidget(plot)
             self.segment_plots.append(plot)
             self._extra_curves.append((self._make_live_curve(plot), {}))
+        for marker, left_band, right_band in zip(self._break_widgets, segments, segments[1:]):
+            left, right = left_band[1], right_band[0]
+            marker.setText("//" if self._fold_overlay_gaps else f"//\n{right - left:g} nm\nomitted")
+            marker.setMargin(2 if self._fold_overlay_gaps else 0)
+            horizontal = QSizePolicy.Policy.Fixed if self._fold_overlay_gaps else QSizePolicy.Policy.Preferred
+            marker.setSizePolicy(horizontal, QSizePolicy.Policy.Preferred)
+            marker.setToolTip(f"Unsampled range omitted: {left:g}–{right:g} nm")
+            marker.setAccessibleName(marker.toolTip())
         for index, (lo, hi) in enumerate(segments):
             plot = self.segment_plots[index]
             self._set_break_edges(plot, left=self._fold_overlay_gaps and index > 0,

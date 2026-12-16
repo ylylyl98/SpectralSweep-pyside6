@@ -1,10 +1,5 @@
-"""Scalar Quick presentation for the audited outer shared sidebar.
-
-Instrument views retain their own existing Quick models. This manager handles
-the sample summary/editor, sidebar header and history disclosure only, and does
-not instantiate MainWindow, a controller, a sample store or a persistence path.
-"""
-from PySide6.QtCore import QObject
+"""Quick sidebar controls and viewport-based instrument display refresh."""
+from PySide6.QtCore import QEvent, QObject, QTimer
 from PySide6.QtWidgets import QSplitter, QWidget
 from shiboken6 import isValid
 
@@ -39,6 +34,50 @@ def _park_sample_controls(window, sidebar):
     window._quick_sample_state_host = parking
 
 
+class InstrumentViewport(QObject):
+    """Limit periodic UI reconciliation to the exposed instrument forms."""
+
+    _geometry_events = frozenset((QEvent.Type.Resize, QEvent.Type.Move, QEvent.Type.Show))
+
+    def __init__(self, panel):
+        super().__init__(panel)
+        self._forms = []
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        # Track a continuous scroll at most once per frame. Do not restart on
+        # every wheel event, which would starve updates during a long drag.
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self.sync)
+        # A collapsed splitter moves its child out of view without hiding it.
+        # Follow both the scroll content and the enclosing clipping widgets.
+        self._content = panel._scroll_area.widget()
+        host = self._content
+        while host is not None:
+            host.installEventFilter(self)
+            host = host.parentWidget()
+
+    def attach(self, forms):
+        self._forms = forms
+        for form in forms:
+            form._instrument_viewport = self
+        self.schedule()
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind in self._geometry_events or (watched is self._content and kind == QEvent.Type.LayoutRequest):
+            self.schedule()
+        return False
+
+    def schedule(self):
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def sync(self):
+        for form in self._forms:
+            if isValid(form) and form.isVisible():
+                form.set_polling(not form.visibleRegion().isEmpty())
+
+
 class SidebarForms(QObject):
     def __init__(self, window):
         super().__init__(window)
@@ -59,7 +98,12 @@ class SidebarForms(QObject):
             if isinstance(source, QWidget):
                 setattr(sidebar, name, source)
         self.sidebar = sidebar
-        self.coverage = install_parameter_forms(sidebar, "instruments", refresh=True)
+        # The instrument panel already owns its complete migration. Revisiting
+        # it here walks hundreds of parked controls and can duplicate editors.
+        instruments = getattr(window, "_inst_panel", None)
+        if not hasattr(instruments, "_quick_parameter_forms"):
+            instruments = None
+        self.coverage = install_parameter_forms(sidebar, "instruments", refresh=True, exclude=instruments)
         window.destroyed.connect(self.shutdown)
 
     @property

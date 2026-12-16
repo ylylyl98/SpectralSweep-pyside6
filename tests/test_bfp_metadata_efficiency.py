@@ -5,10 +5,12 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from app import experiment_metadata as metadata_module
 from app.experiment_metadata import ExperimentMetadataService
+from ui import bfp_panel_integrated as bfp
 from ui.bfp_panel_integrated import _BRCWidget, _FRCWidget, _input_identity
 from utils.bfp_io import save_binned_csv, save_full_image_csv
 
@@ -119,3 +121,29 @@ def test_invalid_and_stale_sidecars_do_not_hide_matching_parent(tmp_path):
         "sha256": hashlib.sha256(source.read_bytes()).hexdigest()}],
     }), encoding="utf-8")
     assert _input_identity(source, "sample")["parent_experiment_id"] == "current"
+
+
+def test_bfp_edits_coalesce_directory_scans_and_saving_uses_fresh_index(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(bfp.BFPPanel, "_persist_ui_config", lambda self: None)
+    monkeypatch.setattr(bfp.BFPPanel, "_out_dir", lambda self: tmp_path)
+    widget = bfp.BFPPanel()
+    try:
+        with patch.object(bfp, "_next_run_index", wraps=bfp._next_run_index) as scan:
+            for text in ("a", "ab", "abc", "abcd"):
+                widget._note_edit.setText(text)
+            assert scan.call_count == 0
+            assert widget._preview_timer.isActive()
+            QTest.qWait(250)
+            assert scan.call_count == 1
+            assert "abcd" in widget._stem_lbl.text()
+
+            widget._note_edit.setText("saving now")
+            prefix = widget._build_prefix_without_time_and_run()
+            (tmp_path / f"{prefix}_120000_002.csv").touch()
+            (tmp_path / f"{prefix}_120000_005.csv").mkdir()
+            assert widget._next_base_path().name.endswith("_003")
+            assert scan.call_count == 2
+            assert not widget._preview_timer.isActive()
+    finally:
+        widget.close()
+        widget.deleteLater()

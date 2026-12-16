@@ -370,4 +370,6 @@ def install_reference_list(panel):
     if stack.currentWidget() is source:
         stack.setCurrentWidget(view)
     panel._quick_reference_list = view
+    if hasattr(panel, "_enable_compact_references"):
+        panel._enable_compact_references()
     return view

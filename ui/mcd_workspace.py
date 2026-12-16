@@ -140,7 +140,9 @@ def _gate_pair(name, fields):
         editor.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         editor.setAccessibleName(caption)
         editor.setProperty("quickLabelAbove", True)
-        editor.setProperty("quickPreferredWidth", width)
+        # Quick puts the stepper beside the input. Reserve its space so a
+        # change in font metrics never squeezes the value below 100 px.
+        editor.setProperty("quickPreferredWidth", 140 if isinstance(editor, QAbstractSpinBox) else width)
         editor.setProperty("mcdColumnEditor", True)
         form.addRow(caption, editor)
         grid.addWidget(owner, 0, column)

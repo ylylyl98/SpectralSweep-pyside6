@@ -59,6 +59,9 @@ class WavelengthCalibrationDialog(QDialog):
         load=QPushButton('Load saved raw calibration capture…');load.clicked.connect(self.load_raw);layout.addWidget(load)
         self.plot=create_plot(); self.plot.setLabel('bottom','Pixel'); self.plot.setLabel('left','Counts')
         self.plot.getPlotItem().layout.setContentsMargins(8, 12, 8, 8)
+        self._lamp_pixels = np.arange(1, 513)
+        self._lamp_pixels.setflags(write=False)
+        self._lamp_curve = self.plot.plot()
         layout.addWidget(self.plot,2)
         self.table=QTableWidget(0,3); self.table.setHorizontalHeaderLabels(['Use','Peak pixel (1-based)','Known wavelength nm'])
         self.table.horizontalHeader().setStretchLastSection(True); layout.addWidget(self.table,2)
@@ -316,7 +319,8 @@ class WavelengthCalibrationDialog(QDialog):
 
     def set_frame(self, frame):
         self.frame=copy.deepcopy(frame); self.invalidate()
-        y=np.asarray(frame['counts']); self.plot.clear(); self.plot.plot(np.arange(1,513),y)
+        y = np.asarray(frame['counts'])
+        self._lamp_curve.setData(self._lamp_pixels, y)
         context=frame.get('context')
         detector = ('Local WinUSB InGaAs' if frame.get('acquisition_backend') == 'winusb_local'
                     else 'WinSpec InGaAs')
@@ -329,7 +333,8 @@ class WavelengthCalibrationDialog(QDialog):
             self.result.setText('Lamp spectrum captured. Automatic matching and validation follow the scan.')
             return
         self.steps.setCurrentIndex(1)
-        noise=max(1.,float(np.median(np.abs(np.diff(y)-np.median(np.diff(y))))/0.6745/np.sqrt(2)))
+        differences = np.diff(y)
+        noise = max(1., float(np.median(np.abs(differences - np.median(differences))) / 0.6745 / np.sqrt(2)))
         peaks=np.where((y[1:-1]>y[:-2])&(y[1:-1]>y[2:])&(y[1:-1]>np.median(y)+6*noise))[0]+1
         selected=[]
         for i in sorted(peaks,key=lambda i:y[i],reverse=True):

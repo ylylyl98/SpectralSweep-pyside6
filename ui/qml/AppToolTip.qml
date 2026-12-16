@@ -4,41 +4,40 @@ import QtQuick.Window
 // Embedded Quick surfaces can be only one control high. A Popup.Item is
 // clamped into that surface, covering the control and consuming its clicks.
 // A ToolTip window can sit outside the surface and never takes pointer input.
-Item {
+// Callers activate the loader on hover. Until then even the delay and
+// timeout timers are absent, including on each numeric stepper button.
+Loader {
     id: root
     property Item target: parent
     property string text: ""
-    property bool active: false
     property int delay: 600
     property int timeout: 5000
-    property bool ready: false
-    readonly property bool eligible: active && target && target.visible && text.length > 0
+    sourceComponent: active && text.length > 0 && target && target.visible ? delayedHint : null
 
-    onEligibleChanged: {
-        ready = false
-        if (eligible) wakeup.restart()
-        else wakeup.stop()
-    }
-    onTextChanged: {
-        ready = false
-        if (eligible) wakeup.restart()
-    }
-    Timer {
-        id: wakeup
-        interval: root.delay
-        onTriggered: root.ready = root.eligible
-    }
-    Timer {
-        interval: root.timeout
-        running: root.ready && root.eligible && interval > 0
-        onTriggered: root.ready = false
-    }
-    Loader {
-        // Hundreds of table/editor controls must not allocate native windows
-        // until a hint is actually shown. Leaving/pressing destroys the window.
-        active: root.ready && root.eligible
-        sourceComponent: Component {
-            Window {
+    Component {
+        id: delayedHint
+        Loader {
+            id: hint
+            active: false
+            Connections {
+                target: root
+                function onTextChanged() {
+                    hint.active = false
+                    wakeup.restart()
+                }
+            }
+            Timer {
+                id: wakeup
+                interval: root.delay
+                running: true
+                onTriggered: hint.active = true
+            }
+            Timer {
+                interval: root.timeout
+                running: hint.active && interval > 0
+                onTriggered: hint.active = false
+            }
+            sourceComponent: Window {
                 id: tip
                 objectName: "AppToolTipWindow"
                 flags: Qt.ToolTip | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus

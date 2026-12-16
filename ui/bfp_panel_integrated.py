@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from ui.style_roles import set_style_role
 
+import os
 import re
 import sys
 import time
@@ -16,7 +17,7 @@ from typing import Optional, TYPE_CHECKING
 import numpy as np
 import pyqtgraph as pg
 from ui.plot_factory import create_plot, create_image_view
-from PySide6.QtCore import Qt, QObject, QThread, Signal, Slot, QRectF
+from PySide6.QtCore import Qt, QObject, QSignalBlocker, QThread, QTimer, Signal, Slot, QRectF
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -315,10 +316,10 @@ def _next_run_index(save_dir: Path, prefix_without_time_and_run: str) -> int:
         return 1
     patt = re.compile(re.escape(prefix_without_time_and_run) + r"_\d{6}_(\d{3})$")
     max_run = 0
-    for file in save_dir.iterdir():
-        if file.is_file():
-            match = patt.fullmatch(file.stem)
-            if match:
+    with os.scandir(save_dir) as entries:
+        for entry in entries:
+            match = patt.fullmatch(os.path.splitext(entry.name)[0])
+            if match and entry.is_file():
                 max_run = max(max_run, int(match.group(1)))
     return max_run + 1
 
@@ -598,7 +599,6 @@ class _DisplayWidget(QWidget):
             y_map = self._y_axis if self._y_axis is not None and self._y_axis.size == self._data.shape[0] else np.arange(self._data.shape[0], dtype=float)
             x_map = self._wls if self._wls.size == self._data.shape[1] else np.arange(self._data.shape[1], dtype=float)
             _set_image_axes(self._imgview, self._data, x_map, y_map, auto_levels=self._auto_color_chk.isChecked(), auto_range=True)
-            self._apply_cmap(self._cmap_combo.currentText())
             self._refresh_image_levels()
             self._shape_lbl.setText(f"Shape: {self._data.shape[0]}x{self._data.shape[1]}")
             self._tabs.setCurrentIndex(0)
@@ -1430,6 +1430,10 @@ class BFPPanel(QWidget):
         self._pair_display = None
         self._pair_result = None
         self._pre_local_readout = None
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(120)
+        self._preview_timer.timeout.connect(self._refresh_preview)
         self._build()
         self._wire()
         self._sync_from_config()
@@ -1611,9 +1615,9 @@ class BFPPanel(QWidget):
         self._use_bg_btn.clicked.connect(self._use_as_bg)
         self._display._auto_color_chk.toggled.connect(self._persist_ui_config)
         for widget in (self._dev_edit, self._material_custom_edit, self._point_edit, self._power_edit, self._note_edit, self._suffix_edit):
-            widget.textChanged.connect(self._refresh_preview)
-        self._material_combo.currentTextChanged.connect(self._refresh_preview)
-        self._exp_type_combo.currentTextChanged.connect(self._refresh_preview)
+            widget.textChanged.connect(self._queue_preview)
+        self._material_combo.currentTextChanged.connect(self._queue_preview)
+        self._exp_type_combo.currentTextChanged.connect(self._queue_preview)
         self._run_idx_spin.valueChanged.connect(self._refresh_preview)
         for widget in (self._exp_spin, self._epf_spin, self._repeat_spin):
             widget.valueChanged.connect(self._update_est)
@@ -1686,14 +1690,20 @@ class BFPPanel(QWidget):
         sample_hint = sample_folder_name(self._dev_edit.text(), "SampleID")
         return Path(cfg.base_out) / sample_hint / "bfp"
 
-    def _refresh_preview(self):
+    def _queue_preview(self):
         self._persist_ui_config()
-        save_dir = self._out_dir()
-        run_idx = _next_run_index(save_dir, self._build_prefix_without_time_and_run())
-        self._run_idx_spin.blockSignals(True)
-        self._run_idx_spin.setValue(run_idx)
-        self._run_idx_spin.blockSignals(False)
-        self._stem_lbl.setText(f"{self._build_prefix_without_time_and_run()}_{_now_time()}_{run_idx:03d}.csv")
+        self._preview_timer.start()
+
+    def _refresh_preview(self):
+        self._preview_timer.stop()
+        self._persist_ui_config()
+        prefix = self._build_prefix_without_time_and_run()
+        self._set_preview(prefix, _next_run_index(self._out_dir(), prefix))
+
+    def _set_preview(self, prefix: str, run_idx: int):
+        with QSignalBlocker(self._run_idx_spin):
+            self._run_idx_spin.setValue(run_idx)
+        self._stem_lbl.setText(f"{prefix}_{_now_time()}_{run_idx:03d}.csv")
 
     def _update_est(self):
         est = (self._exp_spin.value() / 1000.0) * self._epf_spin.value() * self._repeat_spin.value()
@@ -2228,9 +2238,11 @@ class BFPPanel(QWidget):
     def _next_base_path(self) -> Path:
         out_dir = self._out_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
-        run_idx = _next_run_index(out_dir, self._build_prefix_without_time_and_run())
-        self._run_idx_spin.setValue(run_idx)
-        return out_dir / f"{self._build_prefix_without_time_and_run()}_{_now_time()}_{run_idx:03d}"
+        prefix = self._build_prefix_without_time_and_run()
+        run_idx = _next_run_index(out_dir, prefix)
+        self._preview_timer.stop()
+        self._set_preview(prefix, run_idx)
+        return out_dir / f"{prefix}_{_now_time()}_{run_idx:03d}"
 
     def _save_record_csv(self, record: _AcquiredRecord, *, finalize: bool = True) -> Path:
         base = self._next_base_path()

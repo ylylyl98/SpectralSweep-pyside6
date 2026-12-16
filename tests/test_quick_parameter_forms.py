@@ -26,6 +26,22 @@ def find_item(item, name):
     return None
 
 
+def test_draft_edits_do_not_remeasure_other_groups_or_rebuild_choice_lists():
+    from app.parameter_form_model import ParameterField
+
+    field = ParameterField("target", "choice")
+    changed = QSignalSpy(field.changed)
+    sizing = QSignalSpy(field.sizingChanged)
+    visibility = QSignalSpy(field.visibilityChanged)
+    field.publish(options=["first", "second"], editable=True, visible=False)
+    field.publish(visible=True)
+    for i in range(20):
+        field.publish(text=str(i), visible=True, options=["first", "second"], editable=True)
+    assert (changed.count(), sizing.count(), visibility.count()) == (22, 1, 2)
+    field.publish(preferredWidth=210, options=["third"], optionEnabled=[False])
+    assert sizing.count() == 2
+
+
 def test_source_action_roles_and_status_tones_reach_quick_without_changing_actions():
     from ui.style_roles import set_style_role
 
@@ -214,7 +230,12 @@ def test_real_qml_numeric_typing_keeps_draft_focus_and_original_signals(form):
 def test_invalid_draft_never_clamps_source_or_allows_apply(form):
     panel, _, widget, fields = form
     spy = QSignalSpy(panel.button.clicked)
+    root = widget.rootObject()
+    assert find_item(root, "parameterError_number") is None
     assert not fields["number"].edit("1000")
+    feedback = find_item(root, "parameterError_number")
+    assert feedback.isVisible()
+    assert feedback.property("text") == fields["number"].error
     assert panel.number.value() == 3.5
     widget.adapter.refresh()
     assert fields["number"].text == "1000"
@@ -223,6 +244,7 @@ def test_invalid_draft_never_clamps_source_or_allows_apply(form):
     assert not fields["button"].trigger()
     assert spy.count() == 0
     assert fields["number"].commit("12.5")
+    assert not feedback.isVisible()
     assert fields["button"].trigger()
     assert spy.count() == 1
 

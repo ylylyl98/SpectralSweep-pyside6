@@ -369,3 +369,35 @@ def test_load_with_normalization_updates_live_curve_and_axis_label(panel, tmp_pa
     assert panel._spec_plot._plot.getAxis('left').labelText == 'Normalized intensity'
     assert np.max(panel._spec_plot._curve.yData) == 1.
     np.testing.assert_array_equal(ref['counts'], [20, 100])
+
+
+def test_live_trace_publishes_once_when_wavelength_bands_change(panel):
+    plot = panel._spec_plot
+    plot.set_fold_overlay_gaps(True)
+    wl = np.r_[np.linspace(650, 750, 101), np.linspace(1050, 1150, 101)]
+    counts = np.arange(wl.size, dtype=float)
+    with patch.object(plot._curve, "setData", wraps=plot._curve.setData) as set_data:
+        plot.update_spectrum(wl, counts)
+    assert set_data.call_count == 1
+    assert len(plot.segment_plots) == 2
+    assert not set_data.call_args.kwargs["connect"][100]
+    np.testing.assert_array_equal(plot._curve.yData, counts)
+
+
+def test_shifting_wavelength_bands_keeps_renderers_and_updates_gap(panel):
+    plot = panel._spec_plot
+    plot.set_fold_overlay_gaps(True)
+    wl = np.r_[np.linspace(650, 750, 101), np.linspace(1050, 1150, 101)]
+    counts = np.ones(wl.size)
+    plot.update_spectrum(wl, counts)
+    axes = tuple(plot.segment_plots)
+    secondary_trace = plot._extra_curves[0][0]
+    marker = plot._break_widgets[0]
+    shifted = wl + 5
+    plot.update_spectrum(shifted, counts)
+    assert tuple(plot.segment_plots) == axes
+    assert plot._extra_curves[0][0] is secondary_trace
+    assert plot._break_widgets[0] is marker
+    assert marker.toolTip() == "Unsampled range omitted: 755–1055 nm"
+    assert plot._segments == [(655, 755), (1055, 1155)]
+    np.testing.assert_array_equal(secondary_trace.xData, shifted)

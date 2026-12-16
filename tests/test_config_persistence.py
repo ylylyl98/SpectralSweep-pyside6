@@ -102,6 +102,28 @@ class ConfigPersistenceTests(unittest.TestCase):
                 "(1, 2, 3)",
             )
 
+    def test_save_preserves_declared_fields_without_copying_session_payloads(self):
+        class DraftText(str):
+            def __deepcopy__(self, memo):
+                raise AssertionError("session payload copied")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            config = AppConfig()
+            config.session.panels = {"dual_gate": {"rows": [["α", 1.25], ["", None]]}}
+            config.session.sample_profiles = {"sample": {"state": {"panels": config.session.panels}}}
+            expected = json.dumps(asdict(config), indent=2) + "\n"
+            config.session.panels["dual_gate"]["rows"][0][0] = DraftText("α")
+            config.transient = object()
+            config.save(path)
+            self.assertEqual(path.read_text(encoding="utf-8"), expected)
+            before = path.read_bytes()
+            config.session.panels["dual_gate"]["bad"] = object()
+            with self.assertRaises(TypeError):
+                config.save(path)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
+
     def test_save_is_atomic_and_leaves_no_temporary_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"

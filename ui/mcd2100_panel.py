@@ -16,7 +16,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 import pyqtgraph as pg
 from ui.plot_factory import create_plot, create_image_view
-from PySide6.QtCore import QEvent, QObject, QSignalBlocker, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QSignalBlocker, QThread, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
@@ -502,7 +502,7 @@ class MCD2100Panel(QWidget):
         self._temperature_monitor_timer.timeout.connect(self._monitor_applied_temperature)
         self._telemetry_age_timer = QTimer(self)
         self._telemetry_age_timer.setInterval(250)
-        self._telemetry_age_timer.timeout.connect(self._refresh_telemetry_age)
+        self._telemetry_age_timer.timeout.connect(self._tick_telemetry_age)
         self._telemetry_age_timer.start()
         self._build_ui()
         self._legacy_table_api = False
@@ -1097,11 +1097,9 @@ class MCD2100Panel(QWidget):
             "Temperature": temperature_group, "GateConditions": gate_group,
             "Output": output_group,
         }, (self._field_rotation_row, self._temperature_lightfield_row), 620)
-        scroll.viewport().installEventFilter(self)
-        self._apply_responsive_layout()
         self._activity_timer = QTimer(self)
         self._activity_timer.setInterval(500)
-        self._activity_timer.timeout.connect(self._refresh_activity)
+        self._activity_timer.timeout.connect(self._tick_activity)
         self._activity_timer.start()
 
         self.connect_btn.clicked.connect(self.connect_instrument)
@@ -1153,10 +1151,11 @@ class MCD2100Panel(QWidget):
             row.setStretch(0, 0)
             row.setStretch(1, 0)
 
-    def eventFilter(self, watched, event):
-        if watched is self._settings_scroll.viewport() and event.type() == QEvent.Type.Resize:
-            self._apply_responsive_layout()
-        return super().eventFilter(watched, event)
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._closing:
+            self._refresh_telemetry_age()
+            self._refresh_activity()
 
     @Slot()
     def _browse_output(self):
@@ -1476,6 +1475,11 @@ class MCD2100Panel(QWidget):
             stop_field = float(self.stop_field.text().strip())
             if not math.isfinite(start_field) or not math.isfinite(stop_field):
                 raise ValueError
+            if _rows is None:
+                cached = getattr(self, "_condition_preview_cache", None)
+                if cached is not None and cached[1]:
+                    cached_rows, execution_by_row = cached
+                    _rows = (cached_rows[next(iter(execution_by_row))],)
             rows = _rows if _rows is not None else self._condition_rows()
             condition = next((row for row in rows if row.get("enabled", True)), None)
             if condition is None:
@@ -1733,9 +1737,11 @@ class MCD2100Panel(QWidget):
             self._update_gate_entry()
         self._updating_table = True
         try:
-            self._condition_table.setRowCount(max(1, len(conditions)))
-            for row, condition in enumerate(conditions):
-                self._populate_condition_row(row, condition)
+            table = self._condition_table
+            with batch_table_updates(table), QSignalBlocker(table):
+                table.setRowCount(max(1, len(conditions)))
+                for row, condition in enumerate(conditions):
+                    self._populate_condition_row(row, condition)
         finally:
             self._updating_table = False
         self._update_condition_table_height()
@@ -3332,6 +3338,10 @@ class MCD2100Panel(QWidget):
         else:
             self.temperature_apply_status.setText("Temperature control active")
 
+    def _tick_telemetry_age(self) -> None:
+        if self.isVisible():
+            self._refresh_telemetry_age()
+
     def _refresh_telemetry_age(self) -> None:
         if not self._connected:
             return
@@ -3857,14 +3867,21 @@ class MCD2100Panel(QWidget):
         self._refresh_activity()
 
     @Slot()
+    def _tick_activity(self) -> None:
+        if self.isVisible() or (self.worker is not None and self._preparation_progress is not None):
+            # Preparation also writes periodic progress to the run log.
+            self._refresh_activity()
+
+    @Slot()
     def _refresh_activity(self) -> None:
         now = time.monotonic()
         running = self.worker is not None
         preparation = self._preparation_progress if running else None
         if preparation is not None:
-            self.status.setText(format_preparation_progress(preparation, now))
+            progress_text = format_preparation_progress(preparation, now)
+            self.status.setText(progress_text)
             if preparation["stage"] == "mode readiness" and now - self._mode_progress_logged_at >= 15.:
-                self._append_log(format_preparation_progress(preparation, now))
+                self._append_log(progress_text)
                 self._mode_progress_logged_at = now
         since_spectrum = (
             None if self._last_spectrum_at is None

@@ -1,6 +1,7 @@
 """MCD sections retain their ownership through dragging, folding and reset."""
 import os
 from types import SimpleNamespace
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
@@ -54,6 +55,60 @@ def section_containers(panel, sections):
     return [sections.get("Temperature") if name == "Temperature" and sections.get("Temperature")
             else sections.get("Filename") if name == "Output" and sections.get("Filename")
             else group for name, group in panel._mcd_settings_groups.items()]
+
+
+def test_filename_preview_reuses_gate_results_and_tracks_table_changes(workspace):
+    panel, page_id, quick, _sections, _coverage = workspace
+    if page_id == "mcd":
+        panel._start_t.setValue(-1.0)
+        panel._stop_t.setValue(1.0)
+        panel._gate_ratio.setValue(1.0)
+        preview = panel._filename_preview
+        vtg_column = 1
+    else:
+        panel.start_field.setText("-1")
+        panel.stop_field.setText("1")
+        panel.temperature_control_enabled.setChecked(True)
+        panel.sample_target.setValue(4.0)
+        panel.gate_ratio.setValue(1.0)
+        preview = panel.filename_preview
+        vtg_column = 8
+    panel._seed_condition_table([
+        {"enabled": False, "vtg_v": 0.25},
+        {"enabled": True, "vtg_v": 0.5, "vbg_v": -0.25},
+    ])
+    panel._point.setText("Initial")
+    assert "_Vtg+0.5_" in preview.text()
+
+    with patch.object(panel, "_condition_rows", wraps=panel._condition_rows) as scan:
+        panel._point.setText("Point2")
+        panel._sample_id.setText("TestSample")
+        scan.assert_not_called()
+        assert "TestSample_Point2" in preview.text()
+        assert "_Vtg+0.5_" in preview.text()
+        if page_id == "mcd":
+            assert panel._collect_params()["vtg_v"] == 0.5
+            scan.assert_called_once()
+
+    table = panel._condition_table
+    if quick:
+        model = table._quick_editor.model
+        assert model.editCell(0, model._columns.index(0), True)
+    else:
+        table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+    assert "_Vtg+0.25_" in preview.text()
+    table.item(0, vtg_column).setText("0.75")
+    assert "_Vtg+0.75_" in preview.text()
+    table.selectRow(0)
+    panel._remove_condition_row()
+    panel._point.setText("Point3")
+    assert "_Vtg+0.5_" in preview.text()
+    previous = preview.text()
+    panel.gate_vbg_factor.setValue(2.0)
+    assert preview.text() != previous
+    assert "_Vtg+0.5_" in preview.text()
+    table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+    assert "_Vtg+0.5_" not in preview.text()
 
 
 def test_gate_entry_captions_follow_their_fields_and_mode(workspace):

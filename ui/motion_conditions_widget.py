@@ -20,7 +20,7 @@ from utils.mcd_common import (
     MODE_DOPING_EFIELD, MODE_DIRECT, mcd_coordinates, parse_numeric_spec,
     validate_gate_conditions, vtg_vbg_from_doping_efield,
 )
-from utils.motion_conditions import build_conditions, expand_sequence, resolve_rotation_plan
+from utils.motion_conditions import build_conditions, expand_sequence, resolve_rotation_plan, sequence_size
 from ui.workflow_sections import DisclosureSection
 
 _ROW_ROLE = Qt.ItemDataRole.UserRole
@@ -66,6 +66,12 @@ class MotionConditionsWidget(QWidget):
         self._busy = False
         self._editing_row: int | None = None
         self._inner_sweep_axis = "stage"
+        # Summary-only state. Preview and Run always read the actual table.
+        self._summary_key = None
+        self._dirty_rows: set[int] = set()
+        self._enabled_rows: set[int] = set()
+        self._row_errors: dict[int, str] = {}
+        self._sequence_summary = None
         self._build_ui()
         self._connect_signals()
         self._update_labels()
@@ -252,6 +258,10 @@ class MotionConditionsWidget(QWidget):
         self._update_button.clicked.connect(self.update_row)
         self._cancel_button.clicked.connect(self.cancel_edit)
         self.table.itemChanged.connect(self._item_changed)
+        model = self.table.model()
+        for signal in (model.rowsInserted, model.rowsRemoved, model.modelReset, model.layoutChanged):
+            signal.connect(self._reset_summary)
+        model.dataChanged.connect(self._blocked_table_change)
         self.table.itemSelectionChanged.connect(self._selection_changed)
         self._update_button.setEnabled(False); self._cancel_button.setEnabled(False)
 
@@ -614,6 +624,7 @@ class MotionConditionsWidget(QWidget):
     def _item_changed(self, item: QTableWidgetItem) -> None:
         if self._busy: return
         row, column = item.row(), item.column()
+        self._dirty_rows.add(row)
         if column in (0, 1):
             self.changed.emit(); return
         if column not in (2, 3, 4, 5, 6): return
@@ -661,6 +672,54 @@ class MotionConditionsWidget(QWidget):
         self._input_changed()
 
     # --------------------------------------------------------------- extraction
+    def _reset_summary(self, *_):
+        self._summary_key = None
+        self._dirty_rows.clear()
+
+    def _blocked_table_change(self, first, last, *_):
+        # Row updates, swaps and derived fields block itemChanged, but the
+        # underlying model still reports the affected cells.
+        if self._summary_key is not None and self.table.signalsBlocked():
+            self._dirty_rows.update(range(first.row(), last.row() + 1))
+
+    def preview_condition_count(self) -> int:
+        """Validate only changed rows for the live count, including disabled rows."""
+        if not self.table.rowCount():
+            return 0
+        limit = self._voltage_limit()
+        key = (self.table.rowCount(), self.ratio.value(), limit)
+        if self._summary_key != key:
+            self._summary_key = key
+            self._enabled_rows.clear()
+            self._row_errors.clear()
+            self._dirty_rows = set(range(self.table.rowCount()))
+        for row in self._dirty_rows:
+            self._enabled_rows.discard(row)
+            self._row_errors.pop(row, None)
+            try:
+                condition = self._read_row(row)
+                validate_gate_conditions([condition], limit)
+                if condition["enabled"]:
+                    self._enabled_rows.add(row)
+            except Exception as exc:
+                self._row_errors[row] = str(exc)
+        self._dirty_rows.clear()
+        if self._row_errors:
+            raise ValueError("; ".join(self._row_errors[i] for i in sorted(self._row_errors)))
+        return len(self._enabled_rows)
+
+    def preview_sequence_count(self) -> int:
+        """Reuse the rotation count across position and gate-value edits."""
+        condition_count = self.preview_condition_count()
+        order = self.order.currentData()
+        repeats = self.repeats.value()
+        key = (condition_count, order, repeats, self._inner_sweep_axis,
+               self.rot1_plan.text(), self.rot2_plan.text())
+        if self._sequence_summary is None or self._sequence_summary[0] != key:
+            values = {axis: plan["values"] for axis, plan in self.rotation_plans().items()}
+            self._sequence_summary = (key, sequence_size(condition_count, values, order=order, repeats=repeats))
+        return self._sequence_summary[1]
+
     def conditions(self, *, enabled_only: bool = True) -> list[dict[str, Any]]:
         result, errors = [], []
         for row in range(self.table.rowCount()):

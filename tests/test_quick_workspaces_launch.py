@@ -6,6 +6,7 @@ F5 is exercised through the registered QAction, with normal Qt exit/cleanup.
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -124,6 +125,14 @@ def launch(tmp_path, flags):
     production.write_bytes(original)
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
+    # Windows offscreen Qt can start without fonts, making tab labels
+    # overflow with fixed-width fallback metrics. Supply the preview font.
+    font = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / "segoeui.ttf"
+    if sys.platform == "win32" and font.is_file():
+        fonts = tmp_path / "fonts"
+        fonts.mkdir()
+        shutil.copyfile(font, fonts / font.name)
+        env["QT_QPA_FONTDIR"] = str(fonts)
     env.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
                SPECTRALSWEEP_PREVIEW_ROOT=str(preview),
                SPECTRALSWEEP_CONFIG_PATH=str(production),

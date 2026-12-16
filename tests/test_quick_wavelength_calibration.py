@@ -151,3 +151,17 @@ def test_quick_reference_assignment_fit_independent_check_signal_and_raw_export(
     raw_csv = np.loadtxt(metadata.with_suffix(".csv"), delimiter=",", skiprows=1)
     np.testing.assert_array_equal(raw_csv[:, 0], np.arange(1, 513))
     np.testing.assert_array_equal(raw_csv[:, 1], payload["counts"])
+
+
+def test_live_lamp_refresh_reuses_curve_and_preserves_next_frame_counts(calibration):
+    dialog, _, _ = calibration
+    first = frame()
+    second = copy.deepcopy(first)
+    second["counts"] = [value * 2 for value in first["counts"]]
+    dialog.set_frame(first)
+    key, = dialog.plot.export_arrays()
+    dialog.set_frame(second)
+    assert list(dialog.plot.export_arrays()) == [key]
+    x, y = dialog.plot.export_arrays()[key]
+    np.testing.assert_array_equal(x, np.arange(1, 513))
+    np.testing.assert_array_equal(y, second["counts"])

@@ -835,6 +835,8 @@ class SpectrumPanel(QWidget):
         panel.raise_()
 
     def eventFilter(self, watched, event):
+        if watched is getattr(self, "_side_panel", None) and event.type() == QEvent.Type.Resize:
+            self._place_readbacks(self._references_toggle.isChecked())
         if ((watched is getattr(self, "_tabs", None) and event.type() == QEvent.Type.Resize)
                 or (watched is getattr(self, "_error_panel", None) and event.type() == QEvent.Type.Show)):
             self._place_error_panel()
@@ -1368,11 +1370,22 @@ class SpectrumPanel(QWidget):
 
     def _toggle_reference_sidebar(self, expanded):
         self._side_panel.setVisible(expanded)
-        target = self._sidebar_readbacks if expanded else self._header_readbacks
+        self._place_readbacks(expanded)
+
+    def _enable_compact_references(self):
+        # Do not let live FPS/status text keep widening the Quick reference
+        # list. The existing header can host the readbacks on narrow panes.
+        self._sidebar_readbacks.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._side_panel.installEventFilter(self)
+        self._place_readbacks(self._references_toggle.isChecked())
+
+    def _place_readbacks(self, expanded):
+        in_sidebar = expanded and (not hasattr(self, "_quick_reference_list") or self._side_panel.width() >= 260)
+        target = self._sidebar_readbacks if in_sidebar else self._header_readbacks
         if self._readbacks.parentWidget() is not target:
             target.layout().addWidget(self._readbacks)
             self._readbacks.show()
-        self._header_readbacks.setVisible(not expanded)
+        self._header_readbacks.setVisible(not in_sidebar)
 
     def _toggle_spectrograph_details(self, expanded):
         self._spectrograph_group.setVisible(expanded and not self._pair_controls.andor_backend)
@@ -2745,13 +2758,13 @@ class SpectrumPanel(QWidget):
             if self._last_acquisition_snapshot['instrument_identity'].get('backend') != 'winspec_ingaas':
                 wl = np.arange(np.asarray(cts).size, dtype=float)
         self._last_data_kind = "spectrum_1d"
-        self._last_wavelength = np.asarray(wl, dtype=float).copy()
-        self._last_data = np.asarray(cts, dtype=float).copy()
+        self._last_wavelength = np.array(wl, dtype=float, copy=True)
+        self._last_data = np.array(cts, dtype=float, copy=True)
         self._remember_display_data()
         self._set_spectrum_axis(self._last_acquisition_snapshot)
         self._update_source_label()
         self._save_btn.setEnabled(True)
-        self._spec_plot.update_spectrum(wl, self._display_live_counts())
+        self._spec_plot.update_spectrum(self._last_wavelength, self._display_live_counts())
         self._tabs.setCurrentIndex(0)
         self._status_lbl.setText("Ready")
         if self._add_pending:
@@ -2776,11 +2789,11 @@ class SpectrumPanel(QWidget):
         self._update_source_label()
         self._pending_acquisition_snapshot = None
         self._last_data_kind = "frame_2d"
-        self._last_wavelength = None if axis is None else np.asarray(axis, dtype=float).copy()
-        self._last_data = np.asarray(img, dtype=float).copy()
+        self._last_wavelength = None if axis is None else np.array(axis, dtype=float, copy=True)
+        self._last_data = np.array(img, dtype=float, copy=True)
         self._remember_display_data()
         self._save_btn.setEnabled(True)
-        self._frame_plot.update_frame(img)
+        self._frame_plot.update_frame(self._last_data)
         self._tabs.setCurrentIndex(1)
         self._status_lbl.setText("Ready")
         if self._add_pending:
@@ -3021,25 +3034,26 @@ class SpectrumPanel(QWidget):
                       settings_snapshot: Optional[dict] = None) -> None:
         """Update 1D plot directly (e.g. from a sweep step callback)."""
         self._last_data_kind = "spectrum_1d"
-        self._last_wavelength = np.asarray(wl, dtype=float).copy()
-        self._last_data = np.asarray(cts, dtype=float).copy()
+        self._last_wavelength = np.array(wl, dtype=float, copy=True)
+        self._last_data = np.array(cts, dtype=float, copy=True)
         self._last_acquisition_snapshot = dict(settings_snapshot or {
             "available": False, "source": "external_push",
             "instrument_identity": {"axis_unit": "nm"},
         })
         self._remember_display_data()
         self._set_spectrum_axis(self._last_acquisition_snapshot)
-        self._spec_plot.update_spectrum(wl, self._display_live_counts())
+        self._spec_plot.update_spectrum(self._last_wavelength, self._display_live_counts())
         self._update_source_label()
         self._save_btn.setEnabled(True)
 
     def push_frame(self, img: np.ndarray,
                    settings_snapshot: Optional[dict] = None) -> None:
         """Update 2D plot directly."""
-        self._frame_plot.update_frame(img)
+        frame = np.array(img, dtype=float, copy=True)
+        self._frame_plot.update_frame(frame)
         self._last_data_kind = "frame_2d"
         self._last_wavelength = None
-        self._last_data = np.asarray(img, dtype=float).copy()
+        self._last_data = frame
         self._last_acquisition_snapshot = dict(settings_snapshot or {
             "available": False, "source": "external_push",
         })

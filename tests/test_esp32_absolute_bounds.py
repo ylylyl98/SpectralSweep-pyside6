@@ -1,6 +1,7 @@
 """Absolute destinations must respect the firmware's saved travel window."""
 import unittest
 import os
+from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication
 from tests.test_esp32_stage_v2 import _Control
@@ -67,6 +68,18 @@ class AbsolutePanelTests(unittest.TestCase):
         self.panel._target.setValue(2)
         self.panel._move_target.click()
         self.assertEqual(self.ctrl.calls, [("goto", (2.0,))])
+
+    def test_state_updates_write_the_final_stage_status_once(self):
+        status = self.panel._status
+        with patch.object(status, "setText", wraps=status.setText) as set_text:
+            self.ctrl.state_changed.emit(self.state)
+            set_text.assert_called_once_with("● Ready  [3200 pulses/mm]")
+            set_text.reset_mock()
+            self.ctrl.state_changed.emit(dict(self.state, moving=True, message="Jog"))
+            set_text.assert_called_once_with("● Moving  Jog  [3200 pulses/mm]")
+
+        self.ctrl.state_changed.emit(dict(self.state, legacy=True))
+        self.assertEqual(status.text(), "⚠ Firmware update required (stage-v2)")
 
     def test_absolute_moves_blocked_until_ready_and_referenced(self):
         for changes in (dict(homed=False), dict(limit=0), dict(valid=False),

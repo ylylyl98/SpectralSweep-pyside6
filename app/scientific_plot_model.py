@@ -44,21 +44,29 @@ def envelope_indices(x, y, run, limits, width):
     descending = bool(np.all(differences <= 0))
     if not (ascending or descending):
         return run
-    if descending:
+    if descending and not ascending:
         return envelope_indices(x, y, run[::-1], limits, width)[::-1]
     first = max(0, int(np.searchsorted(values, limits[0], side="left")) - 1)
     last = min(run.size, int(np.searchsorted(values, limits[1], side="right")) + 1)
     visible = run[first:last]
     if visible.size < width * 4:
         return visible
-    bins = np.clip(((x[visible] - limits[0]) * width / (limits[1] - limits[0])).astype(int), 0, width - 1)
+    bins = np.clip(((values[first:last] - limits[0]) * width / (limits[1] - limits[0])).astype(int), 0, width - 1)
     boundaries = np.r_[0, np.flatnonzero(np.diff(bins)) + 1, visible.size]
-    selected = []
-    for start, stop in zip(boundaries[:-1], boundaries[1:]):
-        part = visible[start:stop]
-        selected.extend((part[0], part[np.argmin(y[part])], part[np.argmax(y[part])], part[-1]))
+    starts, stops = boundaries[:-1], boundaries[1:]
+    samples = y[visible]
+
+    def first_extrema(reducer):
+        extrema = reducer.reduceat(samples, starts)
+        matches = samples == np.repeat(extrema, stops - starts)
+        if np.isnan(extrema).any():
+            matches |= np.isnan(samples)
+        positions = np.flatnonzero(matches)
+        # Choose the first tied value in each bin, as argmin/argmax do.
+        return positions[np.searchsorted(positions, starts)]
+
     # Preserve traversal order, including a reversed run.
-    selected = np.unique(selected)
+    selected = np.unique(visible[np.r_[starts, first_extrema(np.minimum), first_extrema(np.maximum), stops - 1]])
     return selected if run[0] <= run[-1] else selected[::-1]
 
 

@@ -1564,20 +1564,25 @@ class _AxisConfigWidget(QGroupBox):
             self._stop.setValue(5.0)
 
     def get_array(self) -> np.ndarray:
-        return _get_linear_array(
+        return _get_linear_array(*self.axis_settings())
+
+    def axis_settings(self) -> tuple[float, float, float, str]:
+        return (
             self._start.value(),
             self._stop.value(),
             self._step.value(),
-            "Total Points" if self._mode.currentText() == "Total Points" else "Step Size",
+            self._mode.currentText(),
         )
 
-    def describe(self) -> dict:
-        arr = self.get_array()
+    def describe(self, arr: np.ndarray | None = None) -> dict:
+        if arr is None:
+            arr = self.get_array()
+        start, stop, param, mode = self.axis_settings()
         return {
-            "start": float(self._start.value()),
-            "stop": float(self._stop.value()),
-            "param": float(self._step.value()),
-            "mode": self._mode.currentText(),
+            "start": start,
+            "stop": stop,
+            "param": param,
+            "mode": mode,
             "points": int(arr.size),
         }
 
@@ -1963,46 +1968,34 @@ class _PreviewPlot(QWidget):
         self._progress_axis_y = np.asarray(
             [point["axis_b"] for point in points], dtype=float
         )
+        raw_x = np.fromiter((point["raw"][0] for point in points), dtype=float, count=len(points))
+        raw_y = np.fromiter((point["raw"][1] for point in points), dtype=float, count=len(points))
         if self._coord == CoordSystem.RAW:
-            voltage_points = [
-                self._raw_to_df(point["raw"][0], point["raw"][1])
-                for point in points
-            ]
+            scaled_y = self._ratio * raw_y
+            self._progress_v_x, self._progress_v_y = raw_x + scaled_y, raw_x - scaled_y
         else:
-            voltage_points = [
-                (float(point["raw"][0]), float(point["raw"][1]))
-                for point in points
-            ]
-        self._progress_v_x = np.asarray(
-            [point[0] for point in voltage_points], dtype=float
-        )
-        self._progress_v_y = np.asarray(
-            [point[1] for point in voltage_points], dtype=float
-        )
+            self._progress_v_x, self._progress_v_y = raw_x, raw_y
 
         axis_values = np.asarray(self._axis_a_vals, dtype=float)
-        grouped: list[list[int]] = [[] for _ in axis_values]
         stripe_indices = np.full(len(points), -1, dtype=int)
+        first_points = np.full(axis_values.size, len(points), dtype=int)
+        last_points = np.full(axis_values.size, -1, dtype=int)
         if axis_values.size:
             sorted_indices = np.argsort(axis_values)
             sorted_values = axis_values[sorted_indices]
-            for point_index, point_axis in enumerate(self._progress_axis_x):
-                insertion = int(np.searchsorted(sorted_values, point_axis))
-                candidates = [
-                    candidate
-                    for candidate in (insertion - 1, insertion)
-                    if 0 <= candidate < sorted_values.size
-                ]
-                if not candidates:
-                    continue
-                sorted_index = min(
-                    candidates,
-                    key=lambda candidate: abs(sorted_values[candidate] - point_axis),
-                )
-                if abs(sorted_values[sorted_index] - point_axis) < EPS:
-                    stripe_index = int(sorted_indices[sorted_index])
-                    grouped[stripe_index].append(point_index)
-                    stripe_indices[point_index] = stripe_index
+            # Compare both neighbours to preserve the tolerance and lower
+            # neighbour tie-breaking for rounded or descending axes.
+            insertion = np.searchsorted(sorted_values, self._progress_axis_x)
+            lower = np.maximum(insertion - 1, 0)
+            upper = np.minimum(insertion, sorted_values.size - 1)
+            lower_distance = np.abs(sorted_values[lower] - self._progress_axis_x)
+            upper_distance = np.abs(sorted_values[upper] - self._progress_axis_x)
+            nearest = np.where(lower_distance <= upper_distance, lower, upper)
+            matched = np.flatnonzero(np.abs(sorted_values[nearest] - self._progress_axis_x) < EPS)
+            stripes = sorted_indices[nearest[matched]]
+            stripe_indices[matched] = stripes
+            np.minimum.at(first_points, stripes, matched)
+            np.maximum.at(last_points, stripes, matched)
 
         axis_x: list[float] = []
         axis_y: list[float] = []
@@ -2010,9 +2003,8 @@ class _PreviewPlot(QWidget):
         voltage_y: list[float] = []
         offsets = [0]
         endpoints = []
-        for indices in grouped:
-            if indices:
-                first, last = indices[0], indices[-1]
+        for first, last in zip(first_points, last_points):
+            if last >= 0:
                 endpoint = (
                     self._progress_axis_x[first], self._progress_axis_x[last],
                     self._progress_axis_y[first], self._progress_axis_y[last],
@@ -2036,7 +2028,7 @@ class _PreviewPlot(QWidget):
         self._progress_stripe_indices = stripe_indices
         self._stripe_endpoints = endpoints
 
-    def _set_point_layers(self, all_points: list[dict], valid_points: list[dict]):
+    def _set_point_layers(self, all_points: list[dict]):
         self._all_points = list(all_points)
         total_points = max(1, len(all_points))
         if total_points <= 400:
@@ -2054,16 +2046,8 @@ class _PreviewPlot(QWidget):
         self._planned_v.setBrush(pg.mkBrush(90, 110, 130, alpha))
         self._oob_axis.setSize(max(3, point_size))
         self._oob_v.setSize(max(3, point_size))
-        axis_valid_x = [p["axis_a"] for p in valid_points]
-        axis_valid_y = [p["axis_b"] for p in valid_points]
-        raw_valid_x = [p["raw"][0] for p in valid_points]
-        raw_valid_y = [p["raw"][1] for p in valid_points]
-        self._planned_axis.setData(x=axis_valid_x, y=axis_valid_y)
-        if self._coord == CoordSystem.RAW:
-            df_pairs = [self._raw_to_df(vtg, vbg) for vtg, vbg in zip(raw_valid_x, raw_valid_y)]
-            self._planned_v.setData(x=[d for d, _ in df_pairs], y=[f for _, f in df_pairs])
-        else:
-            self._planned_v.setData(x=raw_valid_x, y=raw_valid_y)
+        self._planned_axis.setData(x=self._progress_axis_x, y=self._progress_axis_y)
+        self._planned_v.setData(x=self._progress_v_x, y=self._progress_v_y)
 
         show_oob = total_points <= 2500
         if show_oob:
@@ -2258,11 +2242,11 @@ class _PreviewPlot(QWidget):
         self._ratio = ratio
         self.clear()
         self._valid_points = list(valid_points)
-        self._set_point_layers(all_points, valid_points)
         self._axis_a_vals = np.asarray(axis_a_vals, dtype=float)
         self._axis_b_vals = np.asarray(axis_b_vals, dtype=float)
         self._snake = bool(snake)
         self._cache_progress_geometry()
+        self._set_point_layers(all_points)
         self.set_axis_labels(axis_a_name, axis_b_name)
 
         if coord == CoordSystem.RAW:
@@ -3813,18 +3797,16 @@ class MegaSweepPanel(QWidget):
             return {"all_points": [], "valid_points": [], "coord": coord, "axis_a": axis_a, "axis_b": axis_b, "safety": safety, "ratio": ratio, "fixed": fixed}
         if coord == CoordSystem.PHYSICAL and abs(ratio) < EPS:
             raise ValueError("Ratio cannot be zero.")
-        axis_a_vals = self._axis_a.get_array()
-        axis_b_vals = self._axis_b.get_array()
         geometry_key = (
             tuple(sorted(bias2.items())),
             coord, axis_a, axis_b, ratio, tuple(sorted(fixed.items())),
             tuple(sorted(safety.items())), self._axis_selector.snake(),
-            axis_a_vals.tobytes(), axis_b_vals.tobytes(),
-            self._axis_a._mode.currentText(), self._axis_a._step.value(),
-            self._axis_b._mode.currentText(), self._axis_b._step.value(),
+            self._axis_a.axis_settings(), self._axis_b.axis_settings(),
         )
         if geometry_key == getattr(self, "_preview_geometry_key", None):
             return self._preview_geometry_data
+        axis_a_vals = self._axis_a.get_array()
+        axis_b_vals = self._axis_b.get_array()
         all_points, valid_points = build_sweep_points(
             coord=coord,
             axis_a=axis_a,
@@ -3953,16 +3935,17 @@ class MegaSweepPanel(QWidget):
         skipped = len(all_points) - len(valid_points)
         coord = data["coord"]
         ratio = data["ratio"]
-        df_polygon: list[tuple[float, float]] | None = None
-        if coord == CoordSystem.RAW and abs(ratio) > EPS:
-            raw_corners = [
-                (data["safety"]["vtg_min"], data["safety"]["vbg_min"]),
-                (data["safety"]["vtg_min"], data["safety"]["vbg_max"]),
-                (data["safety"]["vtg_max"], data["safety"]["vbg_max"]),
-                (data["safety"]["vtg_max"], data["safety"]["vbg_min"]),
-            ]
-            df_polygon = [_raw_to_physics(vtg, vbg, ratio) for vtg, vbg in raw_corners]
         if getattr(self, "_last_drawn_preview", None) is not data:
+            df_polygon = None
+            if coord == CoordSystem.RAW and abs(ratio) > EPS:
+                safety = data["safety"]
+                raw_corners = [
+                    (safety["vtg_min"], safety["vbg_min"]),
+                    (safety["vtg_min"], safety["vbg_max"]),
+                    (safety["vtg_max"], safety["vbg_max"]),
+                    (safety["vtg_max"], safety["vbg_min"]),
+                ]
+                df_polygon = [_raw_to_physics(vtg, vbg, ratio) for vtg, vbg in raw_corners]
             self._preview.update_plan(
                 all_points=all_points,
                 valid_points=valid_points,
@@ -3977,6 +3960,9 @@ class MegaSweepPanel(QWidget):
                 ratio=ratio,
                 df_polygon=df_polygon,
             )
+            self._preview_axis_a_desc = self._axis_a.describe(data["axis_a_vals"])
+            self._preview_axis_b_desc = self._axis_b.describe(data["axis_b_vals"])
+            self._preview_bias2_lines, self._preview_bias2_warning = self._bias2_preview_summary(data)
             self._last_drawn_preview = data
 
         fixed_txt = ", ".join(f"{k} = {v:.4f} V" for k, v in data["fixed"].items()) if data["fixed"] else "None"
@@ -3990,8 +3976,8 @@ class MegaSweepPanel(QWidget):
             "coord": data["coord"],
             "axis_a": data["axis_a"],
             "axis_b": data["axis_b"],
-            "axis_a_desc": self._axis_a.describe(),
-            "axis_b_desc": self._axis_b.describe(),
+            "axis_a_desc": self._preview_axis_a_desc,
+            "axis_b_desc": self._preview_axis_b_desc,
             "fixed": data["fixed"],
             "ratio": data["ratio"],
             "center_nm": float(preview_condition.center_nm),
@@ -4023,8 +4009,8 @@ class MegaSweepPanel(QWidget):
                 f"{PAIR_LABELS[backend]} {recipe['center_nm']:g} nm/{recipe['exposure_ms']:g} ms/{recipe['frames']} frames"
                 for backend, recipe in self._pair_controls.recipes().items())
         lines = [
-            self._format_axis_summary(f"Outer ({data['axis_a']})", self._axis_a.describe()),
-            self._format_axis_summary(f"Inner ({data['axis_b']})", self._axis_b.describe()),
+            self._format_axis_summary(f"Outer ({data['axis_a']})", self._preview_axis_a_desc),
+            self._format_axis_summary(f"Inner ({data['axis_b']})", self._preview_axis_b_desc),
             f"Fixed:            {fixed_txt}",
             f"Folder:           {folder_preview}",
             f"Filename:         {filename}",
@@ -4036,16 +4022,8 @@ class MegaSweepPanel(QWidget):
             f"({len(conditions)} complete gate map(s), with a zero ramp between maps)",
             f"Run output cadence: flush every {_FLUSH_EVERY_POINTS} pts, plot every {_PLOT_UPDATE_EVERY_POINTS} pts, UI log every {_UI_LOG_EVERY_POINTS} pts",
         ]
-        tone = 'secondary'
-        if data.get("bias2", {}).get("bias2_mode") != "off":
-            second = data["bias2"]
-            targets = [point["Vbias2_set"] for point in all_points if point.get("Vbias2_set") is not None]
-            if targets:
-                relation = f"Vbias + {second['bias2_offset_v']:+g} V" if second['bias2_mode'] == 'follow' else 'independent'
-                lines.append(f"Vbias2: {relation}; range {min(targets):g} to {max(targets):g} V")
-            if any(not point.get("bias2_in_bounds", True) for point in all_points):
-                lines.append("Vbias2 exceeds its limits. Adjust the plan before running.")
-                tone = 'danger'
+        lines.extend(self._preview_bias2_lines)
+        tone = 'danger' if self._preview_bias2_warning else 'secondary'
         if not conditions:
             tone = 'danger'
             lines.append("Warning: Enable at least one optical condition.")
@@ -4059,6 +4037,22 @@ class MegaSweepPanel(QWidget):
             tone = 'warning'
             lines.append(f"Warning: Estimated sweep time is {self._format_duration(est_s)}.")
         self._set_summary_text("\n".join(lines), tone)
+
+    @staticmethod
+    def _bias2_preview_summary(data: dict) -> tuple[list[str], bool]:
+        second = data["bias2"]
+        if second["bias2_mode"] == "off":
+            return [], False
+        lines = []
+        all_points = data["all_points"]
+        targets = [point["Vbias2_set"] for point in all_points if point["Vbias2_set"] is not None]
+        if targets:
+            relation = f"Vbias + {second['bias2_offset_v']:+g} V" if second['bias2_mode'] == 'follow' else 'independent'
+            lines.append(f"Vbias2: {relation}; range {min(targets):g} to {max(targets):g} V")
+        warning = any(not point["bias2_in_bounds"] for point in all_points)
+        if warning:
+            lines.append("Vbias2 exceeds its limits. Adjust the plan before running.")
+        return lines, warning
 
     def _collect_params(self) -> dict:
         data = dict(self._last_preview)

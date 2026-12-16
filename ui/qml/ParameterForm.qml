@@ -7,6 +7,8 @@ AppPane {
     padding: 0
     background: Item {}
     implicitHeight: contentColumn.implicitHeight
+    FontMetrics { id: bodyMetrics; font.family: Theme.fontFamily; font.pixelSize: Theme.bodySize }
+    FontMetrics { id: boldMetrics; font.family: Theme.fontFamily; font.pixelSize: Theme.bodySize; font.bold: true }
     contentItem: Column {
         id: contentColumn
         width: root.availableWidth
@@ -18,7 +20,6 @@ AppPane {
                 required property var modelData
                 width: contentColumn.width
                 spacing: 6
-                FontMetrics { id: captionMetrics; font.family: Theme.fontFamily; font.pixelSize: Theme.bodySize }
                 // Short captions share a column when their fields wrap onto the next line.
                 readonly property real captionWidth: {
                     let largest = 45
@@ -27,7 +28,7 @@ AppPane {
                         if (fields.length !== 2 || fields[0].kind !== "label" || fields[1].labelAbove ||
                             !["number", "choice", "text"].includes(fields[1].kind))
                             continue
-                        const natural = Math.ceil(captionMetrics.advanceWidth(fields[0].text)) + 4
+                        const natural = Math.ceil(bodyMetrics.advanceWidth(fields[0].text)) + 4
                         if (natural <= 100)
                             largest = Math.max(largest, natural)
                     }
@@ -42,6 +43,8 @@ AppPane {
                         readonly property var fields: modelData.fields
                         readonly property bool paired: fields.length === 2 && fields[0].kind === "label"
                         readonly property var editorField: fields[fields.length - 1]
+                        readonly property var labelField: paired ? fields[0] : editorField
+                        readonly property var labelMetrics: labelField.strong || labelField.kind === "heading" ? boldMetrics : bodyMetrics
                         readonly property bool longNote: editorField.kind === "label" && (editorField.text.length > 90 || editorField.text.indexOf("\n") >= 0)
                         readonly property bool fullRow: !paired && (longNote || ["heading", "groupcheck", "log", "progress"].indexOf(editorField.kind) >= 0 || (editorField.kind === "disclosure" && !editorField.compactDisclosure))
                         readonly property real labelWidth: paired ? Math.min(180, Math.max(editorField.labelAbove ? 45 : contentFlow.captionWidth,
@@ -51,10 +54,10 @@ AppPane {
                         // Size from the range, never the draft, to avoid moving
                         // nearby actions while the user types.
                         readonly property real numericInputWidth: editorField.kind !== "number" ? 0 : Math.max(editorField.decimals ? 80 : 52, Math.min(140, Math.ceil(Math.max(
-                            groupMetrics.advanceWidth(editorField.specialText),
-                            groupMetrics.advanceWidth(editorField.minimum.toFixed(Math.min(20, editorField.decimals))),
-                            groupMetrics.advanceWidth(editorField.maximum.toFixed(Math.min(20, editorField.decimals))))) + 20))
-                        readonly property real numericEditorWidth: numericInputWidth + Math.ceil(groupMetrics.advanceWidth(editorField.prefix + editorField.suffix)) + 30
+                            bodyMetrics.advanceWidth(editorField.specialText),
+                            bodyMetrics.advanceWidth(editorField.minimum.toFixed(Math.min(20, editorField.decimals))),
+                            bodyMetrics.advanceWidth(editorField.maximum.toFixed(Math.min(20, editorField.decimals))))) + 20))
+                        readonly property real numericEditorWidth: numericInputWidth + Math.ceil(bodyMetrics.advanceWidth(editorField.prefix + editorField.suffix)) + 30
                         readonly property real editorWidth: {
                             if (editorField.kind === "number")
                                 return Math.max(editorField.preferredWidth, numericEditorWidth)
@@ -65,7 +68,7 @@ AppPane {
                                 if (editorField.editable) return 188
                                 let width = 92
                                 for (const option of editorField.options) {
-                                    width = Math.max(width, Math.ceil(groupMetrics.advanceWidth(option)) + 40)
+                                    width = Math.max(width, Math.ceil(bodyMetrics.advanceWidth(option)) + 40)
                                     if (width >= 188) return 188
                                 }
                                 return width
@@ -73,60 +76,67 @@ AppPane {
                             case "text": return 208
                             case "divider": return 1
                             case "label": return Math.max(1, Math.ceil(labelMetrics.advanceWidth(editorField.text)) + 4)
-                            case "disclosure": return Math.ceil(disclosureMetrics.advanceWidth(editorField.text)) + 36
-                            default: return Math.max(64, Math.min(300, Math.ceil(groupMetrics.advanceWidth(editorField.text)) +
+                            case "disclosure": return Math.ceil(boldMetrics.advanceWidth(editorField.text)) + 36
+                            default: return Math.max(64, Math.min(300, Math.ceil(bodyMetrics.advanceWidth(editorField.text)) +
                                 (editorField.kind === "check" ? 36 : editorField.kind === "menu" ? 48 : 32)))
                             }
                         }
                         readonly property real minimumEditorWidth: editorField.kind === "number" ? numericEditorWidth : Math.min(editorWidth, 140)
                         readonly property bool stacked: paired && (editorField.labelAbove || width < labelWidth + 6 + minimumEditorWidth)
                         readonly property real allocatedLabelWidth: stacked ? width : labelWidth
-                        visible: paired ? editorField.visible : fields.some(field => field.visible && (field.kind !== "heading" || field.text.trim().length > 0))
-                        width: visible ? (fullRow ? contentFlow.width : Math.min(contentFlow.width, paired && editorField.labelAbove ? Math.max(labelWidth, editorWidth) : labelWidth + (paired ? 6 : 0) + editorWidth)) : 0
-                        height: visible ? implicitHeight : 0
+                        // Hiding the workspace changes effective visibility. Keep
+                        // its measured sizes until the source fields change.
+                        readonly property bool shown: editorField.visible && (editorField.kind !== "heading" || editorField.text.trim().length > 0)
+                        visible: shown
+                        width: shown ? (fullRow ? contentFlow.width : Math.min(contentFlow.width, paired && editorField.labelAbove ? Math.max(labelWidth, editorWidth) : labelWidth + (paired ? 6 : 0) + editorWidth)) : 0
+                        height: shown ? implicitHeight : 0
                         implicitHeight: childrenRect.height
-                        FontMetrics { id: disclosureMetrics; font.family: Theme.fontFamily; font.pixelSize: Theme.bodySize; font.bold: true }
-                        FontMetrics { id: groupMetrics; font.family: Theme.fontFamily; font.pixelSize: Theme.bodySize }
-                        FontMetrics {
-                            id: labelMetrics
-                            font.family: Theme.fontFamily
-                            font.pixelSize: Theme.bodySize
-                            font.bold: fieldGroup.paired ? fieldGroup.fields[0].strong : fieldGroup.editorField.strong || fieldGroup.editorField.kind === "heading"
+                        // A group contains one editor, optionally preceded by a
+                        // label. Avoid creating a Repeater and a validation column
+                        // for every caption, including those on numeric fields.
+                        Loader {
+                            id: caption
+                            active: fieldGroup.paired
+                            visible: active && field.visible
+                            width: active && field.visible ? fieldGroup.allocatedLabelWidth : 0
+                            property var field: fieldGroup.labelField
+                            property bool pairedLabel: true
+                            property bool stackedLabel: fieldGroup.stacked
+                            sourceComponent: labelEditor
                         }
-                        Repeater {
-                            id: fieldRepeater
-                            model: fieldGroup.fields
-                            delegate: Column {
-                                id: fieldHost
-                                required property int index
-                                required property var modelData
-                                readonly property var field: modelData
-                                visible: field.visible
-                                x: fieldGroup.paired && index > 0 && !fieldGroup.stacked ? fieldGroup.allocatedLabelWidth + 6 : 0
-                                y: fieldGroup.paired && index > 0 && fieldGroup.stacked ? fieldRepeater.itemAt(0).height + 3 : 0
-                                width: visible ? (fieldGroup.paired && !fieldGroup.stacked ? (index === 0 ? fieldGroup.allocatedLabelWidth : Math.max(0, fieldGroup.width - fieldGroup.allocatedLabelWidth - 6)) : fieldGroup.width) : 0
-                                height: visible ? implicitHeight : 0
-                                spacing: 3
-                                Loader {
-                                    width: parent.width
-                                    sourceComponent: fieldHost.field.kind === "number" ? numberEditor :
-                                                     fieldHost.field.kind === "text" ? textEditor :
-                                                     fieldHost.field.kind === "choice" ? choiceEditor :
-                                                     (fieldHost.field.kind === "check" || fieldHost.field.kind === "groupcheck") ? checkEditor :
-                                                     fieldHost.field.kind === "disclosure" ? disclosureEditor :
-                                                     fieldHost.field.kind === "button" ? buttonEditor :
-                                                     fieldHost.field.kind === "menu" ? menuEditor :
-                                                     fieldHost.field.kind === "log" ? logEditor :
-                                                     fieldHost.field.kind === "progress" ? progressEditor :
-                                                     fieldHost.field.kind === "divider" ? divider : labelEditor
-                                    property var field: fieldHost.field
-                                    property bool pairedLabel: fieldGroup.paired && fieldHost.index === 0
-                                    property bool stackedLabel: pairedLabel && fieldGroup.stacked
-                                }
-                                AppLabel {
+                        Column {
+                            id: fieldHost
+                            readonly property var field: fieldGroup.editorField
+                            visible: field.visible
+                            x: fieldGroup.paired && !fieldGroup.stacked ? fieldGroup.allocatedLabelWidth + 6 : 0
+                            y: fieldGroup.stacked ? (caption.field.visible ? caption.height : 0) + 3 : 0
+                            width: field.visible ? Math.max(0, fieldGroup.width - x) : 0
+                            height: field.visible ? implicitHeight : 0
+                            spacing: 3
+                            Loader {
+                                width: parent.width
+                                sourceComponent: fieldHost.field.kind === "number" ? numberEditor :
+                                                 fieldHost.field.kind === "text" ? textEditor :
+                                                 fieldHost.field.kind === "choice" ? choiceEditor :
+                                                 (fieldHost.field.kind === "check" || fieldHost.field.kind === "groupcheck") ? checkEditor :
+                                                 fieldHost.field.kind === "disclosure" ? disclosureEditor :
+                                                 fieldHost.field.kind === "button" ? buttonEditor :
+                                                 fieldHost.field.kind === "menu" ? menuEditor :
+                                                 fieldHost.field.kind === "log" ? logEditor :
+                                                 fieldHost.field.kind === "progress" ? progressEditor :
+                                                 fieldHost.field.kind === "divider" ? divider : labelEditor
+                                property var field: fieldHost.field
+                                property bool pairedLabel: false
+                                property bool stackedLabel: false
+                            }
+                            Loader {
+                                property bool loaded: false
+                                active: visible || loaded
+                                visible: fieldHost.field.error.length > 0
+                                width: parent.width
+                                onLoaded: loaded = true
+                                sourceComponent: AppLabel {
                                     objectName: "parameterError_" + fieldHost.field.fieldId
-                                    visible: fieldHost.field.error.length > 0
-                                    width: parent.width
                                     text: fieldHost.field.error
                                     color: Theme.danger
                                     wrapMode: Text.Wrap
@@ -332,7 +342,7 @@ AppPane {
                 id: stepper
                 x: number.width - width
                 visible: !number.field.readOnly
-                width: visible ? 22 : 0
+                width: number.field.readOnly ? 0 : 22
                 AppButton { text: "+"; width: 22; implicitHeight: input.height / 2; padding: 0; enabled: number.field.enabled && !number.field.readOnly; Accessible.name: "Increase " + number.field.fieldId; onClicked: number.field.stepBy(1) }
                 AppButton { text: "−"; width: 22; implicitHeight: input.height / 2; padding: 0; enabled: number.field.enabled && !number.field.readOnly; Accessible.name: "Decrease " + number.field.fieldId; onClicked: number.field.stepBy(-1) }
             }

@@ -81,6 +81,32 @@ class HistorySampleSelectionTests(unittest.TestCase):
         self.assertEqual(host._history_page, 0)
         self.assertEqual(host._history_list.count(), 1)
 
+    def test_closed_history_follows_tab_and_sample_without_submitting_queries(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QTabWidget
+
+        host = self.host
+        host._tabs = QTabWidget(host)
+        host._bfp = SimpleNamespace(_tabs=QTabWidget(host))
+        with patch("ui.main_window.ExperimentHistory", return_value=self.history):
+            host._initialize_history_ui()
+        self.assertFalse(hasattr(host, "_history_task_runner"))
+        host._history_type.setCurrentText("motion_sweep")
+        host._sample_id_binder.value = "BO146"
+        host._history_type.setCurrentText("dual_gate_sweep")
+        self.assertFalse(hasattr(host, "_history_task_runner"))
+        host._show_run_history()
+        self.wait_for_history()
+        self.assertEqual(host._history_list.count(), 1)
+        host._run_history_dialog.reject()
+        with patch.object(host._history_task_runner, "submit") as submit:
+            host._history_type.setCurrentText("motion_sweep")
+            submit.assert_not_called()
+        host._show_run_history()
+        self.wait_for_history()
+        self.assertEqual(host._history_list.count(), 0)
+        host._run_history_dialog.reject()
+
     def test_settings_loader_transfers_only_supported_values_and_keeps_skipped_names(self):
         from PySide6.QtCore import Qt
         from PySide6.QtWidgets import QListWidgetItem

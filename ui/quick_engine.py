@@ -4,7 +4,7 @@ Each view receives its own models through initial properties, never through
 engine-global context properties. Closing a view releases its scene, while
 compiled components and imports remain reusable by the other workspaces.
 """
-from PySide6.QtCore import QEvent, QObject, QTimer, Qt
+from PySide6.QtCore import QEvent, QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QPalette
 from PySide6.QtQml import QQmlEngine
 from PySide6.QtQuickWidgets import QQuickWidget
@@ -23,6 +23,31 @@ def quick_engine():
     return engine
 
 
+class _HostEvents(QObject):
+    """Filter each host once, even when hundreds of editors share an ancestor."""
+    changed = Signal()
+    _events = frozenset((QEvent.Type.ParentChange, QEvent.Type.PaletteChange,
+                         QEvent.Type.ApplicationPaletteChange, QEvent.Type.StyleChange,
+                         QEvent.Type.DynamicPropertyChange))
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        # Each editor gets its own Show. Ancestor Show signals would restart
+        # all descendant timers for every level of a newly visible workspace.
+        if kind in self._events or (kind == QEvent.Type.Show and isinstance(watched, QQuickWidget)):
+            self.changed.emit()
+        return False
+
+
+def _host_events(widget):
+    events = getattr(widget, "_spectral_host_events", None)
+    if events is None:
+        events = _HostEvents(widget)
+        widget._spectral_host_events = events
+        widget.installEventFilter(events)
+    return events
+
+
 class _HostBackground(QObject):
     """Keep embedded editors opaque while matching their native work surface.
 
@@ -37,7 +62,7 @@ class _HostBackground(QObject):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self.sync)
-        view.installEventFilter(self)
+        _host_events(view).changed.connect(self._timer.start)
         self.sync()
 
     def sync(self):
@@ -48,11 +73,13 @@ class _HostBackground(QObject):
             parent = parent.parentWidget()
         ancestors = tuple(ancestors)
         if ancestors != self._ancestors:
+            # Qt disconnects the receiver when the view's timer is destroyed.
             for ancestor in self._ancestors:
-                if isValid(ancestor):
-                    ancestor.removeEventFilter(self)
+                if isValid(ancestor) and ancestor not in ancestors:
+                    _host_events(ancestor).changed.disconnect(self._timer.start)
             for ancestor in ancestors:
-                ancestor.installEventFilter(self)
+                if ancestor not in self._ancestors:
+                    _host_events(ancestor).changed.connect(self._timer.start)
             self._ancestors = ancestors
 
         color = QApplication.instance().palette().color(QPalette.ColorRole.Window)
@@ -77,15 +104,6 @@ class _HostBackground(QObject):
         color.setAlpha(255)
         if self.view.quickWindow().color() != color:
             self.view.setClearColor(color)
-
-    def eventFilter(self, watched, event):
-        if event.type() in (QEvent.Type.ParentChange, QEvent.Type.PaletteChange,
-                            QEvent.Type.ApplicationPaletteChange, QEvent.Type.StyleChange,
-                            QEvent.Type.DynamicPropertyChange, QEvent.Type.Show):
-            # Palette/style repolishing and reparenting finish before sampling
-            # the host. Coalesce theme changes instead of polling each view.
-            self._timer.start(0)
-        return False
 
 
 class QuickSurface(QQuickWidget):

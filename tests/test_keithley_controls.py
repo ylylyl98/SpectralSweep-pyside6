@@ -254,6 +254,10 @@ class KeithleyControlTests(unittest.TestCase):
         self.assertEqual(label.property("spectralTone"), "info")
         self.assertTrue(current.text().endswith("(at limit)"))
         self.assertEqual(current.property("spectralTone"), "danger")
+        with patch.object(current, "setText", wraps=current.setText) as set_text:
+            ctrl.readings_ready.emit({"Vbg_meas": 1.0, "Ibg": 0.96e-6, "Vbg_output": True})
+            set_text.assert_called_once_with("Current: 960 nA (at limit)")
+        self.assertIn("current-limited", current.toolTip())
         ctrl.readings_ready.emit({"Vbg_meas": 1.0, "Ibg": 0.5e-6, "Vbg_output": False})
         self.assertEqual(label.text(), "Output OFF")
         self.assertNotIn("limit", current.text())

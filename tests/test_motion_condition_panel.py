@@ -5,6 +5,8 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
+from PySide6.QtTest import QSignalSpy
+from utils.motion_conditions import sequence_preview
 from PySide6.QtWidgets import QApplication, QDialog
 
 from ui.power_sweep_panel import PowerSweepPanel
@@ -54,6 +56,108 @@ class MotionConditionPanelTests(unittest.TestCase):
             editor.repeats.setValue(501)
             self.assertIn("Expanded sequence exceeds 100000 entries", panel._condition_preview_lbl.text())
 
+    def test_position_edits_reuse_rotation_count_until_the_plan_changes(self):
+        panel = self.panel()
+        self._conditions(panel)
+        editor = panel._condition_editor
+        editor.rot1_plan.setText("(1, 100, 1)")
+        with patch.object(editor, "rotation_plans", wraps=editor.rotation_plans) as parse:
+            panel._pos_input.setText("[1, 2, 3]")
+            panel._update_position_preview()
+            self.assertIn("200 sweeps × 3 points = 600 spectra", panel._condition_preview_lbl.text())
+            parse.assert_not_called()
+            editor.set_inner_sweep_axis("rot1")
+            parse.assert_called_once_with()
+            self.assertIn("2 sweeps × 3 points = 6 spectra", panel._condition_preview_lbl.text())
+
+    def test_axis_typing_batches_refresh_and_preview_reads_latest_values(self):
+        panel = self.panel()
+        self._conditions(panel)
+        changes = QSignalSpy(panel.position_preview_changed)
+        for edit in panel._axis_value_edits.values():
+            edit.setText("[1, 2]")
+            edit.setText("[1, 2, 3]")
+        self.assertEqual(changes.count(), 0)
+        self.assertTrue(panel._parse_timer.isActive())
+        *_, rows = panel._planned_condition_sequence()
+        self.assertFalse(panel._parse_timer.isActive())
+        self.assertEqual(changes.count(), 1)
+        self.assertEqual(rows[0]["point_count"], 3)
+        panel._pos_input.setText("bad")
+        self.assertTrue(changes.wait(1500))
+        self.assertEqual(changes.count(), 2)
+        self.assertEqual(panel._positions.size, 0)
+
+    def test_summary_reuses_validation_and_rechecks_edited_and_disabled_rows(self):
+        panel = self.panel()
+        self._conditions(panel)
+        editor = panel._condition_editor
+        with patch.object(editor, "_read_row", wraps=editor._read_row) as read:
+            editor.repeats.setValue(3)
+            editor.rot1_plan.setText("[1, 2]")
+            panel._update_position_preview()
+            read.assert_not_called()
+            editor.table.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
+            read.assert_called_once_with(1)
+            self.assertIn("6 sweeps", panel._condition_preview_lbl.text())
+            editor.table.item(1, 4).setText("invalid")
+            self.assertIn("Condition row 2", panel._condition_preview_lbl.text())
+            editor.table.item(1, 4).setText("2")
+            self.assertIn("6 sweeps", panel._condition_preview_lbl.text())
+            self.assertTrue(all(call.args == (1,) for call in read.call_args_list))
+        with patch.object(editor, "conditions", wraps=editor.conditions) as validate:
+            panel._planned_condition_sequence()
+            validate.assert_called_once_with()
+
+    def test_summary_tracks_blocked_swaps_undo_and_voltage_limit(self):
+        panel = self.panel()
+        self._conditions(panel)
+        editor = panel._condition_editor
+        editor.table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+        editor.table.selectRow(0)
+        editor.reorder(1)
+        editor.table.item(1, 0).setCheckState(Qt.CheckState.Checked)
+        self.assertEqual(editor.preview_condition_count(), 2)
+        editor.undo_add()
+        self.assertEqual(editor.preview_condition_count(), 1)
+        with patch.object(editor, "_configured_voltage_limit", 1.5):
+            with self.assertRaisesRegex(ValueError, "compliance"):
+                editor.preview_condition_count()
+        self.assertEqual(editor.preview_condition_count(), len(editor.conditions()))
+
+    def test_run_formats_only_visible_rows_and_keeps_all_worker_entries(self):
+        panel = self.panel()
+        self._conditions(panel)
+        panel._condition_editor.rot1_plan.setText("[2, 4]")
+        panel._condition_editor.repeats.setValue(10)
+        panel._apply_gates_chk.setChecked(True)
+        panel._devid_edit.setText("sample")
+        panel._pos_input.setText("[3, 4, 5]")
+        with (patch.object(panel, "_validate", return_value=True),
+              patch.object(panel, "_start_sweep") as start,
+              patch("ui.power_sweep_panel.QMessageBox.critical") as error,
+              patch("ui.power_sweep_panel.sequence_preview", wraps=sequence_preview) as preview):
+            panel._on_run()
+            error.assert_not_called()
+            self.assertEqual(len(preview.call_args.args[0]), 24)
+            self.assertIn("16 more", panel._condition_preview_lbl.text())
+            params = start.call_args.args[0]
+            self.assertEqual(params["positions"].tolist(), [3., 4., 5.])
+            sequence = params["condition_sequence"]
+            self.assertEqual(len(sequence), 40)
+            panel._custom_condition_sequence = [sequence[-1], sequence[2]]
+            with patch("ui.power_sweep_panel.expand_sequence") as expand:
+                panel._on_run()
+                expand.assert_not_called()
+                self.assertEqual(start.call_args.args[0]["condition_sequence"], [sequence[-1], sequence[2]])
+            for invalid in ({"condition_index": 2}, {"repeat": "invalid"}, {"rot1_index": 2}):
+                panel._custom_condition_sequence = sequence[:24] + [dict(sequence[-1], **invalid)]
+                start.reset_mock()
+                error.reset_mock()
+                panel._on_run()
+                start.assert_not_called()
+                error.assert_called_once()
+
     def test_inner_axis_excludes_outer_plan_and_restores_it_on_switch(self):
         panel = self.panel()
         self._conditions(panel)
@@ -89,12 +193,12 @@ class MotionConditionPanelTests(unittest.TestCase):
             def deleteLater(self):
                 pass
 
-            def result_rows(self):
+            def result_indices(self):
                 # Choose only the second planned source on the first open;
                 # subsequent opens return the dialog's checked rows.
                 if len(captured["calls"]) == 1:
-                    return [self.rows[1]]
-                return [row for row in self.rows if row.get("enabled", True)]
+                    return [self.rows[1]["_source_index"]]
+                return [row["_source_index"] for row in self.rows if row.get("enabled", True)]
 
         with patch("ui.power_sweep_panel.MotionSequencePreviewDialog", FakeDialog):
             panel._show_condition_preview()

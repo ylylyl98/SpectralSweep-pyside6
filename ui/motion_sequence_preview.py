@@ -108,7 +108,7 @@ class MotionSequencePreviewDialog(QDialog):
         self._down_button.clicked.connect(lambda: self.move_selected(1))
         self._select_all_button.clicked.connect(self.select_all)
         self._reset_button.clicked.connect(self.reset_all)
-        self._apply_button.clicked.connect(self.apply_selection)
+        self._apply_button.clicked.connect(self._accept_selection)
         self._cancel_button.clicked.connect(self.reject)
 
     def _update_summary(self) -> None:
@@ -156,7 +156,7 @@ class MotionSequencePreviewDialog(QDialog):
     move_up = lambda self: self.move_selected(-1)
     move_down = lambda self: self.move_selected(1)
 
-    def apply_selection(self) -> list[dict[str, Any]] | None:
+    def _accept_selection(self):
         rows = self.selected_rows()
         if not rows:
             self._status.setText("Select at least one sequence entry before applying.")
@@ -165,7 +165,10 @@ class MotionSequencePreviewDialog(QDialog):
         self._selected_source_indices = [row["_source_index"] for row in rows]
         self.selectionApplied.emit()
         self.accept()
-        return copy.deepcopy(rows)
+        return rows
+
+    def apply_selection(self) -> list[dict[str, Any]] | None:
+        return copy.deepcopy(self._accept_selection())
 
     def result_rows(self) -> list[dict[str, Any]]:
         return copy.deepcopy(self._selected_result) if self._selected_result is not None else self.selected_rows()
