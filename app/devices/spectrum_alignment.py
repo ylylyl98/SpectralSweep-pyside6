@@ -46,6 +46,8 @@ def align_wavelengths_to_intensities(
 def align_wavelengths_to_image(
     wavelengths: Any,
     image: Any,
+    *,
+    sensor_shape: tuple[int, int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return a ``(y, wavelength)`` image with one label per column.
 
@@ -53,10 +55,23 @@ def align_wavelengths_to_image(
     driver paths expose the transpose.  Calibration arrays may also contain
     unused trailing detector columns.  Select the image dimension closest to
     (without exceeding) the calibration width, transpose when needed, and
-    trim only the surplus calibration tail.
+    trim only the surplus calibration tail. When the detector dimensions are
+    verified, use those dimensions even if the SDK only returned a flat buffer.
     """
     wl = np.asarray(wavelengths, dtype=float).ravel()
     frame = np.asarray(image, dtype=float)
+
+    if sensor_shape is not None:
+        height, width = sensor_shape
+        if frame.ndim == 1 and frame.size == height * width:
+            frame = frame.reshape(height, width)
+        elif frame.shape != sensor_shape and frame.shape == (width, height):
+            frame = frame.T
+        if frame.shape != sensor_shape or min(height, width) < 1:
+            raise ValueError(f"Full-sensor frame shape {frame.shape} differs from the verified {sensor_shape}.")
+        if wl.size < width or not np.isfinite(wl[:width]).all():
+            raise ValueError(f"Full-sensor frame requires {width} finite wavelength labels, received {wl.size}.")
+        return wl[:width], frame
 
     if frame.ndim != 2 or 0 in frame.shape:
         raise ValueError(

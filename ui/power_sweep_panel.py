@@ -21,6 +21,7 @@ from ui.style_roles import set_style_role
 
 import ast
 import csv
+import hashlib
 import json
 import math
 import os
@@ -32,7 +33,7 @@ from pathlib import Path
 from typing import Mapping, Optional
 
 import numpy as np
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot, QLockFile
+from PySide6.QtCore import QObject, QRectF, QThread, QTimer, Qt, Signal, Slot, QLockFile
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QGridLayout, QGroupBox,
     QLabel, QPushButton, QLineEdit, QDoubleSpinBox, QSpinBox,
@@ -48,12 +49,14 @@ import pyqtgraph as pg
 from ui.plot_factory import create_plot, create_image_view
 from utils.config import cfg
 from app.lightfield_metadata import bind_lightfield_metadata, set_lightfield_context
+from app.devices.lightfield_sensor import verify_sensor_readout
 from copy import deepcopy
 from ui.sensor_readout_preflight import ensure_sensor_readout
 from utils.spectral_axis import spectrum_column_headers, validate_pixel_spectrum
+from utils.bfp_io import sensor_frame_csv
 from app.devices.winusb_ingaas import LocalWinUSBScanCancelled
 from app.experiment_metadata import ExperimentMetadataService, instrument_inventory
-from app.motion_sweep_resume import InterruptedMotionSweep
+from app.motion_sweep_resume import InterruptedMotionSweep, motion_sweep_uses_full_sensor
 from app.paired_spectra import PAIRED_STATION_ID, validate_pair_recipes
 from app.paired_spectrum_files import PairedSpectrumFiles
 from app.power_reading import power_correction_factor, power_reading_lock, read_power
@@ -379,6 +382,9 @@ class _PowerSweepWorker(QObject):
         self._local_winusb = (not params.get("station_pair_backend")
                              and bool(getattr(lf6_ctrl, "local_winusb_active", False)))
         self._axis_unit = "nm"
+        self._full_sensor = motion_sweep_uses_full_sensor(params)
+        self._frame_shape = None
+        self._sequence_frame_path = None
         self._file_axis_units: dict[Path, str] = {}
         self._smu = smu_ctrl
         self._experiment_run = experiment_run
@@ -427,6 +433,22 @@ class _PowerSweepWorker(QObject):
                 axis = np.asarray(setup.get_wavelength_calibration(), dtype=float).ravel()
             except Exception:
                 pass
+        if self._full_sensor:
+            read = getattr(setup, "read_sensor_snapshot", None)
+            if not callable(read):
+                raise RuntimeError("Could not verify the LightField Full Sensor ROI.")
+            snapshot = verify_sensor_readout(read(), {"mode": "full_sensor"})
+            region = snapshot["regions"][0]
+            shape = (region["height"], region["width"])
+            if self._frame_shape is not None and shape != self._frame_shape:
+                raise RuntimeError("LightField Full Sensor dimensions changed between sweep conditions.")
+            self._frame_shape = shape
+            if axis.size < region["width"]:
+                raise RuntimeError(
+                    f"LightField calibration contains {axis.size} wavelengths for a "
+                    f"{region['width']}-column Full Sensor ROI."
+                )
+            axis = axis[:region["width"]]
         if axis.size <= 2 or np.any(~np.isfinite(axis)):
             raise RuntimeError(f"Could not obtain the {self._axis_unit} spectral axis. Aborting.")
         return axis
@@ -438,7 +460,48 @@ class _PowerSweepWorker(QObject):
             raise _StopRequested() from exc
         if self._axis_unit == "pixel":
             validate_pixel_spectrum(expected_axis, axis, counts)
+        if self._full_sensor:
+            axis = np.asarray(axis, dtype=float)
+            counts = np.asarray(counts, dtype=float)
+            if counts.shape != self._frame_shape or not np.all(np.isfinite(counts)):
+                raise RuntimeError(
+                    f"LightField Full Sensor acquisition returned invalid data of shape "
+                    f"{counts.shape}. Expected {self._frame_shape}."
+                )
+            if axis.shape != expected_axis.shape or not np.all(np.isfinite(axis)):
+                raise RuntimeError("LightField Full Sensor returned an invalid wavelength axis.")
         return axis, counts
+
+    def _write_sensor_frame(self, stream, point, axis, frame, columns, values, *, entry=None):
+        """Append one numeric block. Keep motion and instrument fields in metadata."""
+        scalars = dict(zip(columns, values, strict=True))
+        power, source = NAN, "unavailable"
+        for key, name in (("Power_uW", "measured"), ("Target_power_uW", "target")):
+            value = scalars.get(key)
+            if value is not None and math.isfinite(float(value)):
+                power, source = float(value), name
+                break
+        block = sensor_frame_csv(axis, frame, corner=power)
+        stream.write(block)
+        stream.flush()
+        record = {
+            "point_number": point, "first_csv_row": (point - 1) * (frame.shape[0] + 1) + 1,
+            "power_uW": power if math.isfinite(power) else None, "power_source": source,
+            "byte_count": len(block), "sha256": hashlib.sha256(block.encode("ascii")).hexdigest(),
+            "scalars": {key: (value if value is None or isinstance(value, str) else
+                              float(value) if math.isfinite(value) else None)
+                        for key, value in scalars.items()},
+        }
+        if entry is not None:
+            # The numeric block is committed even if the secondary journal
+            # fails. Resume must never recapture this point or drop its data.
+            entry.update(frame=record, status="complete")
+        if self._experiment_run is not None:
+            event = self._experiment_run.record_processing(
+                {"mode": "full_sensor", "shape": list(frame.shape), **record},
+                output={"file": Path(stream.name).name, "point_number": point})
+            if event is None:
+                raise RuntimeError(f"Full Sensor point {point} was saved but its metadata could not be recorded.")
 
     def _capture_paired_point(self, params):
         try:
@@ -534,7 +597,7 @@ class _PowerSweepWorker(QObject):
         if pm is None:
             self.log.emit(
                 f"[{_ts()}] NOTICE: PM100D is not connected. "
-                "The sweep will continue without saving optical power values."
+                "Measured power will be unavailable. Full Sensor frames use target power when available."
             )
         else:
             try:
@@ -586,26 +649,32 @@ class _PowerSweepWorker(QObject):
         # ── create output file ───────────────────────────────────────────────
         out_path = Path(p["out_path"])
         out_path.mkdir(parents=True, exist_ok=True)
-        fp = out_path / f"{p['base_name']}.csv"
-        k = 2
-        while fp.exists():
-            fp = out_path / f"{p['base_name']}_{k:03d}.csv"
-            k += 1
+        shared = self._full_sensor and p.get("condition_metadata")
+        fp = self._sequence_frame_path if shared else None
+        append = fp is not None
+        if not append:
+            fp = out_path / f"{p['base_name']}.csv"
+            k = 2
+            while fp.exists():
+                fp = out_path / f"{p['base_name']}_{k:03d}.csv"
+                k += 1
+            if shared:
+                self._sequence_frame_path = fp
         self._last_output_path = fp
         pair_writer = PairedSpectrumFiles(fp.parent, fp.stem, paired_backend) if paired_backend else None
         self._last_pair_manifest = pair_writer.manifest_path if pair_writer is not None else None
 
         cols = _scalar_column_names(
             smu_ok,
-            pm_available=pm_ok,
+            pm_available=pm_ok or self._full_sensor,
             motion_column=motion_spec["column"],
-            target_power=bool(p.get("target_powers")) and pm_ok,
+            target_power=bool(p.get("target_powers")) and (pm_ok or self._full_sensor),
             condition_metadata=bool(p.get("condition_metadata")),
         )
-        wl_headers = spectrum_column_headers(wls, self._axis_unit)
-
-        with open(fp, "w", newline="", encoding="utf-8") as fh:
-            csv.writer(fh).writerow(cols + wl_headers)
+        if not append:
+            with open(fp, "x", newline="", encoding="utf-8") as fh:
+                if not self._full_sensor:
+                    csv.writer(fh).writerow(cols + spectrum_column_headers(wls, self._axis_unit))
         if not paired_backend:
             self._file_axis_units[fp] = self._axis_unit
             self.spectral_axis.emit(self._axis_unit)
@@ -700,7 +769,9 @@ class _PowerSweepWorker(QObject):
                                 paired_records = self._capture_paired_point(p)
                             else:
                                 set_lightfield_context(
-                                    self._lf6, output_file=fp, point_index=done, position=float(pos),
+                                    self._lf6, output_file=fp,
+                                    point_index=self._progress_offset + done if self._full_sensor else done,
+                                    position=float(pos),
                                     condition_id=p.get("condition_id"), sequence=p.get("sequence"),
                                     repeat=p.get("repeat"), rotation_requested=p.get("rotation_requested"),
                                     rotation_actual=row_rotation_actual,
@@ -711,7 +782,8 @@ class _PowerSweepWorker(QObject):
                                     Vbg_observed=row_gate_observed.get("Vbg_observed", p.get("Vbg_observed")),
                                     Vbias_observed=row_gate_observed.get("Vbias_observed", p.get("Vbias_observed")))
                                 wl, y = self._acquire_single(spec, wls)
-                                self.spectrum.emit(wl, y)
+                                if not self._full_sensor:
+                                    self.spectrum.emit(wl, y)
                         except _StopRequested:
                             raise
                         except Exception as exc:
@@ -719,14 +791,14 @@ class _PowerSweepWorker(QObject):
                                 f"[{_ts()}]   acquire error: {exc}"
                             )
                             y = np.full(nwls, NAN, dtype=float)
-                            if self._local_winusb or p.get("strict_sequence") or pair_writer is not None:
+                            if self._full_sensor or self._local_winusb or p.get("strict_sequence") or pair_writer is not None:
                                 raise RuntimeError(f"Spectrometer acquisition failed: {exc}") from exc
                     else:
                         y = np.full(nwls, NAN, dtype=float)
-                        if p.get("strict_sequence"):
+                        if self._full_sensor or p.get("strict_sequence"):
                             raise RuntimeError(f"{motion_label} move failed; acquisition skipped")
 
-                    if pair_writer is None and p.get("strict_sequence") and (
+                    if pair_writer is None and not self._full_sensor and p.get("strict_sequence") and (
                         np.asarray(y).size != nwls or np.any(~np.isfinite(np.asarray(y, dtype=float)))
                     ):
                         raise RuntimeError("LF6 acquisition returned invalid spectral data")
@@ -738,7 +810,7 @@ class _PowerSweepWorker(QObject):
                                        if move_ok else p.get("rot2_actual", NAN))
                     scalar_vals = _read_scalar_row(
                         iv, power_uw, pos, arrived, smu_ok,
-                        pm_available=pm_ok,
+                        pm_available=pm_ok or self._full_sensor,
                         raw_power_uw=raw_power_uw,
                         correction_factor=p["power_correction_factor"],
                         target_power_uw=(
@@ -746,7 +818,7 @@ class _PowerSweepWorker(QObject):
                             if p.get("target_powers") and done <= len(p["target_powers"])
                             else NAN
                         ),
-                        target_power_enabled=bool(p.get("target_powers")) and pm_ok,
+                        target_power_enabled=bool(p.get("target_powers")) and (pm_ok or self._full_sensor),
                         Vbg_set=p.get("Vbg_target", NAN),
                         Vtg_set=p.get("Vtg_target", NAN),
                         Vbias_set=p.get("Vbias_target", NAN),
@@ -761,11 +833,15 @@ class _PowerSweepWorker(QObject):
                             p.get("rot2_requested", NAN), row_rot2_actual,
                             p.get("sequence", ""), p.get("repeat", ""),
                         ])
-                    row = [_csv_cell(v) for v in scalar_vals]
-                    if pair_writer is None:
-                        row.extend(_csv_cell(float(v)) for v in y)
-                    writer.writerow(row)
-                    fh.flush()
+                    if self._full_sensor:
+                        self._write_sensor_frame(fh, self._progress_offset + done, wl, y, cols, scalar_vals)
+                        self.spectrum.emit(wl, y)
+                    else:
+                        row = [_csv_cell(v) for v in scalar_vals]
+                        if pair_writer is None:
+                            row.extend(_csv_cell(float(v)) for v in y)
+                        writer.writerow(row)
+                        fh.flush()
                     if paired_records is not None:
                         self._save_paired_point(pair_writer, done, paired_records, cols, scalar_vals)
 
@@ -949,7 +1025,11 @@ class _PowerSweepWorker(QObject):
             if plan["axes"][axis]["mode"] != MOTION_NOT_USED:
                 axis_columns.extend([f"{axis}_requested", f"{axis}_actual"])
         pm_available = self._pm is not None and bool(getattr(self._pm, "is_connected", False))
-        headers = (["Target_power_uW"] if pm_available and p.get("target_powers") else [])
+        include_targets = bool(p.get("target_powers")) and (pm_available or self._full_sensor)
+        power_by_position = {}
+        if self._full_sensor and include_targets:
+            power_by_position = {float(pos): value for pos, value in zip(p["positions"], p["target_powers"], strict=True)}
+        headers = (["Target_power_uW"] if include_targets else [])
         headers += (["Power_uW", "Power_raw_uW", "Power_correction_factor"] if pm_available else [])
         headers += axis_columns
         if iv is not None: headers += _SMU_COLUMNS
@@ -957,11 +1037,12 @@ class _PowerSweepWorker(QObject):
                     "condition_vtg", "condition_vbg", "condition_vbias", "sequence", "repeat"]
         bias2_active = any(c.get("bias2_mode", "off") != "off" for c in conditions)
         if bias2_active: headers += ["Vbias2_mode", "Vbias2_target", "Vbias2_meas", "Ibias2_A"]
-        headers += spectrum_column_headers(wls, self._axis_unit)
+        if not self._full_sensor:
+            headers += spectrum_column_headers(wls, self._axis_unit)
         manifest_path = resume.manifest_path if resume else fp.with_name(f"{fp.stem}_manifest.json")
         first_point = 1
         if resume:
-            resume.verify_output(plan, headers)
+            resume.verify_output(plan, headers, frame_shape=self._frame_shape)
             manifest = resume.manifest
             first_point += resume.completed
             manifest.update(status="running", acquisition_status="running", cleanup_status="pending")
@@ -977,6 +1058,10 @@ class _PowerSweepWorker(QObject):
                 manifest["paired_spectra"] = pair_writer.manifest_path.name
             else:
                 manifest["axis_unit"] = self._axis_unit
+                if self._full_sensor:
+                    manifest["frame_shape"] = list(self._frame_shape)
+                    manifest["frame_columns"] = headers
+                    manifest["frame_corner"] = "measured_power_uW_or_target_uW"
             for entry in plan["entries"]:
                 manifest["entries"].append({"sequence": entry["sequence"], "condition_index": entry["condition_index"] + 1,
                                             "repeat": entry["repeat"], "targets": entry["targets"], "status": "not_started"})
@@ -1012,7 +1097,7 @@ class _PowerSweepWorker(QObject):
         try:
             with open(fp, "a" if resume else "x", newline="", encoding="utf-8") as fh:
                 writer = csv.writer(fh)
-                if not resume:
+                if not resume and not self._full_sensor:
                     writer.writerow(headers)
                 if not paired_backend:
                     self._file_axis_units[fp] = self._axis_unit
@@ -1098,16 +1183,19 @@ class _PowerSweepWorker(QObject):
                                                position=float(context_position), condition_id=cond_id,
                                                sequence=number, repeat=entry["repeat"])
                         wl, y = self._acquire_single(spec_lf6, wls)
-                        y = np.asarray(y, dtype=float)
-                        if y.size != wls.size or np.any(~np.isfinite(y)):
-                            raise RuntimeError("LF6 acquisition returned invalid spectral data")
-                        spectral_cells = [_csv_cell(value) for value in y]
+                        if not self._full_sensor:
+                            y = np.asarray(y, dtype=float)
+                            if y.shape != wls.shape or np.any(~np.isfinite(y)):
+                                raise RuntimeError("LF6 acquisition returned invalid spectral data")
+                            spectral_cells = [_csv_cell(value) for value in y]
                     vals = []
-                    if pm_available and p.get("target_powers"):
+                    if include_targets and self._full_sensor:
+                        vals.append(power_by_position.get(requested.get("stage"), NAN))
+                    elif include_targets:
                         target_powers = p["target_powers"]
                         stage_target = requested.get("stage")
                         try:
-                            positions = list(p.get("positions") or [])
+                            positions = list(p.get("positions", ()))
                             power_index = min(range(len(positions)), key=lambda i: abs(float(positions[i]) - float(stage_target))) if stage_target is not None and positions else number - 1
                         except Exception:
                             power_index = number - 1
@@ -1130,8 +1218,11 @@ class _PowerSweepWorker(QObject):
                         vals += [condition.get("bias2_mode", "off"), resolve_bias2(condition, gate[2]), observed_gate.get("Vbias2_observed", NAN), current2]
                     if pair_writer is not None:
                         paired_records = self._capture_paired_point(p)
-                    writer.writerow([_csv_cell(v) for v in vals] + spectral_cells)
-                    fh.flush()
+                    if self._full_sensor:
+                        self._write_sensor_frame(fh, number, wl, y, headers, vals, entry=row_manifest)
+                    else:
+                        writer.writerow([_csv_cell(v) for v in vals] + spectral_cells)
+                        fh.flush()
                     if pair_writer is not None:
                         row_manifest["pair_point_id"] = str(number)
                         paths = self._save_paired_point(pair_writer, number, paired_records, headers, vals)
@@ -1168,6 +1259,10 @@ class _PowerSweepWorker(QObject):
         sequence = list(p.get("condition_sequence", ()))
         conditions = list(p.get("conditions", ()))
         self._sequence_preflight(p, sequence, conditions)
+        if self._full_sensor:
+            self._sequence_frame_path = None
+            self._configure_spectrometer(p)
+            self._spectral_axis(self._lf6.adapter, self._lf6.setup)
         axes = self._sequence_rotation_axes(p)
         values = self._sequence_rotation_values(p, axes)
         out_path = Path(p["out_path"])
@@ -1222,6 +1317,8 @@ class _PowerSweepWorker(QObject):
                         float(cond.get("vbias_v", 0.0)))
                 requested = {axis: self._requested_rotation(item, axis, axes, values) for axis in axes}
                 entry["status"] = "running"
+                if self._full_sensor:
+                    entry["first_point"] = self._progress_offset + 1
                 self._atomic_manifest_write(manifest_path, manifest)
                 try:
                     order = str(p.get("sequence_order", p.get("order", "gate-first"))).lower()
@@ -1264,7 +1361,8 @@ class _PowerSweepWorker(QObject):
                             token = "keep" if requested[axis] is None else format_compact_number(requested[axis], keep_sign=True)
                             tokens.append(f"{axis}_{token}")
                     tokens.extend((f"s{number:04d}", f"rep{entry['repeat']:03d}", _build_gate_token(*gate)))
-                    child["base_name"] = sanitize_token(f"{p['base_name']}_{'_'.join(tokens)}")
+                    child["base_name"] = (p["base_name"] if self._full_sensor else
+                                          sanitize_token(f"{p['base_name']}_{'_'.join(tokens)}"))
                     self.log.emit(f"[{_ts()}] Sweep {number}/{len(sequence)} {self._condition_label(cond)}")
                     child_fp = self._run_sweep(child)
                     entry["status"] = "stopped" if self._stop.is_set() else "complete"
@@ -1273,9 +1371,11 @@ class _PowerSweepWorker(QObject):
                         entry["paired_spectra"] = self._last_pair_manifest.name
                     elif Path(child_fp) in self._file_axis_units:
                         entry["axis_unit"] = self._file_axis_units[Path(child_fp)]
-                    manifest["files"].append(str(Path(child_fp)))
-                    if self._experiment_run is not None:
-                        self._experiment_run.register_file(child_fp, "raw", details={"condition_id": condition_id})
+                    if entry["file"] not in manifest["files"]:
+                        manifest["files"].append(entry["file"])
+                        if self._experiment_run is not None:
+                            details = {"mode": "full_sensor"} if self._full_sensor else {"condition_id": condition_id}
+                            self._experiment_run.register_file(child_fp, "raw", details=details)
                     self._atomic_manifest_write(manifest_path, manifest)
                     self._progress_offset += len(p["positions"])
                 except _StopRequested:
@@ -1616,6 +1716,25 @@ class _PowerSweepWorker(QObject):
 
 
 # ── panel ──────────────────────────────────────────────────────────────────────
+class _SensorWavelengthAxis(pg.AxisItem):
+    def __init__(self):
+        super().__init__(orientation="bottom")
+        self._coordinate_map = None
+
+    def set_coordinate_map(self, coordinate_map):
+        if self._coordinate_map is coordinate_map:
+            return
+        self._coordinate_map = coordinate_map
+        self.picture = None
+        self.update()
+
+    def tickStrings(self, values, scale, spacing):
+        if self._coordinate_map is None:
+            return super().tickStrings(values, scale, spacing)
+        return [f"{value * scale:.10g}" if np.isfinite(value) else ""
+                for value in self._coordinate_map(values)]
+
+
 class PowerSweepPanel(QWidget):
     busy_changed = Signal(bool)
     """Motion-dependent measurement tab.
@@ -1991,8 +2110,8 @@ class PowerSweepPanel(QWidget):
         set_style_role(self._pm_status, 'text', tone='warning', strong=True)
         hw_form.addRow("PM:", self._pm_status)
         self._pm_notice_lbl = QLabel(
-            "PM100D is not connected. The sweep can still run, but no "
-            "optical power values will be saved."
+            "PM100D is not connected. The sweep can still run. Full Sensor frames "
+            "use target power if available, otherwise nan."
         )
         self._pm_notice_lbl.setWordWrap(True)
         set_style_role(self._pm_notice_lbl, 'notice')
@@ -2047,6 +2166,14 @@ class PowerSweepPanel(QWidget):
         empty.setWordWrap(True)
         self._spectrum_stack.addWidget(empty)
         self._spectrum_stack.addWidget(self._plot)
+        self._sensor_image = create_image_view(view=pg.PlotItem(axisItems={"bottom": _SensorWavelengthAxis()}))
+        self._sensor_image.ui.roiBtn.hide()
+        self._sensor_image.ui.menuBtn.hide()
+        self._sensor_image.getView().setAspectLocked(False)
+        self._sensor_image.view.setLabel("bottom", "Wavelength", units="nm")
+        self._sensor_image.view.setLabel("left", "Detector row")
+        self._sensor_image.setColorMap(pg.colormap.get("viridis"))
+        self._spectrum_stack.addWidget(self._sensor_image)
         self._paired_plot_page = None
         right_lay.addWidget(self._spectrum_stack, stretch=1)
         self._cal_plot = create_plot(); self._cal_plot.setLabel("bottom", "Stage position"); self._cal_plot.setLabel("left", "Predicted sample power", units="µW")
@@ -3247,9 +3374,14 @@ class PowerSweepPanel(QWidget):
         out_path = params["out_path"]
         paired_backend = params.get("station_pair_backend")
         sensor_scope = {"backends": {"lightfield"}} if paired_backend else {}
-        if not ensure_sensor_readout(self, self._lf6, mode="1d", **sensor_scope):
+        if not ensure_sensor_readout(self, self._lf6, mode="1d" if paired_backend else "auto", **sensor_scope):
             return
-        params["sensor_readout_intents"] = deepcopy(getattr(self._lf6, "sensor_readout_intents", {}))
+        params = dict(params, sensor_readout_intents=deepcopy(getattr(self._lf6, "sensor_readout_intents", {})))
+        if resume and resume.full_sensor != motion_sweep_uses_full_sensor(params):
+            mode = "Full Sensor" if resume.full_sensor else "Bin All or a one-row Custom Region"
+            QMessageBox.warning(self, "Cannot continue Motion Sweep",
+                                f"Set the LightField ROI to {mode} to match the original sweep, then continue again.")
+            return
         self._run_btn.setEnabled(False); self._run_failed = False
         self._sweep_busy = True
         self._run_finalized = False
@@ -3380,18 +3512,53 @@ class PowerSweepPanel(QWidget):
 
     @Slot(object, object)
     def _on_spectrum(self, wl: np.ndarray, cts: np.ndarray):
-        self._curve.setData(
-            np.asarray(wl, dtype=float), np.asarray(cts, dtype=float)
-        )
-        if np.asarray(wl).size and np.asarray(cts).size:
-            self._spectrum_stack.setCurrentWidget(self._plot)
+        axis = np.asarray(wl, dtype=float)
+        counts = np.asarray(cts, dtype=float)
+        if counts.ndim == 2:
+            if axis.ndim != 1 or not counts.size or axis.size != counts.shape[1] or not np.isfinite(axis).all():
+                return
+            if axis[-1] < axis[0]:
+                axis, counts = axis[::-1], counts[:, ::-1]
+            # Image bounds describe pixel edges. The first and last calibrated
+            # wavelengths and detector row numbers label pixel centers.
+            step = (axis[-1] - axis[0]) / (axis.size - 1) if axis.size > 1 else 1.
+            if step <= 0:
+                return
+            rect = QRectF(float(axis[0] - step / 2), 0.5, float(step * axis.size), counts.shape[0])
+            coordinates = axis[0] + step * np.arange(axis.size)
+            tolerance = 4 * np.finfo(float).eps * np.max(np.abs(axis))
+            coordinate_map = None
+            if not np.allclose(coordinates, axis, rtol=0, atol=tolerance):
+                # The raster retains uniform detector-column widths. Convert
+                # the axis and cursor only, interpolating between pixel centers.
+                detector_x = np.r_[rect.left(), coordinates, rect.right()]
+                calibration = np.r_[axis[0] - (axis[1] - axis[0]) / 2, axis,
+                                    axis[-1] + (axis[-1] - axis[-2]) / 2]
+
+                def coordinate_map(values):
+                    return np.interp(values, detector_x, calibration, left=np.nan, right=np.nan)
+
+            if hasattr(self._sensor_image, "set_image"):
+                self._sensor_image.model.x_coordinate_map = coordinate_map
+                self._sensor_image.set_image(counts, rect=rect)
+            else:
+                self._sensor_image.view.getAxis("bottom").set_coordinate_map(coordinate_map)
+                self._sensor_image.setImage(counts.T, autoRange=False)
+                self._sensor_image.getImageItem().setRect(rect)
+                self._sensor_image.getView().autoRange()
+            self._spectrum_stack.setCurrentWidget(self._sensor_image)
+        elif counts.ndim == 1:
+            self._curve.setData(axis, counts)
+            if axis.size and counts.size:
+                self._spectrum_stack.setCurrentWidget(self._plot)
 
     @Slot(str)
     def _set_plot_axis_unit(self, axis_unit: str) -> None:
         if axis_unit != self._plot_axis_unit:
             self._curve.clear()
-            self._plot.setLabel("bottom", "Pixel" if axis_unit == "pixel" else "Wavelength",
-                                units="" if axis_unit == "pixel" else "nm")
+            label, units = ("Pixel", "") if axis_unit == "pixel" else ("Wavelength", "nm")
+            self._plot.setLabel("bottom", label, units=units)
+            self._sensor_image.view.setLabel("bottom", label, units=units)
             self._plot_axis_unit = axis_unit
 
     @Slot(object)

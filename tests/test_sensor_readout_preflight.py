@@ -87,7 +87,7 @@ def page(monkeypatch):
     drain_qt_deletions()
 
 
-def test_bin_all_is_applied_without_prompt_even_for_full_sensor(page, monkeypatch):
+def test_auto_preserves_full_sensor_without_prompt(page, monkeypatch):
     ctrl = Controller(snapshot('FullSensor', height=256, y_binning=1))
     ctrl.parent_page = page
     monkeypatch.setattr(preflight, '_confirm_custom', lambda *_: pytest.fail('unexpected prompt'))
@@ -95,13 +95,25 @@ def test_bin_all_is_applied_without_prompt_even_for_full_sensor(page, monkeypatc
     assert [r['action'] for r in ctrl.requests] == ['read', 'apply']
     applied = ctrl.requests[1]
     assert applied['intents']['lightfield'] == {
-        'mode': 'bin_all', 'expected_fingerprint': 'custom'}
+        'mode': 'full_sensor', 'expected_fingerprint': 'custom'}
     assert applied['backends'] == ['lightfield']
     assert applied['session_id'] == 'session A'
-    assert ctrl.snapshots['lightfield']['regions'][0]['y_binning'] == 256
+    assert ctrl.snapshots['lightfield']['regions'][0]['y_binning'] == 1
     assert ctrl.pending_flags == [True, True]
     assert page._sensor_preflight_pending is False
-    assert '1024 × 1' in page._sensor_readout_summary.text()
+    assert '1024 × 256' in page._sensor_readout_summary.text()
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_1d_only_requires_explicit_permission_to_replace_full_sensor(page, monkeypatch, switch):
+    ctrl = Controller(snapshot('FullSensor', height=256, y_binning=1))
+    monkeypatch.setattr(preflight, '_confirm_bin_all', lambda *_: switch)
+    assert preflight.ensure_sensor_readout(page, ctrl, mode='1d') is switch
+    if switch:
+        assert ctrl.requests[1]['intents']['lightfield']['mode'] == 'bin_all'
+    else:
+        assert [request['action'] for request in ctrl.requests] == ['read']
+        assert ctrl.snapshots['lightfield']['selection'] == 'FullSensor'
 
 
 def test_2d_custom_uses_full_sensor_without_prompt(page, monkeypatch):

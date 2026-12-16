@@ -151,7 +151,18 @@ class ScientificPlotItem(QQuickPaintedItem):
         x, y = xr[0] + fx * (xr[1] - xr[0]), yr[0] + fy * (yr[1] - yr[0])
         x = 10 ** x if self._model.log_x else x
         y = 10 ** y if self._model.log_y else y
-        return f"x = {x:.7g}   y = {y:.7g}"
+        if self._model.x_coordinate_map is None:
+            return f"x = {x:.7g}   y = {y:.7g}"
+        x = self._model.x_coordinate_map(x)
+        x_text = f"{x:.10g}" if np.isfinite(x) else "—"
+        return f"x = {x_text}   y = {y:.7g}"
+
+    def _x_tick_label(self, value):
+        value = 10 ** value if self._model.log_x else value
+        if self._model.x_coordinate_map is None:
+            return f"{value:.6g}"
+        value = self._model.x_coordinate_map(value)
+        return f"{value:.10g}" if np.isfinite(value) else ""
 
     def paint(self, painter):
         model = self._model
@@ -189,8 +200,7 @@ class ScientificPlotItem(QQuickPaintedItem):
                 painter.setPen(QPen(grid, .7))
                 painter.drawLine(QPointF(px, rect.top()), QPointF(px, rect.bottom()))
             painter.setPen(foreground)
-            physical_value = 10 ** value if model.log_x else value
-            wavelength = f"{physical_value:.6g}"
+            wavelength = self._x_tick_label(value)
             label = self._horizontal_tick_rect(wavelength, px, rect.bottom() + 4, metrics.height() * 1.4, metrics)
             painter.drawText(label, Qt.AlignmentFlag.AlignHCenter, wavelength)
             if model.energy_axis and value > 0:

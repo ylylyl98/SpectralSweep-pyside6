@@ -180,6 +180,35 @@ def _snapshot_details(snapshot):
     return '\n'.join(lines)
 
 
+def _exec_sensor_choice(parent, box):
+    cancel_watch = QTimer(box)
+    cancel_watch.setInterval(25)
+    cancel_watch.timeout.connect(
+        lambda: box.reject() if getattr(parent, '_sensor_preflight_cancelled', False) else None)
+    cancel_watch.start()
+    try:
+        box.exec()
+    finally:
+        cancel_watch.stop()
+
+
+def _confirm_bin_all(parent, snapshot):
+    """Only one-dimensional workflows need permission to replace a full frame."""
+    box = QMessageBox(parent)
+    box.setWindowTitle('LightField Full Sensor')
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setText('This measurement requires a single spectrum. LightField is set to Full Sensor.')
+    box.setInformativeText(
+        _snapshot_details(snapshot) +
+        '\n\nSwitching to Bin All combines all sensor rows into one. Cancel to keep Full Sensor.')
+    switch = box.addButton('Switch to Bin All', QMessageBox.ButtonRole.AcceptRole)
+    cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+    box.setDefaultButton(cancel)
+    box.setEscapeButton(cancel)
+    _exec_sensor_choice(parent, box)
+    return box.clickedButton() is switch
+
+
 def _confirm_custom(parent, snapshot):
     compatible = _compatible_1d(snapshot)
     box = QMessageBox(parent)
@@ -199,15 +228,7 @@ def _confirm_custom(parent, snapshot):
     cancel = box.addButton(QMessageBox.StandardButton.Cancel)
     box.setDefaultButton(switch)
     box.setEscapeButton(cancel)
-    cancel_watch = QTimer(box)
-    cancel_watch.setInterval(25)
-    cancel_watch.timeout.connect(
-        lambda: box.reject() if getattr(parent, '_sensor_preflight_cancelled', False) else None)
-    cancel_watch.start()
-    try:
-        box.exec()
-    finally:
-        cancel_watch.stop()
+    _exec_sensor_choice(parent, box)
     if box.clickedButton() is keep and compatible:
         return 'custom'
     return 'bin_all' if box.clickedButton() is switch else None
@@ -269,9 +290,10 @@ def _show_error(parent, message):
     QMessageBox.critical(parent, 'Sensor readout preflight failed', str(message))
 
 
-def ensure_sensor_readout(parent, controller, *, mode='1d', backends=None, local_winusb_frame_count=None):
+def ensure_sensor_readout(parent, controller, *, mode='auto', backends=None, local_winusb_frame_count=None):
     """Choose and verify readout once at a measurement boundary, before any run.
 
+    Auto keeps LightField Full Sensor when the caller can consume an image.
     Legacy controllers without the preflight API retain their existing route.
     A nested modal event loop keeps the GUI responsive while controller-owned
     workers perform SDK calls. An unsuccessful/cancelled preflight cannot start
@@ -286,7 +308,7 @@ def ensure_sensor_readout(parent, controller, *, mode='1d', backends=None, local
             return True
         if not hasattr(controller, 'sensor_preflight_finished'):
             return True
-        if mode not in {'1d', '2d'}:
+        if mode not in {'auto', '1d', '2d'}:
             raise ValueError(f'Unsupported sensor readout mode: {mode}')
         _summary_label(parent)
         read = _request(parent, controller, action='read', mode=mode, backends=backends,
@@ -307,8 +329,13 @@ def ensure_sensor_readout(parent, controller, *, mode='1d', backends=None, local
         previous = getattr(controller, '_sensor_readout_confirmed_keep', None)
         controller._sensor_readout_confirmed_keep = None
         for backend, snapshot in snapshots.items():
-            choice = 'bin_all' if mode == '1d' else 'full_sensor'
-            custom = backend == 'lightfield' and mode == '1d' and _selection(snapshot) == 'customregions'
+            selection = _selection(snapshot) if backend == 'lightfield' else ''
+            full = selection == 'fullsensor'
+            if mode == '1d' and full:
+                if not _confirm_bin_all(parent, snapshot) or parent._sensor_preflight_cancelled:
+                    return False
+            choice = 'full_sensor' if mode == '2d' or (mode == 'auto' and full) else 'bin_all'
+            custom = mode != '2d' and selection == 'customregions'
             key = _cache_key(snapshot) if custom else None
             if custom:
                 cached = key is not None and key == previous and _compatible_1d(snapshot)

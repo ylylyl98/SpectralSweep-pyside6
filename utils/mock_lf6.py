@@ -31,7 +31,7 @@ from typing import List
 import copy
 from types import SimpleNamespace
 
-from app.devices.spectrum_alignment import align_wavelengths_to_intensities
+from app.devices.spectrum_alignment import align_wavelengths_to_image, align_wavelengths_to_intensities
 
 
 # ── Constants matching a typical Princeton Instruments PIXIS / PyLoN CCD ──────
@@ -427,6 +427,11 @@ class MockAdapter:
         return self._wls_cache
 
     def acquire(self):
+        if (self.setup._sensor_intent or {}).get("mode") == "full_sensor":
+            frame = self.setup.acquire_2d()
+            return align_wavelengths_to_image(
+                self.calibration_wavelengths(force=True), frame,
+                sensor_shape=(self.setup._sensor_height, self.setup._n_pixels))
         cts = self.setup.acquire()
         wl  = self.calibration_wavelengths(force=True)
         return align_wavelengths_to_intensities(wl, cts)

@@ -264,6 +264,17 @@ def test_custom_multi_region_or_multi_row_or_drift_cannot_be_flattened(sensor, i
     assert not setup.experiment.writes
 
 
+@pytest.mark.parametrize("mode", ["bin_all", "full_sensor"])
+def test_preflight_cannot_replace_a_later_lightfield_selection(sensor, mode):
+    setup, _ = sensor
+    setup.experiment.selection = "LineSensor" if mode == "bin_all" else "FullSensor"
+    reviewed = snap(setup)["fingerprint"]
+    setup.experiment.selection = "FullSensor" if mode == "bin_all" else "CustomRegions"
+    with pytest.raises(RuntimeError, match="Review the ROI"):
+        prepare(sensor, {"mode": mode, "expected_fingerprint": reviewed})
+    assert not setup.experiment.writes
+
+
 def test_full_sensor_restores_two_dimensions_from_custom(sensor):
     setup, _ = sensor
     setup.experiment.selection = "CustomRegions"

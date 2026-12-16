@@ -107,7 +107,8 @@ class SpectrometerLF6:
         with capture_operation(self.setup) as operation:
             bound_sensor = vars(self.setup).get("_sensor_intent")
             custom = isinstance(bound_sensor, dict) and bound_sensor.get("mode") == "custom"
-            if custom:
+            full = isinstance(bound_sensor, dict) and bound_sensor.get("mode") == "full_sensor"
+            if custom or full:
                 # Keep the exact reviewed intent through Capture and wavelength
                 # readback; a later drift must never repair/relabel this frame.
                 before = self.setup.read_sensor_snapshot()
@@ -119,11 +120,22 @@ class SpectrometerLF6:
                 y = np.asarray(self.setup.acquire(), dtype=float)
             operation.stage("wavelength_calibration")
             wl = self.calibration_wavelengths(force=True)
+            if full:
+                verify_settings = getattr(self.setup, "verify_acquisition_settings", None)
+                if callable(verify_settings):
+                    # Capture verifies the recipe before the SDK calibration
+                    # read. Recheck it before labeling the captured image.
+                    operation.stage("validate_after_calibration")
+                    verify_settings()
             operation.stage("align_spectrum")
-            if custom:
+            if custom or full:
                 observed = self.setup.read_sensor_snapshot()
                 verify_sensor_readout(observed, bound_sensor)
-                result = _align_custom_spectrum(wl, y, observed)
+                if full:
+                    result = align_wavelengths_to_image(
+                        wl, y, sensor_shape=(observed["sensor_height"], observed["sensor_width"]))
+                else:
+                    result = _align_custom_spectrum(wl, y, observed)
             elif y.ndim == 2 and y.shape[0] > 1 and y.shape[1] > 1:
                 result = align_wavelengths_to_image(wl, y)
             else:

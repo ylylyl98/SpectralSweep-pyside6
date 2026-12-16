@@ -208,7 +208,9 @@ class _LF6Worker(QObject):
                                               identity=deepcopy(identity))
             if stop.is_set():
                 raise RuntimeError('Sensor check cancelled')
-            if request['action'] == 'apply':
+            if request['action'] == 'apply' or not snapshots:
+                # A preflight for a different detector has no apply phase.
+                # It must not inherit a prior LightField Full Sensor choice.
                 self._sensor_readout_intents = staged
             request['snapshots'] = snapshots
         except Exception as exc:
@@ -234,6 +236,10 @@ class _LF6Worker(QObject):
             intent = {'mode': 'bin_all'}
         if intent is None:
             return None
+        if intent['mode'] == 'bin_all':
+            # Only preflight can authorize replacing a reviewed Full Sensor ROI.
+            # A cached choice must never override a later change in LightField.
+            intent['expected_fingerprint'] = None
         method = getattr(setup, 'prepare_sensor_readout', None)
         if not callable(method):
             raise RuntimeError('LightField sensor readout verification is unavailable; reconnect with the updated app.')
@@ -755,7 +761,8 @@ class _LF6Worker(QObject):
             from app.lightfield_diagnostics import center_write_context
             with center_write_context(self._setup, source='Spectrum Apply', backend=self._backend):
                 readback = self.configure_for_acquisition(
-                    center_nm=center_nm, exposure_ms=exposure_ms, frames=accumulations
+                    center_nm=center_nm, exposure_ms=exposure_ms, frames=accumulations,
+                    prepare_sensor=False,
                 )
             self.acquisition_settings_readback.emit(readback or {})
             # emit fresh calibration after centre change
@@ -848,7 +855,8 @@ class _LF6Worker(QObject):
         if self._state is not LightFieldLifecycleState.READY:
             self._transition(LightFieldLifecycleState.READY)
 
-    def configure_for_acquisition(self, *, center_nm, exposure_ms, frames, verify_output_only=False):
+    def configure_for_acquisition(self, *, center_nm, exposure_ms, frames, verify_output_only=False,
+                                  prepare_sensor=True):
         self._require_capture_access()
         if self._setup is None or self._state is not LightFieldLifecycleState.READY:
             raise RuntimeError(f"LightField is not ready for acquisition (state={self._state.value})")
@@ -859,7 +867,9 @@ class _LF6Worker(QObject):
         routing = {'verify_output_only': True} if verify_output_only and not self.setup_uses_mock(self._backend) else {}
         result = method(center_nm=center_nm, exposure_ms=exposure_ms, frames=frames, **routing)
         self._report_actual_center(result)
-        sensor = self.prepare_sensor_for_acquisition()
+        # Spectrum Apply changes optics and exposure only. Its capture command
+        # verifies the selected ROI separately. Scans prepare both together.
+        sensor = self.prepare_sensor_for_acquisition() if prepare_sensor else None
         if sensor is not None:
             result = dict(result or {}, lightfield_sensor_mode=sensor)
         if self._adapter is not None:
@@ -957,6 +967,11 @@ class _LF6Worker(QObject):
                 self.ensure_light_path(stop_event=stop_event)
             if stop_event is not None and stop_event.is_set():
                 return
+            if self._backend == 'lightfield':
+                read = getattr(self._setup, 'read_sensor_snapshot', None)
+                if callable(read) and read().get('selection') == 'FullSensor':
+                    self._capture_frame(stop_event)
+                    return
             sensor = self._spectrum_sensor_mode("1d", stop_event)
             if stop_event is not None and stop_event.is_set():
                 return
@@ -1019,21 +1034,34 @@ class _LF6Worker(QObject):
                 change_mode = getattr(self._setup, "change_roi_FullSensor", None)
                 if callable(change_mode):
                     change_mode()
-            sensor = self._spectrum_sensor_mode("2d", stop_event)
-            if stop_event is not None and stop_event.is_set():
-                return
-            img = self._setup.acquire_2d()
-            if stop_event is not None and stop_event.is_set():
-                return
-            readback = None
-            if sensor is not None:
-                verified = self._spectrum_sensor_mode("2d", stop_event, apply=False)
-                readback = {"lightfield_sensor_mode": dict(verified, changed=sensor.get("changed", False))}
-            self._emit_acquisition_result(stop_event, {"frame": img, "readback": readback})
+            self._capture_frame(stop_event)
         except Exception as exc:
             self._emit_acquisition_result(stop_event, {"error": f"Spectrometer acquire_2d failed: {exc}"})
         finally:
             self.acquisition_finished.emit(stop_event)
+
+    def _capture_frame(self, stop_event):
+        sensor = self._spectrum_sensor_mode("2d", stop_event)
+        if stop_event is not None and stop_event.is_set():
+            return
+        axis = None
+        if sensor is not None and sensor.get("mode") == "full_sensor":
+            # The LightField adapter owns Capture and the fresh calibration
+            # readback together, including verification of the full geometry.
+            axis, img = self._adapter.acquire()
+            if np.ndim(img) != 2 or np.shape(axis) != (np.shape(img)[1],):
+                raise RuntimeError("FullSensor did not return a calibrated two-dimensional frame.")
+        else:
+            img = self._setup.acquire_2d()
+        if stop_event is not None and stop_event.is_set():
+            return
+        readback = None
+        if sensor is not None:
+            verified = self._spectrum_sensor_mode("2d", stop_event, apply=False)
+            readback = {"lightfield_sensor_mode": dict(verified, changed=sensor.get("changed", False))}
+            if axis is not None:
+                readback["lightfield_frame_axis"] = np.array(axis, dtype=float, copy=True)
+        self._emit_acquisition_result(stop_event, {"frame": img, "readback": readback})
 
     @Slot()
     def read_temperature(self) -> None:

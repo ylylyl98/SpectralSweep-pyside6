@@ -101,6 +101,7 @@ class ScientificPlotModel(QObject):
         self.x_range = [0., 1.]
         self.y_range = [0., 1.]
         self.x_label = ""
+        self.x_coordinate_map = None
         self.y_label = ""
         self.energy_axis = False
         self.show_left_axis = True

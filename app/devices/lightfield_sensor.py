@@ -204,10 +204,24 @@ def prepare_sensor_readout(setup, intent, camera_settings, selections, *, stop_e
         actual = snapshot()
         verify_sensor_readout(actual, intent)
         return dict(actual, mode=mode, changed=False)
-    if mode == "bin_all" and initial["selection"] == "CustomRegions":
-        permitted = (intent.get("expected_fingerprint"), intent.get("allow_custom"))
-        if initial["fingerprint"] not in permitted:
-            raise RuntimeError(f"Custom LightField ROI would be overwritten by Bin All; review and confirm its fingerprint. {_ADVICE}")
+
+    def check_roi_permission(current, *, before_write=False):
+        expected = intent.get("expected_fingerprint")
+        if mode == "full_sensor" and expected and current["fingerprint"] != expected:
+            raise RuntimeError(f"LightField ROI changed before Full Sensor preparation. Review the ROI again. {_ADVICE}")
+        if mode != "bin_all":
+            return
+        if current["selection"] == "CustomRegions":
+            permitted = (expected, intent.get("allow_custom"))
+            if current["fingerprint"] not in permitted:
+                if before_write:
+                    raise RuntimeError(f"Custom LightField ROI changed before Bin All; review again. {_ADVICE}")
+                raise RuntimeError(f"Custom LightField ROI would be overwritten by Bin All; review and confirm its fingerprint. {_ADVICE}")
+        if (current["selection"] == "FullSensor" and "expected_fingerprint" in intent
+                and current["fingerprint"] != expected):
+            raise RuntimeError(f"LightField changed to FullSensor. Review the ROI before switching to Bin All. {_ADVICE}")
+
+    check_roi_permission(initial)
     _full_reference(initial)  # Fail before any write when physical height is unknown.
 
     # A fixed/read-only setting can be unavailable for writing while its
@@ -262,13 +276,9 @@ def prepare_sensor_readout(setup, intent, camera_settings, selections, *, stop_e
                         if callable(valid) and not valid(key, value):
                             raise RuntimeError(f"LightField {mode} value is unsupported for {member}. {_ADVICE}")
                         remaining()  # SDK probes must not start a write after deadline.
-                        # Custom selection can appear while readiness was being
-                        # awaited; authorization covers only the reviewed image.
-                        if mode == "bin_all":
-                            current = snapshot()
-                            if current["selection"] == "CustomRegions" and current["fingerprint"] not in (
-                                    intent.get("expected_fingerprint"), intent.get("allow_custom")):
-                                raise RuntimeError(f"Custom LightField ROI changed before Bin All; review again. {_ADVICE}")
+                        # The selection can change while waiting for readiness.
+                        if mode == "bin_all" or intent.get("expected_fingerprint"):
+                            check_roi_permission(snapshot(), before_write=True)
                         remaining()
                         try:
                             setup.experiment.SetValue(key, value)

@@ -129,7 +129,7 @@ def panel(monkeypatch):
 def test_acquire_and_run_explain_the_sensor_policy_and_keep_verified_provenance(panel, action, expected):
     widget, controller = panel
     assert not widget._sensor_mode_hint.isHidden()
-    assert "1D → Bin All" in widget._sensor_mode_hint.text()
+    assert "keeps Full Sensor" in widget._sensor_mode_hint.text()
     assert "2D → Full sensor" in widget._sensor_mode_hint.text()
     widget._apply_settings_then(action)
     assert ("Full sensor" if expected == "FullSensor" else "Bin All") in widget._sensor_mode_hint.text()

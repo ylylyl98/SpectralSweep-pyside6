@@ -1,10 +1,16 @@
 """Recover the first unsaved point of a single-detector Motion Sweep."""
 import csv
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
 
 from app.experiment_metadata import ExperimentMetadataService, _from_jsonable
+
+
+def motion_sweep_uses_full_sensor(params):
+    intent = (params.get("sensor_readout_intents") or {}).get("lightfield") or {}
+    return not params.get("station_pair_backend") and intent.get("mode") == "full_sensor"
 
 
 @dataclass
@@ -16,6 +22,10 @@ class InterruptedMotionSweep:
     manifest: dict
     completed: int
     detector: str
+
+    @property
+    def full_sensor(self):
+        return "frame_shape" in self.manifest
 
     @classmethod
     def load(cls, metadata_path):
@@ -47,7 +57,7 @@ class InterruptedMotionSweep:
                          if item["role"] == "lightfield"), "")
         return cls(path, manifest_path, path.parent / csv_name, params, manifest, completed, detector)
 
-    def verify_output(self, plan, headers):
+    def verify_output(self, plan, headers, *, frame_shape=None):
         saved = self.manifest["entries"]
         if (plan["axis_order"] != self.manifest["axis_order"] or plan["axes"] != self.manifest["axes"]):
             raise ValueError("The saved motion axes differ from the requested scan.")
@@ -57,6 +67,31 @@ class InterruptedMotionSweep:
             for old, new in zip(saved, plan["entries"])
         ):
             raise ValueError("The recorded settings and motion plan disagree.")
+        if self.full_sensor != (frame_shape is not None):
+            raise ValueError("Restore the original LightField ROI before continuing.")
+        if frame_shape is not None:
+            if list(frame_shape) != self.manifest["frame_shape"]:
+                raise ValueError("Restore the original LightField Full Sensor dimensions before continuing.")
+            # A block has its own wavelength axis and power. Verify the
+            # previously flushed bytes before appending a new block.
+            with self.csv_path.open("rb") as stream:
+                for point, entry in enumerate(saved[:self.completed], 1):
+                    record = entry["frame"]
+                    size = int(record["byte_count"])
+                    if size <= 0 or record["point_number"] != point:
+                        raise ValueError(f"Invalid frame metadata for point {point}.")
+                    digest = hashlib.sha256()
+                    while size:
+                        chunk = stream.read(min(size, 1024 * 1024))
+                        if not chunk:
+                            raise ValueError(f"Full-sensor frame for point {point} is incomplete.")
+                        digest.update(chunk)
+                        size -= len(chunk)
+                    if digest.hexdigest() != record["sha256"]:
+                        raise ValueError(f"Full-sensor frame for point {point} has changed.")
+                if stream.read(1):
+                    raise ValueError("The CSV contains data beyond the last completed full-sensor frame.")
+            return
         with self.csv_path.open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.reader(stream, strict=True)
             if next(reader, None) != headers:

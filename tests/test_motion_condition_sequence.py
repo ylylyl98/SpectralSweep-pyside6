@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from pathlib import Path
 import numpy as np
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from tests.test_motion_sweep import _FakeStageController, _FakeRotationController, _FakeLF6Controller
+from tests.test_motion_sweep import _FakeStageController, _FakeRotationController, _FakeLF6Controller, _full_sensor_sweep
 
 
 class _FakeSMUDevice:
@@ -342,5 +342,42 @@ class MotionConditionSequenceTests(unittest.TestCase):
             self.assertEqual(len(list(x for x in os.scandir(tmp) if x.name.endswith('.csv'))),2)
             self.assertEqual([x[0] for x in smu.device.calls], ['gates', 'bias'])
             self.assertEqual(stage.adapter.moves, [1.0, 2.0, 1.0, 2.0, 7.0])
+
+    def test_full_sensor_sequence_stacks_every_condition_in_one_numeric_csv(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sensor_params, stage, detector = _full_sensor_sweep(folder)
+            params = self._params(
+                folder, positions=[1., 2.], target_powers=[5., 10.],
+                conditions=[{"vtg_v": 1.}, {"vtg_v": 2.}],
+                condition_sequence=[{"condition_index": 0}, {"condition_index": 1}],
+                sensor_readout_intents=sensor_params["sensor_readout_intents"],
+            )
+            axis = np.array([700., 701., 702.])
+            images = np.arange(24).reshape(4, 2, 3)
+            detector.adapter.acquire = Mock(side_effect=[(axis, image) for image in images])
+            run = Mock()
+            worker = _PowerSweepWorker(params, stage, None, None, detector, _FakeSMU(),
+                                       experiment_run=run)
+            with patch("ui.power_sweep_panel.set_lightfield_context") as capture_context:
+                manifest_path = worker._run_sweep(params)
+
+            path = Path(folder) / "batch.csv"
+            self.assertEqual(list(Path(folder).rglob("*.csv")), [path])
+            blocks = np.loadtxt(path, delimiter=",").reshape(4, 3, 4)
+            np.testing.assert_array_equal(blocks[:, 0, 0], [5., 10., 5., 10.])
+            np.testing.assert_array_equal(blocks[:, 0, 1:], np.tile(axis, (4, 1)))
+            np.testing.assert_array_equal(blocks[:, 1:, 0], np.tile([1, 2], (4, 1)))
+            np.testing.assert_array_equal(blocks[:, 1:, 1:], images)
+
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["files"], [str(path)])
+            self.assertEqual([entry["first_point"] for entry in manifest["conditions"]], [1, 3])
+            events = [call.args[0] for call in run.record_processing.call_args_list]
+            self.assertEqual([event["point_number"] for event in events], [1, 2, 3, 4])
+            self.assertEqual([event["first_csv_row"] for event in events], [1, 4, 7, 10])
+            self.assertEqual([event["scalars"]["stage_pos_actual"] for event in events], [1., 2., 1., 2.])
+            self.assertEqual([event["scalars"]["condition_vtg"] for event in events], [1., 1., 2., 2.])
+            self.assertEqual([call.kwargs["point_index"] for call in capture_context.call_args_list],
+                             [1, 2, 3, 4])
 
 if __name__=='__main__': unittest.main()

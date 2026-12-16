@@ -143,7 +143,7 @@ def test_spectrum_sensor_reminder_survives_quick_command_replacement(quick_app):
         rendered = panel._sensor_mode_hint
         assert panel._acquisition_group.isVisible()
         assert rendered.isVisibleTo(panel)
-        assert "1D → Bin All" in rendered.property("text")
+        assert "keeps Full Sensor" in rendered.property("text")
         assert "2D → Full sensor" in rendered.property("text")
 
         controller.acquisition_settings_readback.emit({"lightfield_sensor_mode": {

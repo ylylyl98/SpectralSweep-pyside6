@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QApplication, QLineEdit
 
 from ui.main_window import _SharedSampleIdBinder
 from ui.power_sweep_panel import PowerSweepPanel, _PowerSweepWorker
+from app.motion_sweep_resume import InterruptedMotionSweep
 from utils.config import cfg
 
 
@@ -103,6 +104,106 @@ def _worker_params(out_path: str, motion_key: str) -> dict:
         "apply_gates": False,
         "return_to_zero": False,
     }
+
+
+def _full_sensor_sweep(folder, height=2, width=3):
+    stage, detector = _FakeStageController(), _FakeLF6Controller()
+    region = dict(x=0, y=0, height=height, width=width, x_binning=1, y_binning=1)
+    detector.setup = Mock()
+    detector.setup.read_sensor_snapshot.return_value = {
+        "selection": "FullSensor", "regions": [region], "full_regions": [region],
+        "sensor_height": height, "sensor_width": width,
+    }
+    detector.configure_for_acquisition = Mock()
+    params = _worker_params(str(folder), "stage")
+    params["sensor_readout_intents"] = {"lightfield": {"mode": "full_sensor"}}
+    return params, stage, detector
+
+
+@pytest.mark.parametrize("motion_axes", [False, True])
+@pytest.mark.parametrize("meter", [True, False])
+def test_full_sensor_motion_saves_complete_frames_and_previews(tmp_path, motion_axes, meter):
+    params, stage, detector = _full_sensor_sweep(tmp_path)
+    if motion_axes:
+        params["motion_axes"] = {"stage": {"mode": "sweep", "values": [1, 2]}}
+    params.update(target_powers=[5., 10.], power_correction_factor=2.)
+    pm = Mock(is_connected=True) if meter else None
+    if meter:
+        pm.adapter.get_power.side_effect = [3.e-6, RuntimeError("no reading")]
+    axis = np.array([700.0, 701.0, 702.0])
+    axes = [axis, axis + 0.125]
+    frames = [np.arange(6).reshape(2, 3), np.arange(6, 12).reshape(2, 3)]
+    detector.adapter.acquire = Mock(side_effect=list(zip(axes, frames)))
+    detector.adapter.calibration_wavelengths = Mock(return_value=np.r_[axis, 703.0])
+    run = Mock()
+    worker = _PowerSweepWorker(params, stage, None, pm, detector, None, experiment_run=run)
+    previews = []
+    worker.spectrum.connect(lambda wl, counts: previews.append((wl, counts)))
+    worker._run_sweep(params)
+    path = tmp_path / "motion_stage.csv"
+    assert list(tmp_path.rglob("*.csv")) == [path]
+    blocks = np.loadtxt(path, delimiter=",").reshape(2, 3, 4)
+    assert len(previews) == len(run.record_processing.call_args_list) == 2
+    for index, (saved, (wl, actual), expected) in enumerate(zip(blocks, previews, frames)):
+        measured = meter and index == 0
+        power = 6. if measured else params["target_powers"][index]
+        processing = run.record_processing.call_args_list[index].args[0]
+        assert processing["power_source"] == ("measured" if measured else "target")
+        assert processing["point_number"] == index + 1
+        assert processing["first_csv_row"] == 1 + 3 * index
+        assert processing["scalars"]["Target_power_uW"] == params["target_powers"][index]
+        np.testing.assert_array_equal(saved[:, 0], [power, 1, 2])
+        np.testing.assert_array_equal(saved[0, 1:], axes[index])
+        np.testing.assert_array_equal(saved[1:, 1:], expected)
+        np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(wl, axes[index])
+
+
+def test_full_sensor_motion_checks_calibration_before_moving(tmp_path):
+    params, stage, detector = _full_sensor_sweep(tmp_path, width=4)
+    worker = _PowerSweepWorker(params, stage, None, None, detector, None)
+    with pytest.raises(RuntimeError, match="3 wavelengths for a 4-column"):
+        worker._run_sweep(params)
+    assert stage.adapter.moves == []
+    assert not list(tmp_path.glob("*.csv"))
+
+
+def test_full_sensor_motion_resume_appends_to_verified_blocks_only(tmp_path):
+    params, stage, detector = _full_sensor_sweep(tmp_path)
+    params["motion_axes"] = {"stage": {"mode": "sweep", "values": [1, 2]}}
+    axis = np.array([700.0, 701.0, 702.0])
+    image = np.arange(6).reshape(2, 3)
+    detector.adapter.acquire = Mock(side_effect=[(axis, image), RuntimeError("interrupted"), (axis, image + 10)])
+    worker = _PowerSweepWorker(params, stage, None, None, detector, None)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        worker._run_sweep(params)
+
+    csv_path = tmp_path / "motion_stage.csv"
+    manifest_path = tmp_path / "motion_stage_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert [entry["status"] for entry in manifest["entries"]] == ["complete", "running"]
+    original_bytes = csv_path.read_bytes()
+    assert np.isnan(np.loadtxt(csv_path, delimiter=",")[0, 0])
+    assert manifest["entries"][0]["frame"]["power_source"] == "unavailable"
+    resume = InterruptedMotionSweep(tmp_path / "metadata.json", manifest_path, csv_path,
+                                    params, manifest, 1, "lightfield")
+    stage.adapter.moves.clear()
+    for corrupt, error in [(original_bytes[:-1], "incomplete"),
+                           (original_bytes.replace(b"700.", b"701."), "has changed"),
+                           (original_bytes + b"nan,", "beyond")]:
+        csv_path.write_bytes(corrupt)
+        worker = _PowerSweepWorker(params, stage, None, None, detector, None, resume=resume)
+        with pytest.raises(ValueError, match=error):
+            worker._run_sweep(params)
+        assert stage.adapter.moves == [] and csv_path.read_bytes() == corrupt
+    csv_path.write_bytes(original_bytes)
+    worker = _PowerSweepWorker(params, stage, None, None, detector, None, resume=resume)
+    worker._run_sweep(params)
+    assert stage.adapter.moves == [2, 7]
+    assert csv_path.read_bytes().startswith(original_bytes)
+    assert list(tmp_path.rglob("*.csv")) == [csv_path]
+    blocks = np.loadtxt(csv_path, delimiter=",").reshape(2, 3, 4)
+    np.testing.assert_array_equal(blocks[:, 1:, 1:], [image, image + 10])
 
 
 @pytest.mark.parametrize("motion_axes", [False, True])

@@ -101,7 +101,7 @@ def test_dual_gate_uses_compact_applied_setup_requirements(monkeypatch):
     monkeypatch.setattr(dual, "ExperimentMetadataService", metadata)
     monkeypatch.setattr("ui.detector_wavelength_advice.confirm_sequence_wavelength", lambda *_a, **_k: True)
     dual.PresetsPanel._on_run(widget)
-    ensure.assert_called_once_with(widget, controller, mode="1d", backends=["andor_si", "lightfield"])
+    ensure.assert_called_once_with(widget, controller, mode="auto", backends=["andor_si", "lightfield"])
     metadata.assert_not_called()
 
 
@@ -217,10 +217,42 @@ def test_motion_cancellation_precedes_busy_state_and_metadata(app, monkeypatch):
     monkeypatch.setattr(motion, "ExperimentMetadataService", metadata)
     try:
         widget._on_run()
-        ensure.assert_called_once_with(widget, controller, mode="1d")
+        ensure.assert_called_once_with(widget, controller, mode="auto")
         metadata.assert_not_called()
         assert not widget._sweep_busy
         assert widget._worker is None
+    finally:
+        widget._parse_timer.stop()
+        widget.close()
+
+
+def test_motion_paired_preflight_uses_one_row(app, monkeypatch):
+    widget = motion.PowerSweepPanel()
+    controller = SimpleNamespace()
+    widget._lf6 = controller
+    ensure = Mock(return_value=False)
+    monkeypatch.setattr(motion, "ensure_sensor_readout", ensure)
+    try:
+        widget._start_sweep({"out_path": "unused", "station_pair_backend": "andor_si"})
+        ensure.assert_called_once_with(widget, controller, mode="1d", backends={"lightfield"})
+        assert not widget._sweep_busy
+    finally:
+        widget._parse_timer.stop()
+        widget.close()
+
+
+def test_motion_continue_checks_readout_before_metadata(app, monkeypatch):
+    widget = motion.PowerSweepPanel()
+    widget._lf6 = SimpleNamespace(sensor_readout_intents={"lightfield": {"mode": "bin_all"}})
+    metadata, warning = Mock(), Mock()
+    monkeypatch.setattr(motion, "ensure_sensor_readout", Mock(return_value=True))
+    monkeypatch.setattr(motion, "ExperimentMetadataService", metadata)
+    monkeypatch.setattr(motion.QMessageBox, "warning", warning)
+    try:
+        widget._start_sweep({"out_path": "unused"}, resume=SimpleNamespace(full_sensor=True))
+        assert "Full Sensor" in warning.call_args.args[2]
+        metadata.assert_not_called()
+        assert not widget._sweep_busy
     finally:
         widget._parse_timer.stop()
         widget.close()

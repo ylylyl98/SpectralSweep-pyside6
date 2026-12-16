@@ -218,6 +218,28 @@ The **Spectra** button opens or collapses the reference list. Select the
 on that detector's plot. **Fit live** and **Fit visible** fit the view once
 and preserve the current **Auto Y** selection for each plot.
 
+## LightField Full Sensor
+
+Select **Full Sensor** in LightField before starting Spectrum or a
+single-detector Motion Sweep. The app keeps the unbinned ROI and displays
+each acquisition as a 2D image. Workflows that require a single spectrum
+ask before switching to **Bin All**. Cancel to keep Full Sensor.
+
+For a 1024 × 256 sensor, a saved Spectrum frame or raw LightField BFP
+frame occupies 257 rows and 1025 columns. The first row starts with zero
+and contains the 1024 calibrated wavelengths in nm. The next 256 rows
+start with detector row numbers 1 through 256, followed by the 1024
+intensity values for each row. Zero-order measurements use pixel indices.
+
+Motion Sweep appends all frames to **one CSV** in acquisition order.
+Every frame includes its own wavelength row, with no separator rows.
+The top-left cell of each frame contains the corrected measured power
+in µW. If the reading is unavailable, the app uses the target power in
+µW, or `nan` if neither value is available. The processing metadata
+records the source of the power value, point number, first CSV row and
+motion settings. For two full frames, the CSV has 514 rows and the power
+values are in the first column of rows 1 and 258.
+
 ## LightField experiment metadata
 
 LightField runs in Power Sweep, MegaSweep, BFP, and both MCD tabs
@@ -732,8 +754,8 @@ values with linear or logarithmic spacing, or provide a custom power list.
 Target powers are corrected sample µW and require a valid measured session
 reference. Position sweeps can be previewed as relative transmission when no
 reference is available. Use **Use these stage positions** to copy the generated
-list into the normal position input while retaining target-power provenance in
-the resulting CSV rows.
+list into the normal position input. Target powers are recorded in the CSV
+for 1D spectra and in the processing metadata for Full Sensor frames.
 
 ## Experiment metadata and event journal
 

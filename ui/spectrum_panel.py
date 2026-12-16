@@ -162,7 +162,7 @@ class _FramePlot(QWidget):
         self._view.setImage(arr, autoLevels=True, autoRange=True)
         self._display_stack.setCurrentWidget(self._view)
         self._cmap_combo.setEnabled(True)
-        self._shape_lbl.setText(f"Shape: {img.shape[0]}×{img.shape[1]}")
+        self._shape_lbl.setText(f"{img.shape[1]} × {img.shape[0]} (width × height)")
 
 
 # ── Combined panel ────────────────────────────────────────────────────────────
@@ -372,7 +372,7 @@ class SpectrumPanel(QWidget):
         self._save_btn.setToolTip("Deliberately record the currently displayed acquisition with its saved setup.")
         self._add_spectrum_btn = QPushButton("Add spectrum")
         self._add_spectrum_btn.setToolTip(
-            "Acquire a spectrum and add it as a reference. During Run, freeze the latest completed frame."
+            "Acquire a reference spectrum or save a Full Sensor frame. During Run, keep the latest spectrum."
         )
         self._load_spectra_btn = QPushButton("Load spectra…")
         self._status_lbl     = _StatusLabel("Disconnected")
@@ -1040,6 +1040,12 @@ class SpectrumPanel(QWidget):
             self._winspec_capture_timing = copy.deepcopy(data.get('winspec_capture_timing'))
             return
         data = dict(data or {})
+        if "lightfield_frame_axis" in data:
+            # The controller delivers the calibration and image from one
+            # capture together. Never reuse this axis for a later frame.
+            if self._pending_acquisition_snapshot is None:
+                self._pending_acquisition_snapshot = dict(self._acquisition_settings_snapshot or {})
+            self._pending_acquisition_snapshot["lightfield_frame_axis"] = data.pop("lightfield_frame_axis")
         sensor = data.get("lightfield_sensor_mode")
         if isinstance(sensor, dict):
             if sensor.get('regions'):
@@ -2113,13 +2119,16 @@ class SpectrumPanel(QWidget):
             return
         if acquisition:
             from ui.sensor_readout_preflight import ensure_sensor_readout
-            mode = '2d' if acquisition in {'2d', 'run_2d'} else '1d'
+            mode = '2d' if acquisition in {'2d', 'run_2d'} else 'auto'
             if not ensure_sensor_readout(self, self._ctrl, mode=mode):
                 self._continuous_mode = None
                 self._add_pending = False
                 self._stop_btn.setEnabled(False)
                 self._andor_controls.set_controls_locked(False)
                 return
+            intent = getattr(self._ctrl, 'sensor_readout_intents', {}).get('lightfield', {})
+            if intent.get('mode') == 'full_sensor' and mode == 'auto':
+                acquisition = 'run_2d' if acquisition == 'run_1d' else '2d'
         if acquisition and not self._calibration_capture_pending:
             from ui.detector_wavelength_advice import confirm_detector_wavelength
             if not confirm_detector_wavelength(self, getattr(self._ctrl, 'identity', {}), [self._center.value()]):
@@ -2561,7 +2570,7 @@ class SpectrumPanel(QWidget):
         is_lightfield = str(identity.get("backend", "")) in {"lightfield", "mock_lightfield"}
         self._sensor_mode_hint.setVisible(is_lightfield)
         self._sensor_mode_hint.setText(
-            "LightField: 1D → Bin All (ask before replacing Custom Region) · 2D → Full sensor."
+            "LightField: 1D keeps Full Sensor or uses Bin All · 2D → Full sensor. Custom Regions require confirmation."
             if is_lightfield else "")
         self._acquire_2d_btn.setToolTip(
             "The connected InGaAs detector is a one-dimensional 512-pixel array."
@@ -2656,6 +2665,9 @@ class SpectrumPanel(QWidget):
 
     @Slot(object, object)
     def _on_spectrum_ready(self, wl: np.ndarray, cts: np.ndarray):
+        if np.ndim(cts) == 2 and np.shape(cts)[0] > 1:
+            self._on_frame_ready(cts, wl)
+            return
         self._last_acquisition_snapshot = copy.deepcopy(
             dict(
             self._pending_acquisition_snapshot or self._acquisition_settings_snapshot or {}
@@ -2750,25 +2762,39 @@ class SpectrumPanel(QWidget):
         self._refresh_action_controls()
 
     @Slot(object)
-    def _on_frame_ready(self, img: np.ndarray):
+    def _on_frame_ready(self, img: np.ndarray, wavelength=None):
         self._last_acquisition_snapshot = copy.deepcopy(dict(
             self._pending_acquisition_snapshot or self._acquisition_settings_snapshot or {}
         ))
         self._last_acquisition_snapshot.setdefault("instrument_identity", copy.deepcopy(getattr(self._ctrl, "identity", {}) or {}))
         self._last_acquisition_snapshot.setdefault("setup_key", self._setup_key(self._last_acquisition_snapshot) or self._current_setup_key())
-        self._sync_frame_axis(self._last_acquisition_snapshot)
+        axis = self._last_acquisition_snapshot.pop("lightfield_frame_axis", wavelength)
+        if self._sync_frame_axis(self._last_acquisition_snapshot) and axis is not None:
+            axis = np.arange(np.shape(img)[1], dtype=float)
         self._last_acquisition_snapshot.setdefault("sample_id", str(getattr(cfg.session, "sample_id", "") or ""))
         self._last_acquisition_snapshot["completed_utc"] = datetime.now(timezone.utc).isoformat()
         self._update_source_label()
         self._pending_acquisition_snapshot = None
         self._last_data_kind = "frame_2d"
-        self._last_wavelength = None
+        self._last_wavelength = None if axis is None else np.asarray(axis, dtype=float).copy()
         self._last_data = np.asarray(img, dtype=float).copy()
         self._remember_display_data()
         self._save_btn.setEnabled(True)
         self._frame_plot.update_frame(img)
         self._tabs.setCurrentIndex(1)
         self._status_lbl.setText("Ready")
+        if self._add_pending:
+            self._add_pending = False
+            try:
+                output = self._auto_save_path({"settings_snapshot": self._last_acquisition_snapshot,
+                                               "sample_id": self._last_acquisition_snapshot.get("sample_id")})
+                self.save_current(output)
+                self._status_lbl.setText(f"Saved full frame: {output.name}")
+                self._status_lbl.setToolTip(str(output))
+            except Exception as exc:
+                self._status_lbl.setText(f"Frame save failed: {str(exc)[:80]}")
+        if self._continuous_mode == "1d":
+            self._continuous_mode = "2d"
         self._queue_next_continuous("2d")
 
     # ── direct update (called by sweep loop without going through controller) ─
@@ -3375,11 +3401,16 @@ class SpectrumPanel(QWidget):
         output_existed = output.exists()
         axis_identity = (settings_snapshot or {}).get("instrument_identity", getattr(self._ctrl, "identity", {}) or {})
         axis_unit = axis_identity.get("axis_unit", "nm")
-        with output.open("w", newline="", encoding="utf-8") as stream:
-            writer = csv.writer(stream)
-            writer.writerow(("pixel" if axis_unit == "pixel" else "wavelength_nm", "intensity_counts"))
-            writer.writerows(zip(np.asarray(wavelength, dtype=float).tolist(),
-                                 np.asarray(counts, dtype=float).tolist()))
+        kind = "frame_2d" if np.ndim(counts) == 2 else "spectrum_1d"
+        if kind == "frame_2d":
+            from utils.bfp_io import save_csv_atomic, save_sensor_frame_csv
+            save_csv_atomic(output, save_sensor_frame_csv, wavelength, counts)
+        else:
+            with output.open("w", newline="", encoding="utf-8") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(("pixel" if axis_unit == "pixel" else "wavelength_nm", "intensity_counts"))
+                writer.writerows(zip(np.asarray(wavelength, dtype=float).tolist(),
+                                     np.asarray(counts, dtype=float).tolist()))
         from app.experiment_integration import persist_output_snapshot
         snapshot = dict(settings_snapshot or {"available": False, "source": "unknown"})
         frozen_provenance = bool(settings_snapshot is not None and (
@@ -3397,7 +3428,7 @@ class SpectrumPanel(QWidget):
         power_factor = (copy.deepcopy(snapshot.get("power_correction_factor"))
                         if frozen_provenance else power_correction_factor())
         settings = {
-            "display_kind": "spectrum_1d",
+            "display_kind": kind,
             "source": str(source),
             "reference_name": reference_name,
             "acquisition_time_snapshot": snapshot,
@@ -3430,8 +3461,8 @@ class SpectrumPanel(QWidget):
         metadata_path = persist_output_snapshot(
             output, experiment_type="spectrum_preview", device_id=device_id,
             settings=settings, instruments=inventory, context=context,
-            sample_id=str(effective_sample_id or "") or None, kind="spectrum_1d",
-            summary={"shape": [int(np.asarray(counts).size)], "source": source},
+            sample_id=str(effective_sample_id or "") or None, kind=kind,
+            summary={"shape": list(np.shape(counts)), "source": source},
             reuse_legacy=output_existed,
         )
         from app.devices.winusb_retention import acknowledge_saved_spectrum
@@ -3507,14 +3538,14 @@ class SpectrumPanel(QWidget):
                      data_kind: Optional[str] = None) -> Path:
         """Deliberately save the currently displayed data and sidecar."""
         last_data = self._last_data if data is None else np.asarray(data, dtype=float)
-        last_wavelength = self._last_wavelength if wavelength is None else wavelength
+        last_wavelength = self._last_wavelength if wavelength is None and data is None else wavelength
         last_kind = self._last_data_kind if data_kind is None else data_kind
         if last_data is None or last_kind is None:
             raise RuntimeError("No acquired spectrum or frame is available")
         output = Path(output_path).expanduser().resolve()
         output.parent.mkdir(parents=True, exist_ok=True)
-        if last_kind == "spectrum_1d":
-            if last_wavelength is None or last_wavelength.size != last_data.size:
+        if last_kind == "spectrum_1d" or last_wavelength is not None:
+            if last_wavelength is None or last_wavelength.shape != (last_data.shape[-1],):
                 raise ValueError("Spectrum wavelength and intensity axes do not match")
             self._save_spectrum_data(
                 last_wavelength, last_data, output,
@@ -3525,7 +3556,7 @@ class SpectrumPanel(QWidget):
         else:
             output_existed = output.exists()
             np.savetxt(output, last_data, delimiter=",")
-            # Keep 2D behavior and existing output format unchanged.
+            # Uncalibrated images from other detectors retain their raw layout.
             from app.experiment_integration import persist_output_snapshot
             settings = {"display_kind": last_kind,
                         "acquisition_time_snapshot": (settings_snapshot if settings_snapshot is not None

@@ -16,7 +16,8 @@ from unittest.mock import Mock, patch
 
 import ui.bfp_panel_integrated as bfp_ui
 from ui.bfp_panel_integrated import BFPPanel, _BRCWidget, _FRCWidget, _input_identity
-from utils.bfp_io import save_binned_csv, save_full_image_csv
+from utils.bfp_io import load_full_image_csv, save_binned_csv, save_full_image_csv
+from utils.mock_lf6 import MockAdapter, MockLF6Setup
 
 
 class BFPMetadataTests(unittest.TestCase):
@@ -48,6 +49,33 @@ class BFPMetadataTests(unittest.TestCase):
         after = _input_identity(sample, "sample")
         self.assertNotEqual(before["sha256"], after["sha256"])
         self.assertEqual(before["role"], "sample")
+
+    def test_lightfield_full_sensor_bfp_frame_roundtrips_with_numeric_axes(self):
+        setup = MockLF6Setup(n_pixels=5, simulate_delay=False)
+        setup._sensor_height = 4
+        snapshot = setup.prepare_sensor_readout({"mode": "full_sensor"})
+        prepare = Mock(return_value=snapshot)
+        ctrl = SimpleNamespace(is_connected=True, backend="lightfield", adapter=MockAdapter(setup),
+                               prepare_sensor_for_acquisition=prepare, local_winusb_active=False)
+        worker = bfp_ui._AcquireWorker(ctrl, "Full sensor", 850, 100, 1, 2, False, False)
+        records, errors = [], []
+        worker.result.connect(records.append)
+        worker.error.connect(errors.append)
+        worker.run()
+        self.assertEqual(errors, [])
+        prepare.assert_called_once_with(mode="2d")
+        record, = records
+        self.assertEqual(record.mode, "full")
+        self.assertEqual(record.data.shape, (4, 5))
+        np.testing.assert_array_equal(record.y_axis, np.arange(1, 5))
+        owner = SimpleNamespace(_next_base_path=lambda: self.root / "frame",
+                                _experiment_run=Mock(metadata={"status": "running"}), _refresh_preview=Mock())
+        path = BFPPanel._save_record_csv(owner, record)
+        self.assertTrue(path.read_bytes().startswith(b"0.00000000,"))
+        saved = load_full_image_csv(path)
+        np.testing.assert_allclose(saved.wl, record.wls, rtol=0, atol=5e-9)
+        np.testing.assert_array_equal(saved.y, record.y_axis)
+        np.testing.assert_allclose(saved.image, record.data, rtol=0, atol=5e-9)
 
     def test_local_usb_bin_all_averages_spectra_by_pixel(self):
         pixels = np.arange(1, 513)
@@ -200,6 +228,20 @@ class BFPMetadataTests(unittest.TestCase):
         data = records[0][1]
         self.assertEqual({item["role"] for item in data["files"]}, {"metadata", "processed", "figure"})
         widget.close()
+
+    def test_legacy_and_numeric_frames_align_the_same_detector_rows(self):
+        old = self.root / "sample_full.csv"
+        frame = load_full_image_csv(old)
+        new = self.root / "numeric.csv"
+        bfp_ui.save_sensor_frame_csv(new, frame.wl, frame.image)
+        widget = _FRCWidget()
+        self.addCleanup(widget.close)
+        for sample, background, offset in ((new, old, 1), (old, new, -1)):
+            widget._sample_edit.setText(str(sample))
+            widget._bg_edit.setText(str(background))
+            widget.compute()
+            np.testing.assert_array_equal(widget._bg_data.image, frame.image)
+            self.assertEqual(widget._rc_processing_context["processing"]["background_row_offset"], offset)
 
 
 if __name__ == "__main__":

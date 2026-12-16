@@ -67,6 +67,7 @@ from utils.bfp_io import (
     save_binned_csv,
     save_csv_atomic,
     save_full_image_csv,
+    save_sensor_frame_csv,
 )
 from utils.config import cfg
 from utils.spectral_axis import validate_pixel_spectrum
@@ -418,6 +419,7 @@ class _AcquiredRecord:
     csv_path: Optional[Path] = None
     acquisition_ids: tuple[str, ...] = ()
     axis_unit: str = "nm"
+    lightfield_frame: bool = False
 
 
 class _AcquireWorker(QObject):
@@ -467,14 +469,25 @@ class _AcquireWorker(QObject):
                     elif ("bin" in roi or "line" in roi) and hasattr(setup, "change_roi_LineSensor"):
                         setup.change_roi_LineSensor()
             sensor_prepare = getattr(self._ctrl, "prepare_sensor_for_acquisition", None)
+            sensor = None
             if callable(sensor_prepare):
                 mode = "2d" if (self._roi_mode or "").strip().lower().startswith("full") else "1d"
-                sensor_prepare(mode=mode)
+                sensor = sensor_prepare(mode=mode)
+            lightfield_frame = isinstance(sensor, dict) and sensor.get("mode") == "full_sensor"
             axis_unit = getattr(self._ctrl, "scan_axis_unit", "nm")
+            wls = None
             if local_usb:
                 wls = np.array(spec.calibration_wavelengths(), dtype=float, copy=True)
 
             def capture():
+                nonlocal wls
+                if lightfield_frame:
+                    axis, image = spec.acquire()
+                    if wls is None:
+                        wls = np.array(axis, dtype=float, copy=True)
+                    if not np.array_equal(axis, wls) or np.shape(image) != (sensor["sensor_height"], wls.size):
+                        raise RuntimeError("LightField Full Sensor geometry or calibration changed between frames.")
+                    return image
                 if local_usb:
                     axis, counts = spec.acquire()
                     if axis_unit == "pixel":
@@ -504,7 +517,7 @@ class _AcquireWorker(QObject):
                                        acquisition_id=acquisition_id)
                 stack.append(np.asarray(capture(), dtype=float))
             raw = np.mean(np.stack(stack, axis=0), axis=0)
-            if not local_usb:
+            if not local_usb and not lightfield_frame:
                 wls = _get_wls(spec)
             mode, payload = _normalize_acquired_data(raw, wls, self._roi_mode.lower())
             if mode == "binned":
@@ -513,8 +526,11 @@ class _AcquireWorker(QObject):
                                          acquisition_ids=tuple(acquisition_ids), axis_unit=axis_unit)
             else:
                 wl_plot, y_axis, image = payload
+                if lightfield_frame:
+                    y_axis = y_axis + 1
                 record = _AcquiredRecord(np.asarray(image, dtype=float), np.asarray(wl_plot, dtype=float), mode="full",
-                                         y_axis=np.asarray(y_axis, dtype=float), acquisition_ids=tuple(acquisition_ids))
+                                         y_axis=np.asarray(y_axis, dtype=float), acquisition_ids=tuple(acquisition_ids),
+                                         lightfield_frame=lightfield_frame)
             self.result.emit(record)
             self.status.emit("Done.")
         except Exception as exc:
@@ -1225,7 +1241,15 @@ class _FRCWidget(QWidget):
             wl_tgt = sample.wl[mask]
             y_tgt = sample.y
             s_img = sample.image[:, mask]
-            b_img = interp_image_to_grid(bg.wl, bg.y, bg.image, wl_tgt, y_tgt)
+            # Older BFP exports label their first detector row 0, while
+            # numeric LightField frames label that same row 1.
+            bg_y_offset = 0
+            if {sample.orientation, bg.orientation} == {"header_wl_col_y", "row_wl_col_y"}:
+                legacy, numeric = (sample, bg) if sample.orientation == "header_wl_col_y" else (bg, sample)
+                rows = np.arange(legacy.y.size)
+                if np.array_equal(legacy.y, rows) and np.array_equal(numeric.y, rows + 1):
+                    bg_y_offset = 1 if legacy is bg else -1
+            b_img = interp_image_to_grid(bg.wl, bg.y + bg_y_offset, bg.image, wl_tgt, y_tgt)
             self._sample_data = FullImageData(wl=wl_tgt, y=y_tgt, image=s_img, orientation="row_wl_col_y")
             self._bg_data = FullImageData(wl=wl_tgt, y=y_tgt, image=b_img, orientation="row_wl_col_y")
             img_show, key = self._current_image()
@@ -1272,6 +1296,7 @@ class _FRCWidget(QWidget):
                 "processing": {"calculation": self._calc_combo.currentText(),
                                "display_key": key,
                                "interpolation": "linear_to_sample_wavelength_and_y_grid",
+                               "background_row_offset": bg_y_offset,
                                "crop": {"x_min": x0, "x_max": x1, "y_min": y0, "y_max": y1,
                                         "z_min": z0, "z_max": z1},
                                "auto_color_scale": bool(self._auto_color_chk.isChecked())},
@@ -2212,6 +2237,8 @@ class BFPPanel(QWidget):
         csv_path = base.with_suffix(".csv")
         if record.mode == "binned":
             save_csv_atomic(csv_path, save_binned_csv, record.wls, record.data, record.axis_unit)
+        elif record.lightfield_frame:
+            save_csv_atomic(csv_path, save_sensor_frame_csv, record.wls, record.data)
         else:
             save_csv_atomic(csv_path, save_full_image_csv, record.wls, record.y_axis, record.data)
         run = getattr(self, "_experiment_run", None)

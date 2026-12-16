@@ -9098,7 +9098,8 @@ class PresetsPanel(QWidget):
             accumulations = run_meta["spectrometer_defaults"]["Accumulations (EPF)"]
             readout_options["local_winusb_frame_count"] = lambda stop: _local_winusb_scan_frames(
                 schedule, accumulations, bool(requested_setups), stop)
-        if not ensure_sensor_readout(self, self._lf6, mode="1d",
+        sensor_mode = "1d" if requested_setups.intersection(_PAIRED_SETUPS) else "auto"
+        if not ensure_sensor_readout(self, self._lf6, mode=sensor_mode,
                                      backends=sorted(_physical_setups(requested_setups)) or None,
                                      **readout_options):
             self._log("Run cancelled at sensor readout preflight.")

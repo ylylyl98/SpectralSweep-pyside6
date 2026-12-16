@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -215,6 +216,28 @@ def save_binned_csv(path: str | Path, wl: np.ndarray, intensity: np.ndarray, axi
     data = np.column_stack([wl, intensity])
     header = "pixel,intensity" if axis_unit == "pixel" else ""
     np.savetxt(path, data, delimiter=",", fmt="%.8f", header=header, comments="")
+
+
+def sensor_frame_csv(wl: np.ndarray, image: np.ndarray, *, corner: float = 0.) -> str:
+    """Format one complete block with a wavelength row and one-based sensor rows."""
+    axis = np.asarray(wl, dtype=float)
+    frame = np.asarray(image, dtype=float)
+    if frame.ndim != 2 or 0 in frame.shape or axis.shape != (frame.shape[1],):
+        raise ValueError(f"Sensor frame shape {frame.shape} does not match spectral axis {axis.shape}.")
+    if not np.isfinite(axis).all():
+        raise ValueError("Sensor frame requires a finite spectral axis.")
+    data = np.empty((frame.shape[0] + 1, frame.shape[1] + 1), dtype=float)
+    data[:, 0] = np.arange(data.shape[0])
+    data[0, 0] = corner
+    data[0, 1:] = axis
+    data[1:, 1:] = frame
+    stream = StringIO()
+    np.savetxt(stream, data, delimiter=",", fmt="%.8f", newline="\r\n")
+    return stream.getvalue()
+
+
+def save_sensor_frame_csv(path: str | Path, wl: np.ndarray, image: np.ndarray) -> None:
+    Path(path).write_bytes(sensor_frame_csv(wl, image).encode("ascii"))
 
 
 def save_full_image_csv(path: str | Path, wl: np.ndarray, y: np.ndarray, image: np.ndarray) -> None:
